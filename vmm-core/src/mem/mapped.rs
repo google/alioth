@@ -21,7 +21,7 @@ use core::ops::Deref;
 
 use zerocopy::{AsBytes, FromBytes};
 
-use crate::host::{HvError, HvResult, MemObjId, MemProt, VmmHostCore};
+use crate::host::{GpaMapFlags, HvError, HvResult, MemAllocFlags, MemObjId, VmmHostCore};
 use crate::sync::{RwLock, RwLockReadGuard};
 
 use super::addressable::{Addressable, SlotBackend};
@@ -83,7 +83,7 @@ impl ByteWrite for &mut [u8] {
 
 struct MemObjHandle {
     id: MemObjId,
-    total_size: usize,
+    total_size: u64,
     owned: bool,
     hv: Arc<dyn VmmHostCore>,
 }
@@ -109,19 +109,19 @@ impl Drop for MemObjHandle {
 #[derive(Debug, Clone)]
 pub struct ArcMemPages {
     obj: Arc<MemObjHandle>,
-    offset: usize,
-    size: usize,
+    offset: u64,
+    size: u64,
 }
 
 impl SlotBackend for ArcMemPages {
-    fn size(&self) -> usize {
+    fn size(&self) -> u64 {
         self.size
     }
 }
 
 impl ArcMemPages {
-    pub fn alloc(hv: Arc<dyn VmmHostCore>, size: usize) -> Result<Self> {
-        let id = hv.mem_alloc(size as u64)?;
+    pub fn alloc(hv: Arc<dyn VmmHostCore>, size: u64) -> Result<Self> {
+        let id = hv.mem_alloc(size, MemAllocFlags::SHAREABLE)?;
         Ok(Self {
             obj: Arc::new(MemObjHandle {
                 id,
@@ -136,7 +136,7 @@ impl ArcMemPages {
 
     /// Wrap a host-managed `MemObjId` (such as a physical PCI MMIO BAR) without calling
     /// `mem_free` on drop.
-    pub fn from_borrowed(hv: Arc<dyn VmmHostCore>, id: MemObjId, size: usize) -> Self {
+    pub fn from_borrowed(hv: Arc<dyn VmmHostCore>, id: MemObjId, size: u64) -> Self {
         Self {
             obj: Arc::new(MemObjHandle {
                 id,
@@ -149,23 +149,16 @@ impl ArcMemPages {
         }
     }
 
-    pub fn subslice(&self, offset: usize, size: usize) -> Result<Self> {
+    pub fn subslice(&self, offset: u64, size: u64) -> Result<Self> {
         let abs_offset = self
             .offset
             .checked_add(offset)
-            .ok_or(Error::OutOfRange {
-                addr: offset as u64,
-                size,
-            })?;
-        let end = abs_offset.checked_add(size).ok_or(Error::OutOfRange {
-            addr: offset as u64,
-            size,
-        })?;
+            .ok_or(Error::OutOfRange { addr: offset, size })?;
+        let end = abs_offset
+            .checked_add(size)
+            .ok_or(Error::OutOfRange { addr: offset, size })?;
         if end > self.obj.total_size {
-            return Err(Error::OutOfRange {
-                addr: offset as u64,
-                size,
-            });
+            return Err(Error::OutOfRange { addr: offset, size });
         }
         Ok(Self {
             obj: self.obj.clone(),
@@ -179,51 +172,46 @@ impl ArcMemPages {
     }
 
     pub fn mem_obj_offset(&self) -> u64 {
-        self.offset as u64
+        self.offset
     }
 
-    pub fn size(&self) -> usize {
+    pub fn size(&self) -> u64 {
         self.size
     }
 
-    fn get_valid_len(&self, offset: usize, len: usize) -> Result<usize> {
-        let end = offset.wrapping_add(len).wrapping_sub(1);
-        if offset >= self.size || end < offset {
+    fn get_valid_len(&self, offset: u64, len: usize) -> Result<usize> {
+        if len == 0 || offset >= self.size || offset.checked_add(len as u64).is_none() {
             return Err(Error::OutOfRange {
-                addr: offset as u64,
-                size: len,
+                addr: offset,
+                size: len as u64,
             });
         }
-        Ok(core::cmp::min(self.size - offset, len))
+        Ok(core::cmp::min(self.size - offset, len as u64) as usize)
     }
 
-    pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<usize, Error> {
+    pub fn read_bytes(&self, offset: u64, dst: &mut [u8]) -> Result<usize, Error> {
         if dst.is_empty() {
             return Ok(0);
         }
         let valid_len = self.get_valid_len(offset, dst.len())?;
-        self.obj.hv.mem_read(
-            self.obj.id,
-            (self.offset + offset) as u64,
-            &mut dst[..valid_len],
-        )?;
+        self.obj
+            .hv
+            .mem_read(self.obj.id, self.offset + offset, &mut dst[..valid_len])?;
         Ok(valid_len)
     }
 
-    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<usize, Error> {
+    pub fn write_bytes(&self, offset: u64, src: &[u8]) -> Result<usize, Error> {
         if src.is_empty() {
             return Ok(0);
         }
         let valid_len = self.get_valid_len(offset, src.len())?;
-        self.obj.hv.mem_write(
-            self.obj.id,
-            (self.offset + offset) as u64,
-            &src[..valid_len],
-        )?;
+        self.obj
+            .hv
+            .mem_write(self.obj.id, self.offset + offset, &src[..valid_len])?;
         Ok(valid_len)
     }
 
-    pub fn read<T>(&self, offset: usize) -> Result<T, Error>
+    pub fn read<T>(&self, offset: u64) -> Result<T, Error>
     where
         T: FromBytes + AsBytes,
     {
@@ -231,25 +219,25 @@ impl ArcMemPages {
         let len = self.read_bytes(offset, val.as_bytes_mut())?;
         if len != size_of::<T>() {
             return Err(Error::OutOfRange {
-                addr: offset as u64,
-                size: size_of::<T>(),
+                addr: offset,
+                size: size_of::<T>() as u64,
             });
         }
         Ok(val)
     }
 
-    pub fn write<T>(&self, offset: usize, val: &T) -> Result<(), Error>
+    pub fn write<T>(&self, offset: u64, val: &T) -> Result<(), Error>
     where
         T: AsBytes,
     {
         let bytes = val.as_bytes();
         if offset
-            .checked_add(bytes.len())
+            .checked_add(bytes.len() as u64)
             .is_none_or(|end| end > self.size)
         {
             return Err(Error::OutOfRange {
-                addr: offset as u64,
-                size: size_of::<T>(),
+                addr: offset,
+                size: size_of::<T>() as u64,
             });
         }
         self.write_bytes(offset, bytes)?;
@@ -287,21 +275,21 @@ impl Addressable<ArcMemPages> {
         let Some((start, user_mem)) = self.search(gpa) else {
             return Err(Error::NotMapped(gpa));
         };
-        user_mem.get_valid_len((gpa - start) as usize, len)
+        user_mem.get_valid_len(gpa - start, len)
     }
 
     pub fn read_partial(&self, gpa: u64, dst: &mut [u8]) -> Result<usize> {
         let Some((start, user_mem)) = self.search(gpa) else {
             return Err(Error::NotMapped(gpa));
         };
-        user_mem.read_bytes((gpa - start) as usize, dst)
+        user_mem.read_bytes(gpa - start, dst)
     }
 
     pub fn write_partial(&self, gpa: u64, src: &[u8]) -> Result<usize> {
         let Some((start, user_mem)) = self.search(gpa) else {
             return Err(Error::NotMapped(gpa));
         };
-        user_mem.write_bytes((gpa - start) as usize, src)
+        user_mem.write_bytes(gpa - start, src)
     }
 
     pub fn validate_range(&self, mut gpa: u64, mut remain: usize) -> Result<Vec<(u64, usize)>> {
@@ -390,17 +378,17 @@ impl RamBus {
         &self.hv
     }
 
-    pub fn alloc_anon_mem(&self, size: usize) -> Result<ArcMemPages, Error> {
+    pub fn alloc_anon_mem(&self, size: u64) -> Result<ArcMemPages, Error> {
         ArcMemPages::alloc(self.hv.clone(), size)
     }
 
     fn map_to_vm(&self, user_mem: &ArcMemPages, gpa: u64) -> Result<(), Error> {
         self.hv.gpa_map(
             gpa,
-            user_mem.size as u64,
+            user_mem.size,
             user_mem.mem_obj_id(),
             user_mem.mem_obj_offset(),
-            MemProt::RWX,
+            GpaMapFlags::RAM_DEFAULT,
         )?;
         log::trace!(
             "mem_obj {} (off={:#x}) mapped at gpa {gpa:#018x}, size = {:#x}",
@@ -412,7 +400,7 @@ impl RamBus {
     }
 
     fn unmap_from_vm(&self, user_mem: &ArcMemPages, gpa: u64) -> Result<(), Error> {
-        self.hv.gpa_unmap(gpa, user_mem.size as u64)?;
+        self.hv.gpa_unmap(gpa, user_mem.size)?;
         log::trace!(
             "mem_obj {} unmapped from gpa {gpa:#018x}, size = {:#x}",
             user_mem.mem_obj_id(),
@@ -550,8 +538,8 @@ mod test {
         data: [u32; 8],
     }
 
-    const PAGE_SIZE: usize = 1 << 12;
-    const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
+    const PAGE_SIZE: u64 = 1 << 12;
+    const PAGE_SIZE_U64: u64 = PAGE_SIZE;
 
     #[test]
     fn test_ram_bus_read() {

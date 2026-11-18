@@ -21,7 +21,7 @@ use core::fmt::{self, Debug, Display, Formatter};
 
 use crate::sync::Mutex;
 
-use crate::host::{self, MemProt, VmEntry, VmmHostCore};
+use crate::host::{self, GpaMapFlags, VmEntry, VmmHostCore};
 use crate::hw::layout::{MEM_64_START, MMIO_32_END, MMIO_32_START, PAGE_SIZE};
 
 pub mod addressable;
@@ -30,7 +30,14 @@ pub mod mmio;
 
 use addressable::{Addressable, SlotBackend};
 use mapped::{ArcMemPages, RamBus};
-use mmio::{MmioBus, MmioRange};
+use mmio::{Mmio, MmioBus, MmioRange};
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum IoExitOutcome {
+    Continue(VmEntry),
+    Shutdown,
+    Reboot,
+}
 
 #[derive(Debug)]
 pub enum Action {
@@ -50,7 +57,7 @@ pub enum Error {
     },
     OutOfRange {
         addr: u64,
-        size: usize,
+        size: u64,
     },
     ExceedLimit {
         offset: usize,
@@ -114,18 +121,18 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 #[derive(Debug)]
 pub enum MemRange {
     Mapped(ArcMemPages),
-    /// Direct Stage-2 MMIO BAR mapping (`gpa_map` with `READ | WRITE`), kept strictly out of
-    /// `RamBus` guest-RAM lookups.
+    /// Direct Stage-2 MMIO BAR mapping (`gpa_map` with `GpaMapFlags::BAR_MMIO`), kept strictly out
+    /// of `RamBus` guest-RAM lookups.
     DevMem(ArcMemPages),
     Emulated(MmioRange),
-    Span(usize),
+    Span(u64),
 }
 
 impl MemRange {
-    pub fn size(&self) -> usize {
+    pub fn size(&self) -> u64 {
         match self {
             MemRange::Mapped(pages) | MemRange::DevMem(pages) => pages.size(),
-            MemRange::Emulated(range) => range.size(),
+            MemRange::Emulated(range) => SlotBackend::size(range),
             MemRange::Span(size) => *size,
         }
     }
@@ -142,7 +149,7 @@ pub enum MemRegionType {
 
 #[derive(Debug, Clone, Copy)]
 pub struct MemRegionEntry {
-    pub size: usize,
+    pub size: u64,
     pub type_: MemRegionType,
 }
 
@@ -156,7 +163,7 @@ pub trait MemRegionCallback: Debug + Send + Sync + 'static {
 
 #[derive(Debug)]
 pub struct MemRegion {
-    pub size: usize,
+    pub size: u64,
     pub ranges: Vec<MemRange>,
     pub entries: Vec<MemRegionEntry>,
     pub callbacks: Mutex<Vec<Box<dyn MemRegionCallback>>>,
@@ -174,7 +181,7 @@ impl MemRegion {
     }
 
     pub fn with_emulated(range: MmioRange, type_: MemRegionType) -> MemRegion {
-        let size = range.size();
+        let size = SlotBackend::size(&range);
         MemRegion {
             size,
             ranges: vec![MemRange::Emulated(range)],
@@ -184,11 +191,11 @@ impl MemRegion {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let entries_size = self.entries.iter().fold(0, |accu, e| accu + e.size);
+        let entries_size = self.entries.iter().fold(0u64, |accu, e| accu + e.size);
         if entries_size != self.size {
             return Err(Error::MemRegionEntryMismatch);
         }
-        let ranges_size = self.ranges.iter().fold(0, |accu, r| accu + r.size());
+        let ranges_size = self.ranges.iter().fold(0u64, |accu, r| accu + r.size());
         if ranges_size > self.size {
             return Err(Error::MemRangeMismatch);
         }
@@ -197,7 +204,7 @@ impl MemRegion {
 }
 
 impl SlotBackend for Arc<MemRegion> {
-    fn size(&self) -> usize {
+    fn size(&self) -> u64 {
         self.size
     }
 }
@@ -218,8 +225,8 @@ impl IoRegion {
 }
 
 impl SlotBackend for Arc<IoRegion> {
-    fn size(&self) -> usize {
-        self.range.size()
+    fn size(&self) -> u64 {
+        SlotBackend::size(&self.range)
     }
 }
 
@@ -251,7 +258,7 @@ impl Memory {
         }
     }
 
-    pub fn alloc_anon_mem(&self, size: usize) -> Result<ArcMemPages> {
+    pub fn alloc_anon_mem(&self, size: u64) -> Result<ArcMemPages> {
         self.ram_bus.alloc_anon_mem(size)
     }
 
@@ -275,12 +282,12 @@ impl Memory {
                 Ok(addr)
             }
             AddrOpt::Any | AddrOpt::Above4G => {
-                let align = core::cmp::max(region.size.next_power_of_two(), PAGE_SIZE) as u64;
+                let align = core::cmp::max(region.size.next_power_of_two(), PAGE_SIZE);
                 regions.add_within(MEM_64_START, u64::MAX, align, region)
             }
             AddrOpt::Below4G => {
-                let align = core::cmp::max(region.size.next_power_of_two(), PAGE_SIZE) as u64;
-                regions.add_within(MMIO_32_START as u64, (MMIO_32_END - 1) as u64, align, region)
+                let align = core::cmp::max(region.size.next_power_of_two(), PAGE_SIZE);
+                regions.add_within(MMIO_32_START, MMIO_32_END - 1, align, region)
             }
         }
     }
@@ -296,14 +303,14 @@ impl Memory {
                 MemRange::Mapped(r) => self.ram_bus.add(addr + offset, r.clone())?,
                 MemRange::DevMem(r) => self.ram_bus.hv().gpa_map(
                     addr + offset,
-                    r.size() as u64,
+                    r.size(),
                     r.mem_obj_id(),
                     r.mem_obj_offset(),
-                    MemProt::READ | MemProt::WRITE,
+                    GpaMapFlags::BAR_MMIO,
                 )?,
                 MemRange::Span(_) => {}
             }
-            offset += range.size() as u64;
+            offset += range.size();
         }
         let callbacks = region.callbacks.lock();
         for callback in callbacks.iter() {
@@ -323,13 +330,11 @@ impl Memory {
                     self.ram_bus.remove(addr + offset)?;
                 }
                 MemRange::DevMem(r) => {
-                    self.ram_bus
-                        .hv()
-                        .gpa_unmap(addr + offset, r.size() as u64)?;
+                    self.ram_bus.hv().gpa_unmap(addr + offset, r.size())?;
                 }
                 MemRange::Span(_) => {}
             };
-            offset += range.size() as u64;
+            offset += range.size();
         }
         let callbacks = region.callbacks.lock();
         for callback in callbacks.iter() {
@@ -387,7 +392,7 @@ impl Memory {
                 p
             }
             None => {
-                let align = region.range.size().next_power_of_two().max(4) as u64;
+                let align = (Mmio::size(&region.range) as u64).next_power_of_two().max(4);
                 regions.add_within(0x1000, 0xffff, align, region.clone())? as u16
             }
         };
@@ -426,48 +431,48 @@ impl Drop for Memory {
 }
 
 impl Memory {
-    fn handle_action(&self, action: Action) -> Result<VmEntry> {
+    fn handle_action(&self, action: Action) -> Result<IoExitOutcome> {
         match action {
-            Action::Shutdown => Ok(VmEntry::Shutdown),
+            Action::Shutdown => Ok(IoExitOutcome::Shutdown),
             Action::ChangeLayout { callback } => {
                 callback.change(self)?;
-                Ok(VmEntry::None)
+                Ok(IoExitOutcome::Continue(VmEntry::None))
             }
         }
     }
 
-    pub fn handle_mmio(&self, gpa: u64, write: Option<u64>, size: u8) -> Result<VmEntry> {
+    pub fn handle_mmio(&self, gpa: u64, write: Option<u64>, size: u8) -> Result<IoExitOutcome> {
         if let Some(val) = write {
             match self.mmio_bus.write(gpa, size, val) {
-                Ok(()) => Ok(VmEntry::None),
+                Ok(()) => Ok(IoExitOutcome::Continue(VmEntry::None)),
                 Err(Error::Action(action)) => self.handle_action(action),
                 Err(e) => Err(e),
             }
         } else {
             let data = self.mmio_bus.read(gpa, size)?;
-            Ok(VmEntry::Mmio { data })
+            Ok(IoExitOutcome::Continue(VmEntry::Mmio { data }))
         }
     }
 
-    pub fn handle_io(&self, port: u16, write: Option<u32>, size: u8) -> Result<VmEntry> {
+    pub fn handle_io(&self, port: u16, write: Option<u32>, size: u8) -> Result<IoExitOutcome> {
         if port == 0x600 || port == 0x601 {
             log::warn!("port = {port:#x}, val = {write:#x?}, size = {size}");
             if write == Some(0x34) {
-                return Ok(VmEntry::Shutdown);
+                return Ok(IoExitOutcome::Shutdown);
             }
-            return Ok(if write.is_some() {
+            return Ok(IoExitOutcome::Continue(if write.is_some() {
                 VmEntry::None
             } else {
                 VmEntry::Io { data: 0 }
-            });
+            }));
         }
         // TODO: add an IO device
         if port == 0x604 && write == Some(0x1) {
-            return Ok(VmEntry::Reboot);
+            return Ok(IoExitOutcome::Reboot);
         }
         if let Some(val) = write {
             match self.io_bus.write(port as u64, size, val as u64) {
-                Ok(()) => Ok(VmEntry::None),
+                Ok(()) => Ok(IoExitOutcome::Continue(VmEntry::None)),
                 Err(Error::Action(action)) => self.handle_action(action),
                 Err(e) => Err(e),
             }
@@ -485,7 +490,7 @@ impl Memory {
                 }
             };
             let data = self.io_bus.read_or(port as u64, size, unmapped)? as u32;
-            Ok(VmEntry::Io { data })
+            Ok(IoExitOutcome::Continue(VmEntry::Io { data }))
         }
     }
 }

@@ -18,12 +18,13 @@ use core::fmt::{self, Display, Formatter};
 use core::ops::Range;
 
 use crate::host::arch::{DtReg, DtRegVal, Reg, SReg, SegReg, SegRegVal};
-use crate::host::{HvError, HvResult, PayloadKind, VmmCoreBridge};
+use crate::host::{HvError, HvResult, PayloadKind, RegEntry, VmmCoreBridge};
 use crate::mem::mapped::ByteRead;
 use crate::mem::{MemRegionEntry, MemRegionType};
 
 pub mod elf;
 pub mod linux;
+pub mod linux_arm64;
 pub mod xen;
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,7 @@ pub struct Payload {
 pub enum ExecType {
     Linux,
     Pvh,
+    LinuxArm64,
 }
 
 pub struct PayloadReader<'a> {
@@ -90,6 +92,7 @@ pub struct InitState {
     pub sregs: Vec<(SReg, u64)>,
     pub dt_regs: Vec<(DtReg, DtRegVal)>,
     pub seg_regs: Vec<(SegReg, SegRegVal)>,
+    pub arch_regs: Vec<RegEntry>,
     pub initramfs: Option<Range<u64>>,
 }
 
@@ -173,8 +176,14 @@ pub fn search_initramfs_address(
     size: u64,
     addr_max: u64,
 ) -> Result<u64, Error> {
+    if size == 0 {
+        return Err(Error::CannotLoadInitramfs);
+    }
     for (start, entry) in entries.iter().rev() {
-        let region_max = entry.size as u64 - 1 + start;
+        if entry.size == 0 {
+            continue;
+        }
+        let region_max = entry.size - 1 + start;
         let limit = core::cmp::min(region_max, addr_max);
         if limit < size - 1 {
             continue;

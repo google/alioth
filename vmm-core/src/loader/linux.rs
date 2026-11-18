@@ -216,20 +216,16 @@ pub fn load(
         if cmd_line.len() > cmd_line_limit {
             return Err(Error::CmdLineTooLong(cmd_line.len(), cmd_line_limit));
         }
-        memory.write_range(
-            KERNEL_CMD_LINE_START as u64,
-            cmd_line.len(),
-            cmd_line.as_bytes(),
-        )?;
+        memory.write_range(KERNEL_CMD_LINE_START, cmd_line.len(), cmd_line.as_bytes())?;
         boot_params.hdr.cmd_line_ptr = KERNEL_CMD_LINE_START as u32;
-        boot_params.ext_cmd_line_ptr = (KERNEL_CMD_LINE_START as u64 >> 32) as u32;
+        boot_params.ext_cmd_line_ptr = (KERNEL_CMD_LINE_START >> 32) as u32;
     }
 
     // load kernel image
     let kernel_offset = (boot_params.hdr.setup_sects as u64 + 1) * 512;
     kernel.seek_to(kernel_offset);
     let kernel_size = (kernel_len - kernel_offset) as usize;
-    memory.write_range(KERNEL_IMAGE_START as u64, kernel_size, kernel)?;
+    memory.write_range(KERNEL_IMAGE_START, kernel_size, kernel)?;
 
     // load initramfs
     let initramfs_range;
@@ -269,32 +265,32 @@ pub fn load(
         };
         boot_params.e820_table[region_index] = BootE820Entry {
             addr: *addr,
-            size: region.size as u64,
+            size: region.size,
             type_,
         };
         region_index += 1;
     }
-    boot_params.e820_entries = mem_regions.len() as u8;
+    boot_params.e820_entries = region_index as u8;
 
-    boot_params.acpi_rsdp_addr = EBDA_START as u64;
+    boot_params.acpi_rsdp_addr = EBDA_START;
 
-    memory.write(LINUX_BOOT_PARAMS_START as u64, &boot_params)?;
+    memory.write(LINUX_BOOT_PARAMS_START, &boot_params)?;
 
     // set up identity paging
-    let pml4_start = BOOT_PAGING_START as u64;
+    let pml4_start = BOOT_PAGING_START;
     let pdpt_start = pml4_start + 0x1000;
     let pml4e = (Entry::P | Entry::RW).bits() as u64 | pdpt_start;
     memory.write(pml4_start, &pml4e)?;
-    let alignment = boot_params.hdr.kernel_alignment as usize;
+    let alignment = (boot_params.hdr.kernel_alignment as u64).max(1);
     let runtime_start = (KERNEL_IMAGE_START + alignment - 1) & !(alignment - 1);
     let max_addr = core::cmp::max(
-        runtime_start + boot_params.hdr.init_size as usize,
+        runtime_start + boot_params.hdr.init_size as u64,
         core::cmp::max(
-            LINUX_BOOT_PARAMS_START + size_of::<BootParams>(),
-            KERNEL_CMD_LINE_START + KERNEL_CMD_LINE_LIMIT,
+            LINUX_BOOT_PARAMS_START + size_of::<BootParams>() as u64,
+            KERNEL_CMD_LINE_START + KERNEL_CMD_LINE_LIMIT as u64,
         ),
     );
-    let num_page = (max_addr as u64 + (1 << 30) - 1) >> 30;
+    let num_page = (max_addr + (1 << 30) - 1) >> 30;
     for i in 0..num_page {
         let pdpte = (i << 30) | (Entry::P | Entry::RW | Entry::PS).bits() as u64;
         memory.write(pdpt_start + i * size_of::<u64>() as u64, &pdpte)?;
@@ -334,16 +330,16 @@ pub fn load(
         boot_ldtr.to_desc(),
     ];
     let gdtr = DtRegVal {
-        base: BOOT_GDT_START as u64,
+        base: BOOT_GDT_START,
         limit: size_of_val(&gdt) as u16 - 1,
     };
     let idtr = DtRegVal { base: 0, limit: 0 };
-    memory.write(BOOT_GDT_START as u64, &gdt)?;
+    memory.write(BOOT_GDT_START, &gdt)?;
 
     Ok(InitState {
         regs: vec![
-            (Reg::Rsi, LINUX_BOOT_PARAMS_START as u64),
-            (Reg::Rip, KERNEL_IMAGE_START as u64 + 0x200),
+            (Reg::Rsi, LINUX_BOOT_PARAMS_START),
+            (Reg::Rip, KERNEL_IMAGE_START + 0x200),
             (Reg::Rflags, Rflags::RESERVED_1.bits() as u64),
         ],
         sregs: vec![
@@ -363,6 +359,7 @@ pub fn load(
             (SegReg::Ldtr, boot_ldtr),
         ],
         dt_regs: vec![(DtReg::Gdtr, gdtr), (DtReg::Idtr, idtr)],
+        arch_regs: vec![],
         initramfs: initramfs_range,
     })
 }

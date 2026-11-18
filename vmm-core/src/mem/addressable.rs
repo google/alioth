@@ -19,7 +19,7 @@ use crate::align_up;
 use crate::mem::{Error, Result};
 
 pub trait SlotBackend {
-    fn size(&self) -> usize;
+    fn size(&self) -> u64;
 }
 
 #[derive(Debug)]
@@ -39,7 +39,7 @@ where
         if backend.size() == 0 {
             return Err(Error::ZeroSizedSlot);
         }
-        match (backend.size() as u64 - 1).checked_add(addr) {
+        match (backend.size() - 1).checked_add(addr) {
             None => Err(Error::OutOfRange {
                 addr,
                 size: backend.size(),
@@ -49,7 +49,7 @@ where
     }
 
     fn max_addr(&self) -> u64 {
-        (self.backend.size() as u64 - 1) + self.addr
+        (self.backend.size() - 1) + self.addr
     }
 }
 
@@ -154,7 +154,7 @@ where
             if addr < prev_end {
                 break Err(Error::CanotAllocate);
             }
-            let Some(addr_max) = addr.checked_add(backend.size() as u64 - 1) else {
+            let Some(addr_max) = addr.checked_add(backend.size() - 1) else {
                 break Err(Error::CanotAllocate);
             };
             if addr_max > max {
@@ -209,11 +209,11 @@ mod test {
 
     #[derive(Debug, PartialEq)]
     struct Backend {
-        size: usize,
+        size: u64,
     }
 
     impl SlotBackend for Backend {
-        fn size(&self) -> usize {
+        fn size(&self) -> u64 {
             self.size
         }
     }

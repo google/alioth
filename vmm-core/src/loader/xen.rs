@@ -195,8 +195,8 @@ pub fn load(
         start_info: HvmStartInfo {
             magic: XEN_HVM_START_MAGIC_VALUE,
             version: XEN_HVM_START_INFO_V1,
-            cmdline_paddr: KERNEL_CMD_LINE_START as u64,
-            rsdp_paddr: EBDA_START as u64,
+            cmdline_paddr: KERNEL_CMD_LINE_START,
+            rsdp_paddr: EBDA_START,
             ..Default::default()
         },
         ..Default::default()
@@ -207,12 +207,8 @@ pub fn load(
         if cmd_line.len() > KERNEL_CMD_LINE_LIMIT {
             return Err(Error::CmdLineTooLong(cmd_line.len(), KERNEL_CMD_LINE_LIMIT));
         }
-        memory.write_range(
-            KERNEL_CMD_LINE_START as u64,
-            cmd_line.len(),
-            cmd_line.as_bytes(),
-        )?;
-        start_info_page.start_info.cmdline_paddr = KERNEL_CMD_LINE_START as u64;
+        memory.write_range(KERNEL_CMD_LINE_START, cmd_line.len(), cmd_line.as_bytes())?;
+        start_info_page.start_info.cmdline_paddr = KERNEL_CMD_LINE_START;
     }
 
     // load initramfs
@@ -225,7 +221,7 @@ pub fn load(
         memory.write_range(initramfs_gpa, initramfs_size, initramfs)?;
         start_info_page.start_info.nr_modules = 1;
         start_info_page.start_info.modlist_paddr =
-            (HVM_START_INFO_START + offset_of!(StartInfoPage, initramfs)) as u64;
+            HVM_START_INFO_START + offset_of!(StartInfoPage, initramfs) as u64;
         start_info_page.initramfs.paddr = initramfs_gpa;
         start_info_page.initramfs.size = initramfs_size as u64;
         log::info!(
@@ -250,7 +246,7 @@ pub fn load(
         };
         start_info_page.memory_map[index] = HvmMemmapTableEntry {
             addr: *addr,
-            size: region.size as u64,
+            size: region.size,
             type_,
             reserved: 0,
         };
@@ -258,9 +254,9 @@ pub fn load(
     }
     start_info_page.start_info.memmap_entries = index as u32;
     start_info_page.start_info.memmap_paddr =
-        (HVM_START_INFO_START + offset_of!(StartInfoPage, memory_map)) as u64;
+        HVM_START_INFO_START + offset_of!(StartInfoPage, memory_map) as u64;
 
-    memory.write(HVM_START_INFO_START as u64, &start_info_page)?;
+    memory.write(HVM_START_INFO_START, &start_info_page)?;
 
     // set up gdt
     let boot_cs = SegRegVal {
@@ -296,16 +292,16 @@ pub fn load(
         boot_ldtr.to_desc(),
     ];
     let gdtr = DtRegVal {
-        base: BOOT_GDT_START as u64,
+        base: BOOT_GDT_START,
         limit: size_of_val(&gdt) as u16 - 1,
     };
-    memory.write(BOOT_GDT_START as u64, &gdt)?;
+    memory.write(BOOT_GDT_START, &gdt)?;
 
     let idtr = DtRegVal { base: 0, limit: 0 };
 
     Ok(InitState {
         regs: vec![
-            (Reg::Rbx, HVM_START_INFO_START as u64),
+            (Reg::Rbx, HVM_START_INFO_START),
             (Reg::Rflags, Rflags::RESERVED_1.bits() as u64),
             (Reg::Rip, entry_point),
         ],
@@ -325,6 +321,7 @@ pub fn load(
             (SegReg::Ldtr, boot_ldtr),
         ],
         dt_regs: vec![(DtReg::Gdtr, gdtr), (DtReg::Idtr, idtr)],
+        arch_regs: alloc::vec::Vec::new(),
         initramfs: initramfs_range,
     })
 }
