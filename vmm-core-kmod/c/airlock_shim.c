@@ -44,18 +44,24 @@
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 
+#include <asm/cpu.h>
+#include <asm/desc.h>
 #include <asm/fpu/api.h>
 #include <asm/ibt.h>
 #include <asm/msr.h>
 #include <asm/msr-index.h>
 #include <asm/pgtable.h>
+#include <asm/processor-flags.h>
+#include <asm/segment.h>
 #include <asm/set_memory.h>
+#include <asm/special_insns.h>
 #include <asm/tlbflush.h>
 #include <asm/tsc.h>
 
 #include "airlock_kapi.h"
 
 extern void airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa);
+extern int airlock_vmx_vmenter(u64 *gprs, int launched);
 
 /* =========================================================================
  * Logging & Heap Allocation (`#[global_allocator]`)
@@ -98,8 +104,10 @@ void airlock_kapi_free(void *ptr)
 
 static DEFINE_PER_CPU(struct page *, airlock_hsave_page);
 static DEFINE_PER_CPU(struct page *, airlock_host_vmsave_page);
+static DEFINE_PER_CPU(struct page *, airlock_vmxon_page);
 static DEFINE_PER_CPU(u64, airlock_hsave_pa);
 static DEFINE_PER_CPU(u64, airlock_host_vmsave_pa);
+static DEFINE_PER_CPU(u64, airlock_vmxon_pa);
 static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
 
@@ -194,18 +202,23 @@ static int airlock_alloc_percpu_svm_areas(void)
         int nid = cpu_to_node(cpu);
         struct page *hs = alloc_pages_node(nid, GFP_KERNEL | __GFP_ZERO, 0);
         struct page *vms = alloc_pages_node(nid, GFP_KERNEL | __GFP_ZERO, 0);
+        struct page *vx = alloc_pages_node(nid, GFP_KERNEL | __GFP_ZERO, 0);
 
-        if (!hs || !vms) {
+        if (!hs || !vms || !vx) {
             if (hs)
                 __free_page(hs);
             if (vms)
                 __free_page(vms);
+            if (vx)
+                __free_page(vx);
             return -ENOMEM;
         }
         per_cpu(airlock_hsave_page, cpu) = hs;
         per_cpu(airlock_host_vmsave_page, cpu) = vms;
+        per_cpu(airlock_vmxon_page, cpu) = vx;
         per_cpu(airlock_hsave_pa, cpu) = page_to_phys(hs);
         per_cpu(airlock_host_vmsave_pa, cpu) = page_to_phys(vms);
+        per_cpu(airlock_vmxon_pa, cpu) = page_to_phys(vx);
         INIT_CSD(&per_cpu(airlock_kick_csd, cpu), airlock_kick_ipi_noop, NULL);
         raw_spin_lock_init(&per_cpu(airlock_kick_csd_lock, cpu));
     }
@@ -219,6 +232,7 @@ static void airlock_free_percpu_svm_areas(void)
     for_each_possible_cpu(cpu) {
         struct page *hs = per_cpu(airlock_hsave_page, cpu);
         struct page *vms = per_cpu(airlock_host_vmsave_page, cpu);
+        struct page *vx = per_cpu(airlock_vmxon_page, cpu);
 
         if (hs) {
             __free_page(hs);
@@ -229,6 +243,11 @@ static void airlock_free_percpu_svm_areas(void)
             __free_page(vms);
             per_cpu(airlock_host_vmsave_page, cpu) = NULL;
             per_cpu(airlock_host_vmsave_pa, cpu) = 0;
+        }
+        if (vx) {
+            __free_page(vx);
+            per_cpu(airlock_vmxon_page, cpu) = NULL;
+            per_cpu(airlock_vmxon_pa, cpu) = 0;
         }
     }
 }
@@ -499,6 +518,723 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
 
     kernel_fpu_end();
     return aborted;
+}
+
+/* =========================================================================
+ * KVM-Independent Intel VT-x (`VMX` + `EPT`) Per-Slice Guest Entry
+ * ========================================================================= */
+
+#define AIRLOCK_MSR_IA32_FEATURE_CONTROL    0x0000003aU
+#define AIRLOCK_MSR_IA32_VMX_BASIC          0x00000480U
+#define AIRLOCK_MSR_IA32_VMX_CR0_FIXED0     0x00000486U
+#define AIRLOCK_MSR_IA32_VMX_CR0_FIXED1     0x00000487U
+#define AIRLOCK_MSR_IA32_VMX_CR4_FIXED0     0x00000488U
+#define AIRLOCK_MSR_IA32_VMX_CR4_FIXED1     0x00000489U
+#define AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP   0x0000048cU
+
+#define AIRLOCK_VMCS_VPID                   0x0000UL
+#define AIRLOCK_VMCS_GUEST_ES_SEL           0x0800UL
+#define AIRLOCK_VMCS_GUEST_CS_SEL           0x0802UL
+#define AIRLOCK_VMCS_GUEST_SS_SEL           0x0804UL
+#define AIRLOCK_VMCS_GUEST_DS_SEL           0x0806UL
+#define AIRLOCK_VMCS_GUEST_FS_SEL           0x0808UL
+#define AIRLOCK_VMCS_GUEST_GS_SEL           0x080aUL
+#define AIRLOCK_VMCS_GUEST_LDTR_SEL         0x080cUL
+#define AIRLOCK_VMCS_GUEST_TR_SEL           0x080eUL
+
+#define AIRLOCK_VMCS_HOST_ES_SEL            0x0c00UL
+#define AIRLOCK_VMCS_HOST_CS_SEL            0x0c02UL
+#define AIRLOCK_VMCS_HOST_SS_SEL            0x0c04UL
+#define AIRLOCK_VMCS_HOST_DS_SEL            0x0c06UL
+#define AIRLOCK_VMCS_HOST_FS_SEL            0x0c08UL
+#define AIRLOCK_VMCS_HOST_GS_SEL            0x0c0aUL
+#define AIRLOCK_VMCS_HOST_TR_SEL            0x0c0cUL
+
+#define AIRLOCK_VMCS_MSR_BITMAP             0x2004UL
+#define AIRLOCK_VMCS_TSC_OFFSET             0x2010UL
+#define AIRLOCK_VMCS_EPT_POINTER            0x201aUL
+#define AIRLOCK_VMCS_GUEST_PHYS_ADDR        0x2400UL
+#define AIRLOCK_VMCS_LINK_POINTER           0x2800UL
+#define AIRLOCK_VMCS_GUEST_IA32_PAT         0x2804UL
+#define AIRLOCK_VMCS_GUEST_IA32_EFER        0x2806UL
+#define AIRLOCK_VMCS_HOST_IA32_PAT          0x2c00UL
+#define AIRLOCK_VMCS_HOST_IA32_EFER         0x2c02UL
+
+#define AIRLOCK_VMCS_PIN_BASED_CTLS         0x4000UL
+#define AIRLOCK_VMCS_PROC_BASED_CTLS        0x4002UL
+#define AIRLOCK_VMCS_EXCEPTION_BITMAP       0x4004UL
+#define AIRLOCK_VMCS_PF_EC_MASK             0x4006UL
+#define AIRLOCK_VMCS_PF_EC_MATCH            0x4008UL
+#define AIRLOCK_VMCS_CR3_TARGET_COUNT       0x400aUL
+#define AIRLOCK_VMCS_VM_EXIT_CTLS           0x400cUL
+#define AIRLOCK_VMCS_EXIT_MSR_STORE_CNT     0x400eUL
+#define AIRLOCK_VMCS_EXIT_MSR_LOAD_CNT      0x4010UL
+#define AIRLOCK_VMCS_VM_ENTRY_CTLS          0x4012UL
+#define AIRLOCK_VMCS_ENTRY_MSR_LOAD_CNT     0x4014UL
+#define AIRLOCK_VMCS_ENTRY_INTR_INFO        0x4016UL
+#define AIRLOCK_VMCS_ENTRY_EXC_ERR          0x4018UL
+#define AIRLOCK_VMCS_ENTRY_INSN_LEN         0x401aUL
+#define AIRLOCK_VMCS_SECONDARY_CTLS         0x401eUL
+
+#define AIRLOCK_VMCS_VM_INSN_ERR            0x4400UL
+#define AIRLOCK_VMCS_EXIT_REASON            0x4402UL
+#define AIRLOCK_VMCS_EXIT_INTR_INFO         0x4404UL
+#define AIRLOCK_VMCS_EXIT_INTR_ERR          0x4406UL
+#define AIRLOCK_VMCS_IDT_VEC_INFO           0x4408UL
+#define AIRLOCK_VMCS_IDT_VEC_ERR            0x440aUL
+#define AIRLOCK_VMCS_EXIT_INSN_LEN          0x440cUL
+#define AIRLOCK_VMCS_EXIT_INSN_INFO         0x440eUL
+
+#define AIRLOCK_VMCS_GUEST_ES_LIMIT         0x4800UL
+#define AIRLOCK_VMCS_GUEST_CS_LIMIT         0x4802UL
+#define AIRLOCK_VMCS_GUEST_SS_LIMIT         0x4804UL
+#define AIRLOCK_VMCS_GUEST_DS_LIMIT         0x4806UL
+#define AIRLOCK_VMCS_GUEST_FS_LIMIT         0x4808UL
+#define AIRLOCK_VMCS_GUEST_GS_LIMIT         0x480aUL
+#define AIRLOCK_VMCS_GUEST_LDTR_LIMIT       0x480cUL
+#define AIRLOCK_VMCS_GUEST_TR_LIMIT         0x480eUL
+#define AIRLOCK_VMCS_GUEST_GDTR_LIMIT       0x4810UL
+#define AIRLOCK_VMCS_GUEST_IDTR_LIMIT       0x4812UL
+#define AIRLOCK_VMCS_GUEST_ES_AR            0x4814UL
+#define AIRLOCK_VMCS_GUEST_CS_AR            0x4816UL
+#define AIRLOCK_VMCS_GUEST_SS_AR            0x4818UL
+#define AIRLOCK_VMCS_GUEST_DS_AR            0x481aUL
+#define AIRLOCK_VMCS_GUEST_FS_AR            0x481cUL
+#define AIRLOCK_VMCS_GUEST_GS_AR            0x481eUL
+#define AIRLOCK_VMCS_GUEST_LDTR_AR          0x4820UL
+#define AIRLOCK_VMCS_GUEST_TR_AR            0x4822UL
+#define AIRLOCK_VMCS_GUEST_INTR_STATE       0x4824UL
+#define AIRLOCK_VMCS_GUEST_ACTIVITY_STATE   0x4826UL
+#define AIRLOCK_VMCS_GUEST_SYSENTER_CS      0x482aUL
+#define AIRLOCK_VMCS_HOST_SYSENTER_CS       0x4c00UL
+
+#define AIRLOCK_VMCS_CR0_GH_MASK            0x6000UL
+#define AIRLOCK_VMCS_CR4_GH_MASK            0x6002UL
+#define AIRLOCK_VMCS_CR0_READ_SHADOW        0x6004UL
+#define AIRLOCK_VMCS_CR4_READ_SHADOW        0x6006UL
+#define AIRLOCK_VMCS_EXIT_QUAL              0x6400UL
+#define AIRLOCK_VMCS_GUEST_LINEAR_ADDR      0x640aUL
+#define AIRLOCK_VMCS_GUEST_CR0              0x6800UL
+#define AIRLOCK_VMCS_GUEST_CR3              0x6802UL
+#define AIRLOCK_VMCS_GUEST_CR4              0x6804UL
+#define AIRLOCK_VMCS_GUEST_ES_BASE          0x6806UL
+#define AIRLOCK_VMCS_GUEST_CS_BASE          0x6808UL
+#define AIRLOCK_VMCS_GUEST_SS_BASE          0x680aUL
+#define AIRLOCK_VMCS_GUEST_DS_BASE          0x680cUL
+#define AIRLOCK_VMCS_GUEST_FS_BASE          0x680eUL
+#define AIRLOCK_VMCS_GUEST_GS_BASE          0x6810UL
+#define AIRLOCK_VMCS_GUEST_LDTR_BASE        0x6812UL
+#define AIRLOCK_VMCS_GUEST_TR_BASE          0x6814UL
+#define AIRLOCK_VMCS_GUEST_GDTR_BASE        0x6816UL
+#define AIRLOCK_VMCS_GUEST_IDTR_BASE        0x6818UL
+#define AIRLOCK_VMCS_GUEST_DR7              0x681aUL
+#define AIRLOCK_VMCS_GUEST_RSP              0x681cUL
+#define AIRLOCK_VMCS_GUEST_RIP              0x681eUL
+#define AIRLOCK_VMCS_GUEST_RFLAGS           0x6820UL
+#define AIRLOCK_VMCS_GUEST_PENDING_DBG      0x6822UL
+#define AIRLOCK_VMCS_GUEST_SYSENTER_ESP     0x6824UL
+#define AIRLOCK_VMCS_GUEST_SYSENTER_EIP     0x6826UL
+
+#define AIRLOCK_VMCS_HOST_CR0               0x6c00UL
+#define AIRLOCK_VMCS_HOST_CR3               0x6c02UL
+#define AIRLOCK_VMCS_HOST_CR4               0x6c04UL
+#define AIRLOCK_VMCS_HOST_FS_BASE           0x6c06UL
+#define AIRLOCK_VMCS_HOST_GS_BASE           0x6c08UL
+#define AIRLOCK_VMCS_HOST_TR_BASE           0x6c0aUL
+#define AIRLOCK_VMCS_HOST_GDTR_BASE         0x6c0cUL
+#define AIRLOCK_VMCS_HOST_IDTR_BASE         0x6c0eUL
+#define AIRLOCK_VMCS_HOST_SYSENTER_ESP      0x6c10UL
+#define AIRLOCK_VMCS_HOST_SYSENTER_EIP      0x6c12UL
+
+#define AIRLOCK_CPU_BASED_INTR_WINDOW       (1U << 2)
+#define AIRLOCK_SECONDARY_ENABLE_VPID       (1U << 5)
+#define AIRLOCK_VM_ENTRY_IA32E_MODE         (1U << 9)
+#define AIRLOCK_EXIT_REASON_EPT_VIOLATION   48U
+#define AIRLOCK_EXIT_REASON_EPT_MISCONFIG   49U
+
+static __always_inline int airlock_vmx_on(u64 pa)
+{
+    u8 err = 0;
+
+    asm volatile("vmxon %[pa]; setna %[err]"
+                 : [err] "=rm"(err)
+                 : [pa] "m"(pa)
+                 : "cc", "memory");
+    return err ? -EIO : 0;
+}
+
+static __always_inline void airlock_vmx_off(void)
+{
+    asm volatile("vmxoff" ::: "cc", "memory");
+}
+
+static __always_inline int airlock_vmx_clear(u64 pa)
+{
+    u8 err = 0;
+
+    asm volatile("vmclear %[pa]; setna %[err]"
+                 : [err] "=rm"(err)
+                 : [pa] "m"(pa)
+                 : "cc", "memory");
+    return err ? -EIO : 0;
+}
+
+static __always_inline int airlock_vmx_ptrld(u64 pa)
+{
+    u8 err = 0;
+
+    asm volatile("vmptrld %[pa]; setna %[err]"
+                 : [err] "=rm"(err)
+                 : [pa] "m"(pa)
+                 : "cc", "memory");
+    return err ? -EIO : 0;
+}
+
+static __always_inline u64 airlock_vmx_ptrst(void)
+{
+    u64 pa = ~0ULL;
+
+    asm volatile("vmptrst %[pa]" : [pa] "=m"(pa) :: "cc", "memory");
+    return pa;
+}
+
+static __always_inline void airlock_vmwrite(unsigned long field, u64 val)
+{
+    asm volatile("vmwrite %1, %0" :: "r"(field), "rm"(val) : "cc");
+}
+
+static __always_inline u64 airlock_vmread(unsigned long field)
+{
+    u64 val = 0;
+
+    asm volatile("vmread %1, %0" : "=rm"(val) : "r"(field) : "cc");
+    return val;
+}
+
+static __always_inline void airlock_invept(u64 eptp)
+{
+    struct {
+        u64 eptp;
+        u64 rsvd;
+    } desc = { .eptp = eptp, .rsvd = 0 };
+    u64 ept_cap = 0;
+    unsigned long type;
+
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
+    if (ept_cap & (1ULL << 25))
+        type = 1UL; /* single-context */
+    else if (ept_cap & (1ULL << 26))
+        type = 2UL; /* all-context */
+    else
+        return;
+
+    /* `invept (%rcx), %rax` = 66 0f 38 80 01 */
+    asm volatile(".byte 0x66, 0x0f, 0x38, 0x80, 0x01"
+                 :: "a"(type), "c"(&desc) : "cc", "memory");
+}
+
+static __always_inline void airlock_invvpid_all(void)
+{
+    struct {
+        u64 vpid;
+        u64 gva;
+    } desc = { 0, 0 };
+    u64 ept_cap = 0;
+    unsigned long type = 2UL;
+
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
+    if (!(ept_cap & (1ULL << 42)))
+        return;
+    /* `invvpid (%rcx), %rax` = 66 0f 38 81 01 */
+    asm volatile(".byte 0x66, 0x0f, 0x38, 0x81, 0x01"
+                 :: "a"(type), "c"(&desc) : "cc", "memory");
+}
+
+static __always_inline unsigned long airlock_read_cr4_raw(void)
+{
+    unsigned long val;
+
+    asm volatile("mov %%cr4, %0" : "=r"(val) :: "memory");
+    return val;
+}
+
+static __always_inline void airlock_write_cr4_raw(unsigned long val)
+{
+    asm volatile("mov %0, %%cr4" :: "r"(val) : "memory");
+}
+
+static int airlock_vmx_enter_root_irqoff(u32 cpu, unsigned long *out_orig_cr4,
+                                         bool *out_did_vmxon)
+{
+    struct page *vx_page = per_cpu(airlock_vmxon_page, cpu);
+    u64 vx_pa = per_cpu(airlock_vmxon_pa, cpu);
+    u64 feat_ctl = 0, basic = 0, cr4_f0 = 0, cr4_f1 = 0;
+    unsigned long orig_cr4, new_cr4;
+
+    if (!vx_page || !vx_pa)
+        return -ENOMEM;
+
+    orig_cr4 = airlock_read_cr4_raw();
+    *out_orig_cr4 = orig_cr4;
+    if (orig_cr4 & X86_CR4_VMXE) {
+        /* Host CPU is already in VMX root operation (e.g. `kvm_intel` loaded). */
+        *out_did_vmxon = false;
+        return 0;
+    }
+
+    rdmsrq(AIRLOCK_MSR_IA32_FEATURE_CONTROL, feat_ctl);
+    if (!(feat_ctl & 0x1ULL)) {
+        feat_ctl |= 0x5ULL; /* LOCKED | ENABLE_VMXON_OUTSIDE_SMX */
+        wrmsrq(AIRLOCK_MSR_IA32_FEATURE_CONTROL, feat_ctl);
+    } else if (!(feat_ctl & 0x4ULL)) {
+        return -EOPNOTSUPP;
+    }
+
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_BASIC, basic);
+    *(u32 *)page_address(vx_page) = (u32)(basic & 0x7fffffffULL);
+
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_CR4_FIXED0, cr4_f0);
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_CR4_FIXED1, cr4_f1);
+    new_cr4 = ((orig_cr4 | X86_CR4_VMXE | (unsigned long)cr4_f0) & (unsigned long)cr4_f1);
+    airlock_write_cr4_raw(new_cr4);
+
+    if (airlock_vmx_on(vx_pa) != 0) {
+        airlock_write_cr4_raw(orig_cr4);
+        return -EIO;
+    }
+    *out_did_vmxon = true;
+    return 0;
+}
+
+static __always_inline void airlock_vmx_leave_root_irqoff(unsigned long orig_cr4,
+                                                          bool did_vmxon)
+{
+    if (did_vmxon) {
+        airlock_vmx_off();
+        airlock_write_cr4_raw(orig_cr4);
+    }
+}
+
+static __always_inline u64 airlock_read_tss_base(const struct desc_ptr *gdt, u16 tr_sel)
+{
+    const u8 *p;
+    u16 off = tr_sel & ~7U;
+
+    if (!gdt->address || (u32)off + 15U > (u32)gdt->size)
+        return 0;
+    p = (const u8 *)gdt->address + off;
+    return ((u64)(*(const u32 *)(p + 8)) << 32) |
+           ((u64)p[7] << 24) |
+           ((u64)p[4] << 16) |
+           (u64)(*(const u16 *)(p + 2));
+}
+
+static void airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
+                                         const struct desc_ptr *host_idt)
+{
+    u16 tr_sel = (u16)native_store_tr();
+    u64 sysenter_cs = 0, sysenter_esp = 0, sysenter_eip = 0;
+    u64 host_pat = 0, host_efer = 0;
+    u64 host_fs_base = 0, host_gs_base = 0;
+
+    rdmsrq(MSR_IA32_SYSENTER_CS, sysenter_cs);
+    rdmsrq(MSR_IA32_SYSENTER_ESP, sysenter_esp);
+    rdmsrq(MSR_IA32_SYSENTER_EIP, sysenter_eip);
+    rdmsrq(MSR_IA32_CR_PAT, host_pat);
+    rdmsrq(MSR_EFER, host_efer);
+    rdmsrq(MSR_FS_BASE, host_fs_base);
+    rdmsrq(MSR_GS_BASE, host_gs_base);
+
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_CS_SEL, __KERNEL_CS);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_SS_SEL, __KERNEL_DS);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_DS_SEL, 0);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_ES_SEL, 0);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_FS_SEL, 0);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_GS_SEL, 0);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_TR_SEL, tr_sel & ~7U);
+
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_CR0, read_cr0());
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_CR3, __read_cr3());
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_CR4, airlock_read_cr4_raw());
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_FS_BASE, host_fs_base);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_GS_BASE, host_gs_base);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_TR_BASE, airlock_read_tss_base(host_gdt, tr_sel));
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_GDTR_BASE, host_gdt->address);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_IDTR_BASE, host_idt->address);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_SYSENTER_CS, (u32)sysenter_cs);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_SYSENTER_ESP, sysenter_esp);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_SYSENTER_EIP, sysenter_eip);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_IA32_PAT, host_pat);
+    airlock_vmwrite(AIRLOCK_VMCS_HOST_IA32_EFER, host_efer);
+}
+
+static __always_inline void airlock_vmx_write_seg(unsigned long sel_f,
+                                                  unsigned long base_f,
+                                                  unsigned long lim_f,
+                                                  unsigned long ar_f,
+                                                  const struct airlock_vmx_seg *s)
+{
+    airlock_vmwrite(sel_f, s->selector);
+    airlock_vmwrite(base_f, s->base);
+    airlock_vmwrite(lim_f, s->limit);
+    airlock_vmwrite(ar_f, s->ar);
+}
+
+int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
+                               u64 vmcs_pa, void *vmcs_va,
+                               u8 *fpu_buf, u64 guest_xcr0,
+                               const u32 *kick_flag, u32 *on_cpu_slot,
+                               u8 *vmcs_initialized)
+{
+    bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
+    bool has_rdtscp = boot_cpu_has(X86_FEATURE_RDTSCP);
+    u64 host_xcr0 = 0;
+    u32 xmask = 0x7;
+    u64 cr0_f0 = 0, cr0_f1 = 0, cr4_f0 = 0, cr4_f1 = 0;
+    u64 cr0_gh_mask, cr4_gh_mask;
+    unsigned long irq_flags;
+    int result = 0;
+
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_CR0_FIXED0, cr0_f0);
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_CR0_FIXED1, cr0_f1);
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_CR4_FIXED0, cr4_f0);
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_CR4_FIXED1, cr4_f1);
+
+    /* With Unrestricted Guest (`URG=1`), PE and PG are permitted to be 0 in GUEST_CR0. */
+    cr0_f0 &= ~(X86_CR0_PE | X86_CR0_PG);
+    /* Intercept CR0.PG/PE/CD/NW + fixed bits so LME->LMA transitions & UC caching stay exact. */
+    cr0_gh_mask = cr0_f0 | (~cr0_f1) | X86_CR0_PG | X86_CR0_PE | X86_CR0_CD | X86_CR0_NW;
+    cr4_gh_mask = cr4_f0 | (~cr4_f1);
+
+    kernel_fpu_begin_mask(0);
+
+    if (has_xsave) {
+        host_xcr0 = airlock_xgetbv0();
+        xmask = (u32)(host_xcr0 & 0x7);
+    }
+
+    airlock_fpu_restore_guest(fpu_buf, has_xsave, xmask);
+    if (has_xsave && (guest_xcr0 & host_xcr0) == guest_xcr0 && guest_xcr0 != host_xcr0)
+        airlock_xsetbv0(guest_xcr0);
+
+    local_irq_save(irq_flags);
+    {
+        u32 cpu = (u32)raw_smp_processor_id();
+        unsigned long orig_cr4 = 0;
+        bool did_vmxon = false;
+
+        WRITE_ONCE(*on_cpu_slot, cpu);
+        smp_mb();
+
+        if (need_resched() || signal_pending(current) || kthread_should_stop() ||
+            READ_ONCE(*kick_flag) != 0) {
+            result = 1;
+        } else {
+            result = airlock_vmx_enter_root_irqoff(cpu, &orig_cr4, &did_vmxon);
+            if (result == 0) {
+                u64 saved_vmcs_pa = did_vmxon ? ~0ULL : airlock_vmx_ptrst();
+                struct desc_ptr host_gdt, host_idt;
+                u64 host_star = 0, host_lstar = 0, host_cstar = 0, host_sfmask = 0;
+                u64 host_kgs = 0, host_tsc_aux = 0;
+                unsigned long host_cr2;
+                u32 dirty = st->dirty_mask;
+
+                native_store_gdt(&host_gdt);
+                store_idt(&host_idt);
+
+                if (!(*vmcs_initialized)) {
+                    u64 basic = 0;
+
+                    rdmsrq(AIRLOCK_MSR_IA32_VMX_BASIC, basic);
+                    *(u32 *)vmcs_va = (u32)(basic & 0x7fffffffULL);
+                    if (airlock_vmx_clear(vmcs_pa) != 0) {
+                        result = -EIO;
+                        goto out_leave_vmx;
+                    }
+                    *vmcs_initialized = 1;
+                    dirty = AIRLOCK_VMX_DIRTY_ALL;
+                }
+
+                if (airlock_vmx_ptrld(vmcs_pa) != 0) {
+                    result = -EIO;
+                    goto out_leave_vmx;
+                }
+
+                if (dirty & AIRLOCK_VMX_DIRTY_INIT) {
+                    airlock_vmwrite(AIRLOCK_VMCS_LINK_POINTER, ~0ULL);
+                    airlock_vmwrite(AIRLOCK_VMCS_PIN_BASED_CTLS, st->pin_ctls);
+                    airlock_vmwrite(AIRLOCK_VMCS_SECONDARY_CTLS, st->proc2_ctls);
+                    airlock_vmwrite(AIRLOCK_VMCS_EXCEPTION_BITMAP, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_PF_EC_MASK, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_PF_EC_MATCH, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_CR3_TARGET_COUNT, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_VM_EXIT_CTLS, st->exit_ctls);
+                    airlock_vmwrite(AIRLOCK_VMCS_EXIT_MSR_STORE_CNT, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_EXIT_MSR_LOAD_CNT, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_ENTRY_MSR_LOAD_CNT, 0);
+                    airlock_vmwrite(AIRLOCK_VMCS_MSR_BITMAP, st->msr_bitmap_pa);
+                    airlock_vmwrite(AIRLOCK_VMCS_CR0_GH_MASK, cr0_gh_mask);
+                    airlock_vmwrite(AIRLOCK_VMCS_CR4_GH_MASK, cr4_gh_mask);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_PENDING_DBG, 0);
+                    if (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID)
+                        airlock_vmwrite(AIRLOCK_VMCS_VPID, st->vpid);
+                }
+
+                /* Always refresh per-CPU host state (kthread may migrate across CPUs). */
+                airlock_vmx_write_host_state(&host_gdt, &host_idt);
+
+                if (dirty & AIRLOCK_VMX_DIRTY_EPTP)
+                    airlock_vmwrite(AIRLOCK_VMCS_EPT_POINTER, st->eptp);
+                if (dirty & AIRLOCK_VMX_DIRTY_TSC_OFFSET)
+                    airlock_vmwrite(AIRLOCK_VMCS_TSC_OFFSET, st->tsc_offset);
+                if (dirty & AIRLOCK_VMX_DIRTY_RIP_RFLAGS) {
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_RIP, st->rip);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_RFLAGS, st->rflags | 0x2ULL);
+                }
+                if (dirty & AIRLOCK_VMX_DIRTY_RSP)
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_RSP, st->gprs[4]);
+                if (dirty & AIRLOCK_VMX_DIRTY_CRS) {
+                    u64 hw_cr0 = ((st->cr0 & ~(X86_CR0_CD | X86_CR0_NW)) | cr0_f0) & cr0_f1;
+                    u64 hw_cr4 = (st->cr4 | cr4_f0) & cr4_f1;
+
+                    airlock_vmwrite(AIRLOCK_VMCS_CR0_READ_SHADOW, st->cr0);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_CR0, hw_cr0);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_CR3, st->cr3);
+                    airlock_vmwrite(AIRLOCK_VMCS_CR4_READ_SHADOW, st->cr4);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_CR4, hw_cr4);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_DR7, st->dr7);
+                }
+                if (dirty & AIRLOCK_VMX_DIRTY_SEGS) {
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_CS_SEL, AIRLOCK_VMCS_GUEST_CS_BASE,
+                                          AIRLOCK_VMCS_GUEST_CS_LIMIT, AIRLOCK_VMCS_GUEST_CS_AR, &st->cs);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_SS_SEL, AIRLOCK_VMCS_GUEST_SS_BASE,
+                                          AIRLOCK_VMCS_GUEST_SS_LIMIT, AIRLOCK_VMCS_GUEST_SS_AR, &st->ss);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_DS_SEL, AIRLOCK_VMCS_GUEST_DS_BASE,
+                                          AIRLOCK_VMCS_GUEST_DS_LIMIT, AIRLOCK_VMCS_GUEST_DS_AR, &st->ds);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_ES_SEL, AIRLOCK_VMCS_GUEST_ES_BASE,
+                                          AIRLOCK_VMCS_GUEST_ES_LIMIT, AIRLOCK_VMCS_GUEST_ES_AR, &st->es);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_FS_SEL, AIRLOCK_VMCS_GUEST_FS_BASE,
+                                          AIRLOCK_VMCS_GUEST_FS_LIMIT, AIRLOCK_VMCS_GUEST_FS_AR, &st->fs);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_GS_SEL, AIRLOCK_VMCS_GUEST_GS_BASE,
+                                          AIRLOCK_VMCS_GUEST_GS_LIMIT, AIRLOCK_VMCS_GUEST_GS_AR, &st->gs);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_TR_SEL, AIRLOCK_VMCS_GUEST_TR_BASE,
+                                          AIRLOCK_VMCS_GUEST_TR_LIMIT, AIRLOCK_VMCS_GUEST_TR_AR, &st->tr);
+                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_LDTR_SEL, AIRLOCK_VMCS_GUEST_LDTR_BASE,
+                                          AIRLOCK_VMCS_GUEST_LDTR_LIMIT, AIRLOCK_VMCS_GUEST_LDTR_AR, &st->ldtr);
+                }
+                if (dirty & AIRLOCK_VMX_DIRTY_DT) {
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_GDTR_BASE, st->gdtr_base);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_GDTR_LIMIT, st->gdtr_limit);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IDTR_BASE, st->idtr_base);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IDTR_LIMIT, st->idtr_limit);
+                }
+                if (dirty & (AIRLOCK_VMX_DIRTY_MSRS | AIRLOCK_VMX_DIRTY_CRS)) {
+                    u32 entry_ctls = st->entry_ctls_base;
+
+                    if (st->efer & EFER_LMA)
+                        entry_ctls |= AIRLOCK_VM_ENTRY_IA32E_MODE;
+                    else
+                        entry_ctls &= ~AIRLOCK_VM_ENTRY_IA32E_MODE;
+
+                    airlock_vmwrite(AIRLOCK_VMCS_VM_ENTRY_CTLS, entry_ctls);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IA32_EFER, st->efer);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IA32_PAT, st->pat);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_SYSENTER_CS, (u32)st->sysenter_cs);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_SYSENTER_ESP, st->sysenter_esp);
+                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_SYSENTER_EIP, st->sysenter_eip);
+                }
+                st->dirty_mask = 0;
+
+                {
+                    u32 proc_ctls = st->proc_ctls;
+
+                    if (st->irq_window_exit)
+                        proc_ctls |= AIRLOCK_CPU_BASED_INTR_WINDOW;
+                    else
+                        proc_ctls &= ~AIRLOCK_CPU_BASED_INTR_WINDOW;
+                    airlock_vmwrite(AIRLOCK_VMCS_PROC_BASED_CTLS, proc_ctls);
+                }
+
+                airlock_vmwrite(AIRLOCK_VMCS_GUEST_INTR_STATE, st->interruptibility_state);
+                airlock_vmwrite(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE, st->activity_state);
+                airlock_vmwrite(AIRLOCK_VMCS_ENTRY_INTR_INFO, st->entry_intr_info);
+                if (st->entry_intr_info & (1U << 31)) {
+                    if (st->entry_intr_info & (1U << 11))
+                        airlock_vmwrite(AIRLOCK_VMCS_ENTRY_EXC_ERR, st->entry_exception_err);
+                    airlock_vmwrite(AIRLOCK_VMCS_ENTRY_INSN_LEN, st->entry_insn_len);
+                }
+                st->entry_intr_info = 0;
+
+                if (st->flush_ept) {
+                    airlock_invept(st->eptp);
+                    if (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID)
+                        airlock_invvpid_all();
+                    st->flush_ept = 0;
+                }
+
+                host_cr2 = read_cr2();
+                if (host_cr2 != st->cr2)
+                    write_cr2(st->cr2);
+
+                rdmsrq(MSR_STAR, host_star);
+                rdmsrq(MSR_LSTAR, host_lstar);
+                rdmsrq(MSR_CSTAR, host_cstar);
+                rdmsrq(MSR_SYSCALL_MASK, host_sfmask);
+                rdmsrq(MSR_KERNEL_GS_BASE, host_kgs);
+                wrmsrq(MSR_STAR, st->star);
+                wrmsrq(MSR_LSTAR, st->lstar);
+                wrmsrq(MSR_CSTAR, st->cstar);
+                wrmsrq(MSR_SYSCALL_MASK, st->sfmask);
+                wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+                if (has_rdtscp) {
+                    rdmsrq(MSR_TSC_AUX, host_tsc_aux);
+                    if (host_tsc_aux != st->tsc_aux)
+                        wrmsrq(MSR_TSC_AUX, st->tsc_aux);
+                }
+
+                /* VMCS is always in `clear` state on slice entry, so launched == 0 (`vmlaunch`). */
+                {
+                    int enter_rc = airlock_vmx_vmenter(st->gprs, 0);
+
+                    if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
+                        wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+
+                    native_load_gdt(&host_gdt);
+                    native_load_idt(&host_idt);
+
+                    st->cr2 = read_cr2();
+                    if (st->cr2 != host_cr2)
+                        write_cr2(host_cr2);
+
+                    rdmsrq(MSR_STAR, st->star);
+                    rdmsrq(MSR_LSTAR, st->lstar);
+                    rdmsrq(MSR_CSTAR, st->cstar);
+                    rdmsrq(MSR_SYSCALL_MASK, st->sfmask);
+                    rdmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+                    wrmsrq(MSR_STAR, host_star);
+                    wrmsrq(MSR_LSTAR, host_lstar);
+                    wrmsrq(MSR_CSTAR, host_cstar);
+                    wrmsrq(MSR_SYSCALL_MASK, host_sfmask);
+                    wrmsrq(MSR_KERNEL_GS_BASE, host_kgs);
+                    if (has_rdtscp && host_tsc_aux != st->tsc_aux)
+                        wrmsrq(MSR_TSC_AUX, host_tsc_aux);
+
+                    if (enter_rc != 0) {
+                        st->vmx_insn_err = (enter_rc == 1) ?
+                            (u32)airlock_vmread(AIRLOCK_VMCS_VM_INSN_ERR) : 0xffffU;
+                        st->exit_reason = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_REASON);
+                        st->exit_qual = airlock_vmread(AIRLOCK_VMCS_EXIT_QUAL);
+                        pr_err("VMX entry failed (rc=%d insn_err=%u exit_reason=0x%x qual=0x%llx rip=0x%llx cr0=0x%llx cr4=0x%llx efer=0x%llx)\n",
+                               enter_rc, st->vmx_insn_err, st->exit_reason,
+                               st->exit_qual, st->rip, st->cr0, st->cr4, st->efer);
+                        result = -EIO;
+                    } else {
+                        u32 basic_reason;
+                        u64 hw_cr0, hw_cr4;
+
+                        st->vmx_insn_err = 0;
+                        st->exit_reason = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_REASON);
+                        if (st->exit_reason & (1U << 31)) {
+                            st->exit_qual = airlock_vmread(AIRLOCK_VMCS_EXIT_QUAL);
+                            pr_err("VMX VM-entry failure reason=0x%x qual=0x%llx rip=0x%llx cr0=0x%llx cr4=0x%llx efer=0x%llx cs_ar=0x%x ss_ar=0x%x tr_ar=0x%x\n",
+                                   st->exit_reason, st->exit_qual, st->rip,
+                                   st->cr0, st->cr4, st->efer,
+                                   st->cs.ar, st->ss.ar, st->tr.ar);
+                            result = -EIO;
+                            goto out_clear_vmcs;
+                        }
+
+                        basic_reason = st->exit_reason & 0xffffU;
+                        st->exit_qual = airlock_vmread(AIRLOCK_VMCS_EXIT_QUAL);
+                        st->exit_intr_info = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INTR_INFO);
+                        st->exit_intr_err = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INTR_ERR);
+                        st->idt_vectoring_info = (u32)airlock_vmread(AIRLOCK_VMCS_IDT_VEC_INFO);
+                        st->idt_vectoring_err = (u32)airlock_vmread(AIRLOCK_VMCS_IDT_VEC_ERR);
+                        st->exit_insn_len = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INSN_LEN);
+                        st->exit_insn_info = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INSN_INFO);
+
+                        st->rip = airlock_vmread(AIRLOCK_VMCS_GUEST_RIP);
+                        st->gprs[4] = airlock_vmread(AIRLOCK_VMCS_GUEST_RSP);
+                        st->rflags = airlock_vmread(AIRLOCK_VMCS_GUEST_RFLAGS);
+                        st->interruptibility_state = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_INTR_STATE);
+                        st->activity_state = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE);
+
+                        hw_cr0 = airlock_vmread(AIRLOCK_VMCS_GUEST_CR0);
+                        hw_cr4 = airlock_vmread(AIRLOCK_VMCS_GUEST_CR4);
+                        st->cr0 = (hw_cr0 & ~cr0_gh_mask) | (st->cr0 & cr0_gh_mask);
+                        st->cr3 = airlock_vmread(AIRLOCK_VMCS_GUEST_CR3);
+                        st->cr4 = (hw_cr4 & ~cr4_gh_mask) | (st->cr4 & cr4_gh_mask);
+                        st->efer = airlock_vmread(AIRLOCK_VMCS_GUEST_IA32_EFER);
+                        st->pat = airlock_vmread(AIRLOCK_VMCS_GUEST_IA32_PAT);
+                        st->sysenter_cs = airlock_vmread(AIRLOCK_VMCS_GUEST_SYSENTER_CS);
+                        st->sysenter_esp = airlock_vmread(AIRLOCK_VMCS_GUEST_SYSENTER_ESP);
+                        st->sysenter_eip = airlock_vmread(AIRLOCK_VMCS_GUEST_SYSENTER_EIP);
+
+                        st->cs.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_CS_SEL);
+                        st->cs.base = airlock_vmread(AIRLOCK_VMCS_GUEST_CS_BASE);
+                        st->cs.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_CS_LIMIT);
+                        st->cs.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_CS_AR);
+                        st->ss.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_SS_SEL);
+                        st->ss.base = airlock_vmread(AIRLOCK_VMCS_GUEST_SS_BASE);
+                        st->ss.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_SS_LIMIT);
+                        st->ss.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_SS_AR);
+                        st->ds.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_DS_SEL);
+                        st->ds.base = airlock_vmread(AIRLOCK_VMCS_GUEST_DS_BASE);
+                        st->ds.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_DS_LIMIT);
+                        st->ds.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_DS_AR);
+                        st->es.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_ES_SEL);
+                        st->es.base = airlock_vmread(AIRLOCK_VMCS_GUEST_ES_BASE);
+                        st->es.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_ES_LIMIT);
+                        st->es.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_ES_AR);
+                        st->fs.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_FS_SEL);
+                        st->fs.base = airlock_vmread(AIRLOCK_VMCS_GUEST_FS_BASE);
+                        st->fs.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_FS_LIMIT);
+                        st->fs.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_FS_AR);
+                        st->gs.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_GS_SEL);
+                        st->gs.base = airlock_vmread(AIRLOCK_VMCS_GUEST_GS_BASE);
+                        st->gs.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_GS_LIMIT);
+                        st->gs.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_GS_AR);
+                        st->tr.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_TR_SEL);
+                        st->tr.base = airlock_vmread(AIRLOCK_VMCS_GUEST_TR_BASE);
+                        st->tr.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_TR_LIMIT);
+                        st->tr.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_TR_AR);
+                        st->ldtr.selector = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_LDTR_SEL);
+                        st->ldtr.base = airlock_vmread(AIRLOCK_VMCS_GUEST_LDTR_BASE);
+                        st->ldtr.limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_LDTR_LIMIT);
+                        st->ldtr.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_LDTR_AR);
+                        st->gdtr_base = airlock_vmread(AIRLOCK_VMCS_GUEST_GDTR_BASE);
+                        st->gdtr_limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_GDTR_LIMIT);
+                        st->idtr_base = airlock_vmread(AIRLOCK_VMCS_GUEST_IDTR_BASE);
+                        st->idtr_limit = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_IDTR_LIMIT);
+
+                        if (basic_reason == AIRLOCK_EXIT_REASON_EPT_VIOLATION ||
+                            basic_reason == AIRLOCK_EXIT_REASON_EPT_MISCONFIG) {
+                            st->guest_phys_addr = airlock_vmread(AIRLOCK_VMCS_GUEST_PHYS_ADDR);
+                            st->guest_linear_addr = airlock_vmread(AIRLOCK_VMCS_GUEST_LINEAR_ADDR);
+                        }
+                    }
+                }
+
+out_clear_vmcs:
+                /* Flush VMCS back to RAM (`clear` state) before leaving VMX root / migrating. */
+                (void)airlock_vmx_clear(vmcs_pa);
+                if (!did_vmxon && saved_vmcs_pa != ~0ULL && saved_vmcs_pa != vmcs_pa)
+                    (void)airlock_vmx_ptrld(saved_vmcs_pa);
+out_leave_vmx:
+                airlock_vmx_leave_root_irqoff(orig_cr4, did_vmxon);
+            }
+        }
+
+        WRITE_ONCE(*on_cpu_slot, U32_MAX);
+    }
+    local_irq_restore(irq_flags);
+
+    if (has_xsave && airlock_xgetbv0() != host_xcr0)
+        airlock_xsetbv0(host_xcr0);
+    airlock_fpu_save_guest(fpu_buf, has_xsave, xmask);
+
+    kernel_fpu_end();
+    return result;
 }
 
 /* =========================================================================

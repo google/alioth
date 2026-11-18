@@ -62,6 +62,111 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u32 *last_pcpu);
 
+/*
+ * KVM-independent Intel VT-x (`VMX` + `EPT`) state & per-slice guest entry.
+ */
+struct airlock_vmx_seg {
+    u64 base;
+    u32 limit;
+    u32 ar;
+    u16 selector;
+    u16 _pad[3];
+};
+
+#define AIRLOCK_VMX_DIRTY_INIT        (1U << 0)
+#define AIRLOCK_VMX_DIRTY_RIP_RFLAGS  (1U << 1)
+#define AIRLOCK_VMX_DIRTY_RSP         (1U << 2)
+#define AIRLOCK_VMX_DIRTY_CRS         (1U << 3)
+#define AIRLOCK_VMX_DIRTY_SEGS        (1U << 4)
+#define AIRLOCK_VMX_DIRTY_DT          (1U << 5)
+#define AIRLOCK_VMX_DIRTY_MSRS        (1U << 6)
+#define AIRLOCK_VMX_DIRTY_TSC_OFFSET  (1U << 7)
+#define AIRLOCK_VMX_DIRTY_EPTP        (1U << 8)
+#define AIRLOCK_VMX_DIRTY_ALL         0x01ffU
+
+struct airlock_vmx_state {
+    u64 gprs[16];
+    u64 rip;
+    u64 rflags;
+
+    u64 cr0;
+    u64 cr2;
+    u64 cr3;
+    u64 cr4;
+    u64 dr6;
+    u64 dr7;
+    u64 efer;
+    u64 pat;
+    u64 sysenter_cs;
+    u64 sysenter_esp;
+    u64 sysenter_eip;
+    u64 star;
+    u64 lstar;
+    u64 cstar;
+    u64 sfmask;
+    u64 kernel_gs_base;
+    u64 tsc_aux;
+    u64 tsc_offset;
+
+    struct airlock_vmx_seg cs;
+    struct airlock_vmx_seg ss;
+    struct airlock_vmx_seg ds;
+    struct airlock_vmx_seg es;
+    struct airlock_vmx_seg fs;
+    struct airlock_vmx_seg gs;
+    struct airlock_vmx_seg tr;
+    struct airlock_vmx_seg ldtr;
+
+    u64 gdtr_base;
+    u32 gdtr_limit;
+    u32 _pad_gdtr;
+    u64 idtr_base;
+    u32 idtr_limit;
+    u32 _pad_idtr;
+
+    u64 eptp;
+    u64 msr_bitmap_pa;
+    u32 pin_ctls;
+    u32 proc_ctls;
+    u32 proc2_ctls;
+    u32 exit_ctls;
+    u32 entry_ctls_base;
+    u16 vpid;
+    u8  flush_ept;
+    u8  irq_window_exit;
+    u32 interruptibility_state;
+    u32 activity_state;
+    u32 entry_intr_info;
+    u32 entry_exception_err;
+    u32 entry_insn_len;
+    u32 dirty_mask;
+
+    /* Outputs populated on VM-exit */
+    u32 exit_reason;
+    u32 exit_intr_info;
+    u32 exit_intr_err;
+    u32 idt_vectoring_info;
+    u32 idt_vectoring_err;
+    u32 exit_insn_len;
+    u32 exit_insn_info;
+    u32 vmx_insn_err;
+    u64 exit_qual;
+    u64 guest_phys_addr;
+    u64 guest_linear_addr;
+};
+
+/*
+ * Returns:
+ *   0 = guest entered and exited normally (`state->exit_reason` populated)
+ *   1 = pre-entry abort (`need_resched`, `signal_pending`, `kthread_should_stop`, or `*kick_flag`)
+ *  <0 = hardware VMX failure (`VMXON` / `VMPTRLD` / `VMLAUNCH`)
+ */
+int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
+                               u64 vmcs_pa, void *vmcs_va,
+                               u8 *fpu_buf, u64 guest_xcr0,
+                               const u32 *kick_flag, u32 *on_cpu_slot,
+                               u8 *vmcs_initialized);
+
 /* Executable `.cwasm` W^X code backing (`vmap` + `lookup_address` PAGE_KERNEL_ROX) */
 struct airlock_exec_buf;
 int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
