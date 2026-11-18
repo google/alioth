@@ -905,6 +905,7 @@ void airlock_kapi_eventfd_unbind(struct airlock_eventfd *efd)
 struct airlock_iommu_ctx {
     struct mutex         lock;
     struct iommu_domain *domain;
+    bool                 no_iommu_cache;
 };
 
 struct airlock_msix_slot {
@@ -975,19 +976,28 @@ int airlock_kapi_iommu_alloc_for_bdf(u16 bdf, struct airlock_iommu_ctx **out_ctx
 int airlock_kapi_iommu_map(struct airlock_iommu_ctx *ctx, u64 iova, u64 paddr,
                            u64 size, bool readable, bool writable)
 {
-    int prot = IOMMU_CACHE;
+    int base_prot = 0;
+    int prot;
     int ret;
 
     if (!ctx || !ctx->domain || !size)
         return -EINVAL;
     if (readable)
-        prot |= IOMMU_READ;
+        base_prot |= IOMMU_READ;
     if (writable)
-        prot |= IOMMU_WRITE;
+        base_prot |= IOMMU_WRITE;
 
     mutex_lock(&ctx->lock);
+    prot = ctx->no_iommu_cache ? base_prot : (base_prot | IOMMU_CACHE);
     ret = iommu_map(ctx->domain, (unsigned long)iova, (phys_addr_t)paddr,
                     (size_t)size, prot, GFP_KERNEL);
+    if (ret == -EINVAL && !ctx->no_iommu_cache) {
+        /* Fallback for IOMMUs without snoop-control (`ecap.SC=0` on older kernels). */
+        ret = iommu_map(ctx->domain, (unsigned long)iova, (phys_addr_t)paddr,
+                        (size_t)size, base_prot, GFP_KERNEL);
+        if (ret == 0)
+            ctx->no_iommu_cache = true;
+    }
     mutex_unlock(&ctx->lock);
     return ret;
 }
@@ -1107,13 +1117,6 @@ static void airlock_pci_reset_hw_locked(struct airlock_pci_dev *adev)
     pci_clear_master(adev->pdev);
     airlock_pci_release_msix_locked(adev);
 
-    pci_intx(adev->pdev, 0);
-    if (!pci_read_config_word(adev->pdev, PCI_COMMAND, &cmd)) {
-        cmd = (cmd & ~PCI_COMMAND_MASTER) |
-              PCI_COMMAND_MEMORY | PCI_COMMAND_IO | PCI_COMMAND_INTX_DISABLE;
-        pci_write_config_word(adev->pdev, PCI_COMMAND, cmd);
-    }
-
     if (adev->has_virtio_common) {
         void __iomem *status_reg = (u8 __iomem *)adev->bar_iomap[adev->virtio_common_bar] +
                                    adev->virtio_common_off + AIRLOCK_VIRTIO_COMMON_STATUS_OFF;
@@ -1125,6 +1128,16 @@ static void airlock_pci_reset_hw_locked(struct airlock_pci_dev *adev)
                 break;
             cpu_relax();
         }
+    } else {
+        /* Best-effort hardware FLR / PM reset for physical bare-metal PCIe endpoints. */
+        (void)pci_reset_function(adev->pdev);
+    }
+
+    pci_intx(adev->pdev, 0);
+    if (!pci_read_config_word(adev->pdev, PCI_COMMAND, &cmd)) {
+        cmd = (cmd & ~PCI_COMMAND_MASTER) |
+              PCI_COMMAND_MEMORY | PCI_COMMAND_IO | PCI_COMMAND_INTX_DISABLE;
+        pci_write_config_word(adev->pdev, PCI_COMMAND, cmd);
     }
 }
 
@@ -1199,6 +1212,8 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
                bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7, ret);
         goto err_release_owner;
     }
+    if (iommu_ctx->domain->ops && iommu_ctx->domain->ops->enforce_cache_coherency)
+        (void)iommu_ctx->domain->ops->enforce_cache_coherency(iommu_ctx->domain);
 
     ret = pci_enable_device(pdev);
     if (ret)
@@ -1324,6 +1339,8 @@ int airlock_kapi_pci_set_iommu(struct airlock_pci_dev *adev,
         mutex_unlock(&adev->lock);
         return ret;
     }
+    if (new_ctx->domain->ops && new_ctx->domain->ops->enforce_cache_coherency)
+        (void)new_ctx->domain->ops->enforce_cache_coherency(new_ctx->domain);
     adev->iommu_ctx = new_ctx;
     mutex_unlock(&adev->lock);
     return 0;
