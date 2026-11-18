@@ -20,8 +20,9 @@ use std::ptr::null_mut;
 use libc::{MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE, mmap, munmap};
 use vmm_core::host::abi::{
     GPR_R8, GPR_R9, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14, GPR_R15, GPR_RAX, GPR_RBP,
-    GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI, GPR_RSP, RawCpuid, RawSegReg, RawVmEntry,
-    RawVmExit, SYNC_REG_GPRS, SYNC_REG_RIP_RFLAGS, SYNC_REG_SREGS, VcpuCommPage,
+    GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI, GPR_RSP, HvArchFeature, RegEntry, SEG_BASE_DS,
+    SEG_BASE_ES, SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SegRegAbi, SYNC_GPRS, SYNC_PC_PSTATE,
+    SYNC_SYSREGS, VcpuCommPage, VmEntryAbi, VmExitAbi,
 };
 use vmm_core::host::arch::{DtReg, DtRegVal, Reg, SReg, SegReg, SegRegVal};
 use vmm_core::host::{HvError, HvResult, MpState, RegId, RegVal, VmEntry, VmExit};
@@ -264,118 +265,125 @@ fn write_gpr(kvm_regs: &mut KvmRegs, reg: Reg, val: u64) {
 }
 
 fn copy_kvm_regs_to_comm(regs: &KvmRegs, comm: &mut VcpuCommPage) {
-    comm.gprs[GPR_RAX] = regs.rax;
-    comm.gprs[GPR_RCX] = regs.rcx;
-    comm.gprs[GPR_RDX] = regs.rdx;
-    comm.gprs[GPR_RBX] = regs.rbx;
-    comm.gprs[GPR_RSP] = regs.rsp;
-    comm.gprs[GPR_RBP] = regs.rbp;
-    comm.gprs[GPR_RSI] = regs.rsi;
-    comm.gprs[GPR_RDI] = regs.rdi;
-    comm.gprs[GPR_R8] = regs.r8;
-    comm.gprs[GPR_R9] = regs.r9;
-    comm.gprs[GPR_R10] = regs.r10;
-    comm.gprs[GPR_R11] = regs.r11;
-    comm.gprs[GPR_R12] = regs.r12;
-    comm.gprs[GPR_R13] = regs.r13;
-    comm.gprs[GPR_R14] = regs.r14;
-    comm.gprs[GPR_R15] = regs.r15;
-    comm.rip = regs.rip;
-    comm.rflags = regs.rflags;
+    let x86 = comm.x86_mut();
+    x86.gprs[GPR_RAX] = regs.rax;
+    x86.gprs[GPR_RCX] = regs.rcx;
+    x86.gprs[GPR_RDX] = regs.rdx;
+    x86.gprs[GPR_RBX] = regs.rbx;
+    x86.gprs[GPR_RSP] = regs.rsp;
+    x86.gprs[GPR_RBP] = regs.rbp;
+    x86.gprs[GPR_RSI] = regs.rsi;
+    x86.gprs[GPR_RDI] = regs.rdi;
+    x86.gprs[GPR_R8] = regs.r8;
+    x86.gprs[GPR_R9] = regs.r9;
+    x86.gprs[GPR_R10] = regs.r10;
+    x86.gprs[GPR_R11] = regs.r11;
+    x86.gprs[GPR_R12] = regs.r12;
+    x86.gprs[GPR_R13] = regs.r13;
+    x86.gprs[GPR_R14] = regs.r14;
+    x86.gprs[GPR_R15] = regs.r15;
+    x86.rip = regs.rip;
+    x86.rflags = regs.rflags;
 }
 
 fn copy_comm_gprs_to_kvm(comm: &VcpuCommPage, regs: &mut KvmRegs) {
-    regs.rax = comm.gprs[GPR_RAX];
-    regs.rcx = comm.gprs[GPR_RCX];
-    regs.rdx = comm.gprs[GPR_RDX];
-    regs.rbx = comm.gprs[GPR_RBX];
-    regs.rsp = comm.gprs[GPR_RSP];
-    regs.rbp = comm.gprs[GPR_RBP];
-    regs.rsi = comm.gprs[GPR_RSI];
-    regs.rdi = comm.gprs[GPR_RDI];
-    regs.r8 = comm.gprs[GPR_R8];
-    regs.r9 = comm.gprs[GPR_R9];
-    regs.r10 = comm.gprs[GPR_R10];
-    regs.r11 = comm.gprs[GPR_R11];
-    regs.r12 = comm.gprs[GPR_R12];
-    regs.r13 = comm.gprs[GPR_R13];
-    regs.r14 = comm.gprs[GPR_R14];
-    regs.r15 = comm.gprs[GPR_R15];
+    let x86 = comm.x86();
+    regs.rax = x86.gprs[GPR_RAX];
+    regs.rcx = x86.gprs[GPR_RCX];
+    regs.rdx = x86.gprs[GPR_RDX];
+    regs.rbx = x86.gprs[GPR_RBX];
+    regs.rsp = x86.gprs[GPR_RSP];
+    regs.rbp = x86.gprs[GPR_RBP];
+    regs.rsi = x86.gprs[GPR_RSI];
+    regs.rdi = x86.gprs[GPR_RDI];
+    regs.r8 = x86.gprs[GPR_R8];
+    regs.r9 = x86.gprs[GPR_R9];
+    regs.r10 = x86.gprs[GPR_R10];
+    regs.r11 = x86.gprs[GPR_R11];
+    regs.r12 = x86.gprs[GPR_R12];
+    regs.r13 = x86.gprs[GPR_R13];
+    regs.r14 = x86.gprs[GPR_R14];
+    regs.r15 = x86.gprs[GPR_R15];
 }
 
 fn copy_kvm_sregs_to_comm(sregs: &KvmSregs, comm: &mut VcpuCommPage) {
-    comm.cr0 = sregs.cr0;
-    comm.cr2 = sregs.cr2;
-    comm.cr3 = sregs.cr3;
-    comm.cr4 = sregs.cr4;
-    comm.efer = sregs.efer;
+    let x86 = comm.x86_mut();
+    x86.cr0 = sregs.cr0;
+    x86.cr2 = sregs.cr2;
+    x86.cr3 = sregs.cr3;
+    x86.cr4 = sregs.cr4;
+    x86.efer = sregs.efer;
     let cs_seg = SegReg::Cs;
-    comm.cs = RawSegReg::from(get_kvm_seg_reg!(sregs, cs_seg));
-    comm.ds_base = sregs.ds.base;
-    comm.es_base = sregs.es.base;
-    comm.fs_base = sregs.fs.base;
-    comm.gs_base = sregs.gs.base;
-    comm.ss_base = sregs.ss.base;
+    x86.cs = SegRegAbi::from(get_kvm_seg_reg!(sregs, cs_seg));
+    x86.seg_bases[SEG_BASE_DS] = sregs.ds.base;
+    x86.seg_bases[SEG_BASE_ES] = sregs.es.base;
+    x86.seg_bases[SEG_BASE_FS] = sregs.fs.base;
+    x86.seg_bases[SEG_BASE_GS] = sregs.gs.base;
+    x86.seg_bases[SEG_BASE_SS] = sregs.ss.base;
 }
 
 fn copy_comm_sregs_to_kvm(comm: &VcpuCommPage, sregs: &mut KvmSregs) {
-    sregs.cr0 = comm.cr0;
-    sregs.cr2 = comm.cr2;
-    sregs.cr3 = comm.cr3;
-    sregs.cr4 = comm.cr4;
-    sregs.efer = comm.efer;
+    let x86 = comm.x86();
+    sregs.cr0 = x86.cr0;
+    sregs.cr2 = x86.cr2;
+    sregs.cr3 = x86.cr3;
+    sregs.cr4 = x86.cr4;
+    sregs.efer = x86.efer;
     let cs_seg = SegReg::Cs;
-    let cs_val = SegRegVal::from(comm.cs);
+    let cs_val = SegRegVal::from(x86.cs);
     set_kvm_seg_reg!(sregs, cs_seg, cs_val);
 }
 
 impl KvmVcpu {
+    fn ensure_fast_sync_regs(&mut self) -> HvResult<bool> {
+        let has_fast_sync = (self.sync_regs_cap & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
+            == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS);
+        if has_fast_sync && !self.sync_regs_valid {
+            let regs = unsafe { kvm_get_regs(&self.fd) }.map_err(io_to_hv_err)?;
+            let sregs = unsafe { kvm_get_sregs(&self.fd) }.map_err(io_to_hv_err)?;
+            let sync = unsafe { &mut self.kvm_run.s.regs };
+            sync.regs = regs;
+            sync.sregs = sregs;
+            self.sync_regs_valid = true;
+        }
+        Ok(has_fast_sync)
+    }
+
     fn flush_comm_dirty_regs(&mut self, comm: &mut VcpuCommPage) -> HvResult<()> {
         let dirty = comm.dirty_regs;
         if dirty == 0 {
             return Ok(());
         }
-        let has_fast_sync = (self.sync_regs_cap & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
-            == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS);
-
-        if has_fast_sync {
-            if !self.sync_regs_valid {
-                let regs = unsafe { kvm_get_regs(&self.fd) }.map_err(io_to_hv_err)?;
-                let sregs = unsafe { kvm_get_sregs(&self.fd) }.map_err(io_to_hv_err)?;
-                let sync = unsafe { &mut self.kvm_run.s.regs };
-                sync.regs = regs;
-                sync.sregs = sregs;
-                self.sync_regs_valid = true;
-            }
-            if (dirty & (SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS)) != 0 {
+        if self.ensure_fast_sync_regs()? {
+            if (dirty & (SYNC_GPRS | SYNC_PC_PSTATE)) != 0 {
                 let regs = unsafe { &mut self.kvm_run.s.regs.regs };
-                if (dirty & SYNC_REG_GPRS) != 0 {
+                if (dirty & SYNC_GPRS) != 0 {
                     copy_comm_gprs_to_kvm(comm, regs);
                 }
-                if (dirty & SYNC_REG_RIP_RFLAGS) != 0 {
-                    regs.rip = comm.rip;
-                    regs.rflags = comm.rflags;
+                if (dirty & SYNC_PC_PSTATE) != 0 {
+                    regs.rip = comm.x86().rip;
+                    regs.rflags = comm.x86().rflags;
                 }
                 self.kvm_run.kvm_dirty_regs |= KVM_SYNC_X86_REGS;
             }
-            if (dirty & SYNC_REG_SREGS) != 0 {
+            if (dirty & SYNC_SYSREGS) != 0 {
                 let sregs = unsafe { &mut self.kvm_run.s.regs.sregs };
                 copy_comm_sregs_to_kvm(comm, sregs);
                 self.kvm_run.kvm_dirty_regs |= KVM_SYNC_X86_SREGS;
             }
         } else {
-            if (dirty & (SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS)) != 0 {
+            if (dirty & (SYNC_GPRS | SYNC_PC_PSTATE)) != 0 {
                 let mut regs = unsafe { kvm_get_regs(&self.fd) }.map_err(io_to_hv_err)?;
-                if (dirty & SYNC_REG_GPRS) != 0 {
+                if (dirty & SYNC_GPRS) != 0 {
                     copy_comm_gprs_to_kvm(comm, &mut regs);
                 }
-                if (dirty & SYNC_REG_RIP_RFLAGS) != 0 {
-                    regs.rip = comm.rip;
-                    regs.rflags = comm.rflags;
+                if (dirty & SYNC_PC_PSTATE) != 0 {
+                    regs.rip = comm.x86().rip;
+                    regs.rflags = comm.x86().rflags;
                 }
                 unsafe { kvm_set_regs(&self.fd, &regs) }.map_err(io_to_hv_err)?;
             }
-            if (dirty & SYNC_REG_SREGS) != 0 {
+            if (dirty & SYNC_SYSREGS) != 0 {
                 let mut sregs = unsafe { kvm_get_sregs(&self.fd) }.map_err(io_to_hv_err)?;
                 copy_comm_sregs_to_kvm(comm, &mut sregs);
                 unsafe { kvm_set_sregs(&self.fd, &sregs) }.map_err(io_to_hv_err)?;
@@ -392,10 +400,42 @@ impl KvmVcpu {
             VmEntry::None => {}
             VmEntry::Io { data } => self.entry_io(data),
             VmEntry::Mmio { data } => self.entry_mmio(data),
-            VmEntry::Msr { data, error } => {
+            VmEntry::Cpuid { eax, ebx, ecx, edx } => {
+                if self.ensure_fast_sync_regs()? {
+                    let regs = unsafe { &mut self.kvm_run.s.regs.regs };
+                    regs.rax = eax as u64;
+                    regs.rbx = ebx as u64;
+                    regs.rcx = ecx as u64;
+                    regs.rdx = edx as u64;
+                    regs.rip = regs.rip.wrapping_add(2);
+                    self.kvm_run.kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+                } else {
+                    let mut regs = unsafe { kvm_get_regs(&self.fd) }.map_err(io_to_hv_err)?;
+                    regs.rax = eax as u64;
+                    regs.rbx = ebx as u64;
+                    regs.rcx = ecx as u64;
+                    regs.rdx = edx as u64;
+                    regs.rip = regs.rip.wrapping_add(2);
+                    unsafe { kvm_set_regs(&self.fd, &regs) }.map_err(io_to_hv_err)?;
+                }
+            }
+            VmEntry::SysReg { data, fault } => {
                 let msr = unsafe { &mut self.kvm_run.exit.msr };
                 msr.data = data;
-                msr.error = error;
+                msr.error = u8::from(fault);
+            }
+            VmEntry::Hypercall { ret0, ret1 } => {
+                if self.ensure_fast_sync_regs()? {
+                    let regs = unsafe { &mut self.kvm_run.s.regs.regs };
+                    regs.rax = ret0;
+                    regs.rdx = ret1;
+                    self.kvm_run.kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+                } else {
+                    let mut regs = unsafe { kvm_get_regs(&self.fd) }.map_err(io_to_hv_err)?;
+                    regs.rax = ret0;
+                    regs.rdx = ret1;
+                    unsafe { kvm_set_regs(&self.fd, &regs) }.map_err(io_to_hv_err)?;
+                }
             }
             VmEntry::InjectFault { vector, error_code } => {
                 if (self.sync_regs_cap & KVM_SYNC_X86_EVENTS) != 0 {
@@ -408,7 +448,6 @@ impl KvmVcpu {
                     self.kvm_run.kvm_dirty_regs |= KVM_SYNC_X86_EVENTS;
                 }
             }
-            VmEntry::Shutdown | VmEntry::Reboot => self.set_immediate_exit(true),
         };
 
         self.kvm_run.kvm_valid_regs =
@@ -416,17 +455,9 @@ impl KvmVcpu {
 
         let ret = unsafe { kvm_run(&self.fd) };
         let vm_exit = match ret {
-            Err(e) => match (e.kind(), entry) {
-                (ErrorKind::WouldBlock, _) => VmExit::Interrupted,
-                (ErrorKind::Interrupted, VmEntry::Shutdown) => {
-                    self.set_immediate_exit(false);
-                    VmExit::Shutdown
-                }
-                (ErrorKind::Interrupted, VmEntry::Reboot) => {
-                    self.set_immediate_exit(false);
-                    VmExit::Reboot
-                }
-                (ErrorKind::Interrupted, _) => {
+            Err(e) => match e.kind() {
+                ErrorKind::WouldBlock => VmExit::Interrupted,
+                ErrorKind::Interrupted => {
                     self.set_immediate_exit(false);
                     VmExit::Interrupted
                 }
@@ -437,12 +468,12 @@ impl KvmVcpu {
                 if (self.sync_regs_cap & KVM_SYNC_X86_REGS) != 0 {
                     let regs = unsafe { &self.kvm_run.s.regs.regs };
                     copy_kvm_regs_to_comm(regs, comm);
-                    comm.synced_regs |= SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS;
+                    comm.synced_regs |= SYNC_GPRS | SYNC_PC_PSTATE;
                 }
                 if (self.sync_regs_cap & KVM_SYNC_X86_SREGS) != 0 {
                     let sregs = unsafe { &self.kvm_run.s.regs.sregs };
                     copy_kvm_sregs_to_comm(sregs, comm);
-                    comm.synced_regs |= SYNC_REG_SREGS;
+                    comm.synced_regs |= SYNC_SYSREGS;
                 }
                 if (self.sync_regs_cap & (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS))
                     == (KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS)
@@ -465,7 +496,7 @@ impl KvmVcpu {
                     KVM_EXIT_IOAPIC_EOI => {
                         let vector = unsafe { self.kvm_run.exit.eoi.vector };
                         VmExit::Mmio {
-                            gpa: (IOAPIC_START + 0x40) as u64,
+                            gpa: IOAPIC_START + 0x40,
                             write: Some(vector as u64),
                             size: 4,
                         }
@@ -473,20 +504,25 @@ impl KvmVcpu {
                     KVM_EXIT_INTERNAL_ERROR => {
                         let ef = unsafe { self.kvm_run.exit.emulation_failure };
                         if ef.suberror == KVM_INTERNAL_ERROR_EMULATION {
-                            let (insn_len, insn_bytes) =
+                            let mut insn = [0u8; 16];
+                            let insn_len =
                                 if (ef.flags & KVM_INTERNAL_ERROR_EMULATION_FLAG_INSTRUCTION_BYTES)
                                     != 0
                                 {
-                                    (ef.insn_size.min(15), ef.insn_bytes)
+                                    let n = ef.insn_size.min(15);
+                                    insn[..n as usize]
+                                        .copy_from_slice(&ef.insn_bytes[..n as usize]);
+                                    n
                                 } else {
-                                    (0, [0u8; 15])
+                                    0
                                 };
                             VmExit::MmioFault {
                                 gpa: 0,
                                 gva: None,
+                                syndrome: 0,
                                 is_write: false,
                                 insn_len,
-                                insn_bytes,
+                                insn,
                             }
                         } else {
                             log::error!("kvm internal error suberror={:#x}", ef.suberror);
@@ -495,18 +531,21 @@ impl KvmVcpu {
                     }
                     KVM_EXIT_X86_RDMSR => {
                         let msr = unsafe { self.kvm_run.exit.msr.index };
-                        VmExit::MsrRead { msr }
+                        VmExit::SysReg {
+                            id: msr,
+                            write: None,
+                        }
                     }
                     KVM_EXIT_X86_WRMSR => {
                         let msr = unsafe { self.kvm_run.exit.msr };
-                        VmExit::MsrWrite {
-                            msr: msr.index,
-                            val: msr.data,
+                        VmExit::SysReg {
+                            id: msr.index,
+                            write: Some(msr.data),
                         }
                     }
                     KVM_EXIT_CPUID => VmExit::Cpuid {
-                        func: comm.gprs[GPR_RAX] as u32,
-                        index: comm.gprs[GPR_RCX] as u32,
+                        func: comm.x86().gprs[GPR_RAX] as u32,
+                        index: comm.x86().gprs[GPR_RCX] as u32,
                     },
                     reason => {
                         log::error!("unknown kvm exit: {reason:#x}");
@@ -516,8 +555,8 @@ impl KvmVcpu {
             }
         };
 
-        comm.exit = RawVmExit::from_exit(vm_exit);
-        comm.entry = RawVmEntry::default();
+        comm.exit = VmExitAbi::from_exit(vm_exit);
+        comm.entry = VmEntryAbi::default();
         comm.dirty_regs = 0;
         Ok(())
     }
@@ -601,27 +640,32 @@ impl KvmVcpu {
         })
     }
 
-    pub fn configure_cpuids(&mut self, cpuids: &[RawCpuid]) -> HvResult<()> {
+    pub fn configure_cpuids(&mut self, features: &[HvArchFeature]) -> HvResult<()> {
         self.set_immediate_exit(false);
-        if cpuids.len() > KVM_MAX_CPUID_ENTRIES {
+        if features.len() > KVM_MAX_CPUID_ENTRIES {
             return Err(HvError::InvalidParam);
         }
         let mut kvm_cpuid2 = KvmCpuid2 {
-            nent: cpuids.len() as u32,
+            nent: features.len() as u32,
             padding: 0,
             entries: [KvmCpuidEntry2::default(); KVM_MAX_CPUID_ENTRIES],
         };
-        for (cpuid, entry) in cpuids.iter().zip(kvm_cpuid2.entries.iter_mut()) {
-            entry.eax = cpuid.eax;
-            entry.ebx = cpuid.ebx;
-            entry.ecx = cpuid.ecx;
-            entry.edx = cpuid.edx;
-            entry.function = cpuid.func;
-            if cpuid.has_index != 0 {
-                entry.index = cpuid.index;
+        let mut has_vmx = false;
+        for (feat, entry) in features.iter().zip(kvm_cpuid2.entries.iter_mut()) {
+            let (func, idx_opt, eax, ebx, ecx, edx) = feat.x86_cpuid();
+            entry.eax = eax;
+            entry.ebx = ebx;
+            entry.ecx = ecx;
+            entry.edx = edx;
+            entry.function = func;
+            if let Some(index) = idx_opt {
+                entry.index = index;
                 entry.flags = KvmCpuid2Flag::SIGNIFCANT_INDEX;
             } else {
                 entry.flags = KvmCpuid2Flag::empty();
+            }
+            if func == 0x1 && (ecx & (1 << 5)) != 0 {
+                has_vmx = true;
             }
         }
         unsafe { kvm_set_cpuid2(&self.fd, &kvm_cpuid2) }.map_err(io_to_hv_err)?;
@@ -629,10 +673,7 @@ impl KvmVcpu {
         // Direct PVH/bzImage boot skips BIOS/UEFI firmware; on Intel hosts advertising nested
         // VMX (`CPUID.1:ECX.VMX`), lock IA32_FEATURE_CONTROL (0x3a) with VMXON enabled outside
         // SMX (bits 0 | 2 = 0x5) so L1 Ring 0 can execute VMXON directly.
-        if cpuids
-            .iter()
-            .any(|c| c.func == 0x1 && (c.ecx & (1 << 5)) != 0)
-        {
+        if has_vmx {
             let feat_ctrl = KvmMsrs::<1> {
                 nmsrs: 1,
                 pad: 0,
@@ -647,15 +688,13 @@ impl KvmVcpu {
         Ok(())
     }
 
-    pub fn get_regs_batch(&self, ids: &[RegId], out: &mut [RegVal]) -> HvResult<()> {
-        if ids.len() != out.len() {
-            return Err(HvError::InvalidParam);
-        }
+    pub fn get_regs_batch(&self, regs: &mut [RegEntry]) -> HvResult<()> {
         let mut cached_regs: Option<KvmRegs> = None;
         let mut cached_sregs: Option<KvmSregs> = None;
 
-        for (id, dst) in ids.iter().copied().zip(out.iter_mut()) {
-            match id {
+        for entry in regs.iter_mut() {
+            let id = entry.to_id()?;
+            let val = match id {
                 RegId::Gpr(reg) => {
                     let kvm_regs = match &cached_regs {
                         Some(r) => r,
@@ -664,8 +703,9 @@ impl KvmVcpu {
                             cached_regs.insert(r)
                         }
                     };
-                    *dst = RegVal::Scalar(read_gpr(kvm_regs, reg));
+                    RegVal::Scalar(read_gpr(kvm_regs, reg))
                 }
+                RegId::Aarch64Gpr(_) => return Err(HvError::InvalidParam),
                 RegId::SReg(sreg) => {
                     let kvm_sregs = match &cached_sregs {
                         Some(s) => s,
@@ -674,7 +714,7 @@ impl KvmVcpu {
                             cached_sregs.insert(s)
                         }
                     };
-                    *dst = RegVal::Scalar(get_kvm_sreg!(kvm_sregs, sreg));
+                    RegVal::Scalar(get_kvm_sreg!(kvm_sregs, sreg))
                 }
                 RegId::SegReg(seg_reg) => {
                     let kvm_sregs = match &cached_sregs {
@@ -684,7 +724,7 @@ impl KvmVcpu {
                             cached_sregs.insert(s)
                         }
                     };
-                    *dst = RegVal::Seg(get_kvm_seg_reg!(kvm_sregs, seg_reg));
+                    RegVal::Seg(get_kvm_seg_reg!(kvm_sregs, seg_reg))
                 }
                 RegId::DtReg(dt_reg) => {
                     let kvm_sregs = match &cached_sregs {
@@ -694,9 +734,9 @@ impl KvmVcpu {
                             cached_sregs.insert(s)
                         }
                     };
-                    *dst = RegVal::Dt(get_kvm_dt_reg!(kvm_sregs, dt_reg));
+                    RegVal::Dt(get_kvm_dt_reg!(kvm_sregs, dt_reg))
                 }
-                RegId::Msr(index) => {
+                RegId::SysReg(index) => {
                     let mut msrs = KvmMsrs::<1> {
                         nmsrs: 1,
                         pad: 0,
@@ -710,18 +750,19 @@ impl KvmVcpu {
                     if n != 1 {
                         return Err(HvError::InvalidParam);
                     }
-                    *dst = RegVal::Scalar(msrs.entries[0].data);
+                    RegVal::Scalar(msrs.entries[0].data)
                 }
                 RegId::MpState => {
                     let st = unsafe { kvm_get_mp_state(&self.fd) }.map_err(io_to_hv_err)?;
-                    *dst = RegVal::MpState(MpState::from_u32(st.mp_state)?);
+                    RegVal::MpState(MpState::from_u32(st.mp_state)?)
                 }
-            }
+            };
+            entry.set_val(val);
         }
         Ok(())
     }
 
-    pub fn set_regs_batch(&mut self, regs: &[(RegId, RegVal)]) -> HvResult<()> {
+    pub fn set_regs_batch(&mut self, regs: &[RegEntry]) -> HvResult<()> {
         self.kvm_run.kvm_dirty_regs = 0;
         self.sync_regs_valid = false;
         let mut has_sregs = false;
@@ -729,8 +770,8 @@ impl KvmVcpu {
         let mut msr_count = 0usize;
         let mut mp_state: Option<MpState> = None;
 
-        for &(id, val) in regs {
-            match (id, val) {
+        for entry in regs {
+            match entry.to_pair()? {
                 (RegId::SReg(_), RegVal::Scalar(_))
                 | (RegId::SegReg(_), RegVal::Seg(_))
                 | (RegId::DtReg(_), RegVal::Dt(_)) => {
@@ -739,7 +780,7 @@ impl KvmVcpu {
                 (RegId::Gpr(_), RegVal::Scalar(_)) => {
                     has_gprs = true;
                 }
-                (RegId::Msr(_), RegVal::Scalar(_)) => {
+                (RegId::SysReg(_), RegVal::Scalar(_)) => {
                     msr_count += 1;
                 }
                 (RegId::MpState, RegVal::MpState(st)) => {
@@ -751,8 +792,8 @@ impl KvmVcpu {
 
         if has_sregs {
             let mut kvm_sregs = unsafe { kvm_get_sregs(&self.fd) }.map_err(io_to_hv_err)?;
-            for &(id, val) in regs {
-                match (id, val) {
+            for entry in regs {
+                match entry.to_pair()? {
                     (RegId::SReg(sreg), RegVal::Scalar(v)) => set_kvm_sreg!(kvm_sregs, sreg, v),
                     (RegId::SegReg(seg_reg), RegVal::Seg(v)) => {
                         set_kvm_seg_reg!(kvm_sregs, seg_reg, v)
@@ -766,8 +807,8 @@ impl KvmVcpu {
 
         if has_gprs {
             let mut kvm_regs = unsafe { kvm_get_regs(&self.fd) }.map_err(io_to_hv_err)?;
-            for &(id, val) in regs {
-                if let (RegId::Gpr(reg), RegVal::Scalar(v)) = (id, val) {
+            for entry in regs {
+                if let (RegId::Gpr(reg), RegVal::Scalar(v)) = entry.to_pair()? {
                     write_gpr(&mut kvm_regs, reg, v);
                 }
             }
@@ -782,8 +823,8 @@ impl KvmVcpu {
                 entries: [KvmMsrEntry::default(); MSR_CHUNK],
             };
             let mut idx = 0usize;
-            for &(id, val) in regs {
-                if let (RegId::Msr(msr), RegVal::Scalar(data)) = (id, val) {
+            for entry in regs {
+                if let (RegId::SysReg(msr), RegVal::Scalar(data)) = entry.to_pair()? {
                     batch.entries[idx] = KvmMsrEntry {
                         index: msr,
                         reserved: 0,

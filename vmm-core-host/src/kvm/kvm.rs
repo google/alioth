@@ -299,6 +299,7 @@ impl VmmCoreBridge for SharedCoreBridge {
         let (base_off, total_size) = match kind {
             PayloadKind::Kernel => (0u64, kernel_size),
             PayloadKind::Initramfs => (kernel_size, initramfs_size),
+            PayloadKind::Firmware => (0u64, 0u64),
         };
         if offset >= total_size || dst.is_empty() {
             return Ok(0);

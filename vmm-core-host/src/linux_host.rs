@@ -22,11 +22,12 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use libc::{EFD_CLOEXEC, EFD_NONBLOCK, SIGRTMIN, c_void, eventfd};
 use parking_lot::{Mutex, RwLock};
 use vmm_core::host::abi::{
-    MAX_RAM_SLOTS, RawCpuid, ShmGuestRamSlot, VcpuCommPage, spin_lock, spin_unlock,
+    ARCH_X86_64, HvArchFeature, HvArchHeader, IRQCHIP_MSI_ONLY, MAX_RAM_SLOTS, RegEntry,
+    ShmGuestRamSlot, VcpuCommPage, spin_lock, spin_unlock,
 };
 use vmm_core::host::{
-    DoorbellSpec, HostCaps, HvError, HvResult, IoSpace, MemObjId, MemProt, RegId, RegVal, VcpuId,
-    VmmHostCore,
+    DoorbellSpec, GpaMapFlags, HostCaps, HvError, HvResult, IoSpace, MemAllocFlags, MemObjId,
+    VcpuConfig, VcpuId, VmmHostCore,
 };
 
 use crate::ffi;
@@ -71,6 +72,7 @@ unsafe impl Sync for KvmMemObj {}
 struct KvmSlotMapping {
     gpa: u64,
     size: u64,
+    shm_exported: bool,
 }
 
 /// Single-VM Linux/KVM partition implementing [`VmmHostCore`].
@@ -208,7 +210,17 @@ impl VmmHostCore for KvmCoreHost {
         HostCaps::DECODED_MMIO | HostCaps::DOORBELLS
     }
 
-    fn supported_cpuids(&self, dst: &mut [RawCpuid]) -> HvResult<usize> {
+    fn arch_caps(
+        &self,
+        out_hdr: &mut HvArchHeader,
+        out_feats: &mut [HvArchFeature],
+    ) -> HvResult<usize> {
+        *out_hdr = HvArchHeader {
+            guest_arch: ARCH_X86_64,
+            max_gpa_bits: 48,
+            irqchip_model: IRQCHIP_MSI_ONLY,
+            ..Default::default()
+        };
         let mut kvm_cpuid2 = KvmCpuid2 {
             nent: KVM_MAX_CPUID_ENTRIES as u32,
             padding: 0,
@@ -216,32 +228,38 @@ impl VmmHostCore for KvmCoreHost {
         };
         unsafe { kvm_get_supported_cpuid(&self.kvm_fd, &mut kvm_cpuid2) }.map_err(io_to_hv_err)?;
         let total = (kvm_cpuid2.nent as usize).min(KVM_MAX_CPUID_ENTRIES);
-        let count = total.min(dst.len());
-        for (src, out) in kvm_cpuid2.entries[..count].iter().zip(dst[..count].iter_mut()) {
-            *out = RawCpuid {
-                func: src.function,
-                has_index: u32::from(src.flags.contains(KvmCpuid2Flag::SIGNIFCANT_INDEX)),
-                index: src.index,
-                eax: src.eax,
-                ebx: src.ebx,
-                ecx: src.ecx,
-                edx: src.edx,
-            };
+        let count = total.min(out_feats.len());
+        for (src, out) in kvm_cpuid2.entries[..count]
+            .iter()
+            .zip(out_feats[..count].iter_mut())
+        {
+            let index = src
+                .flags
+                .contains(KvmCpuid2Flag::SIGNIFCANT_INDEX)
+                .then_some(src.index);
+            *out = HvArchFeature::from_x86_cpuid(
+                src.function,
+                index,
+                src.eax,
+                src.ebx,
+                src.ecx,
+                src.edx,
+            );
         }
         Ok(count)
     }
 
-    fn vcpu_configure(&self, vcpu: VcpuId, cpuids: &[RawCpuid]) -> HvResult<()> {
+    fn vcpu_configure(&self, vcpu: VcpuId, cfg: &VcpuConfig<'_>) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
-        slot.vcpu.lock().configure_cpuids(cpuids)
+        slot.vcpu.lock().configure_cpuids(cfg.features)
     }
 
-    fn vcpu_get_regs(&self, vcpu: VcpuId, ids: &[RegId], out: &mut [RegVal]) -> HvResult<()> {
+    fn vcpu_get_regs(&self, vcpu: VcpuId, regs: &mut [RegEntry]) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
-        slot.vcpu.lock().get_regs_batch(ids, out)
+        slot.vcpu.lock().get_regs_batch(regs)
     }
 
-    fn vcpu_set_regs(&self, vcpu: VcpuId, regs: &[(RegId, RegVal)]) -> HvResult<()> {
+    fn vcpu_set_regs(&self, vcpu: VcpuId, regs: &[RegEntry]) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
         slot.vcpu.lock().set_regs_batch(regs)
     }
@@ -259,7 +277,7 @@ impl VmmHostCore for KvmCoreHost {
         Ok(())
     }
 
-    fn mem_alloc(&self, size: u64) -> HvResult<MemObjId> {
+    fn mem_alloc(&self, size: u64, _flags: MemAllocFlags) -> HvResult<MemObjId> {
         let (addr, shm_offset, len) = self.bridge.alloc_shared_ram(size)?;
         let mut objs = self.mem_objs.write();
         let Some(id) = objs.iter().position(Option::is_none) else {
@@ -336,12 +354,12 @@ impl VmmHostCore for KvmCoreHost {
         size: u64,
         obj: MemObjId,
         offset: u64,
-        prot: MemProt,
+        map_flags: GpaMapFlags,
     ) -> HvResult<()> {
         if size == 0 || (gpa & 0xfff) != 0 || (size & 0xfff) != 0 || (offset & 0xfff) != 0 {
             return Err(HvError::InvalidParam);
         }
-        if !prot.contains(MemProt::READ) || !prot.contains(MemProt::EXEC) {
+        if !map_flags.contains(GpaMapFlags::READ) {
             return Err(HvError::Unsupported);
         }
         let gpa_end = gpa.checked_add(size).ok_or(HvError::InvalidParam)?;
@@ -360,13 +378,14 @@ impl VmmHostCore for KvmCoreHost {
         };
 
         let mut flags = KvmMemFlag::empty();
-        if !prot.contains(MemProt::WRITE) {
+        if !map_flags.contains(GpaMapFlags::WRITE) {
             flags |= KvmMemFlag::READONLY;
         }
-        if prot.contains(MemProt::LOG_DIRTY) {
+        if map_flags.contains(GpaMapFlags::LOG_DIRTY) {
             flags |= KvmMemFlag::LOG_DIRTY_PAGES;
         }
 
+        let shm_exported = map_flags.contains(GpaMapFlags::SHM_EXPORT);
         let mut slots = self.memslots.lock();
         for existing in slots.iter().flatten() {
             let ex_end = existing.gpa + existing.size;
@@ -387,21 +406,27 @@ impl VmmHostCore for KvmCoreHost {
             userspace_addr: hva,
         };
         unsafe { kvm_set_user_memory_region(&self.vm_fd, &region) }.map_err(io_to_hv_err)?;
-        slots[slot_idx] = Some(KvmSlotMapping { gpa, size });
+        slots[slot_idx] = Some(KvmSlotMapping {
+            gpa,
+            size,
+            shm_exported,
+        });
 
-        let shm = self.bridge.shm;
-        let lock = unsafe { &(*shm).ram_slots_lock };
-        spin_lock(lock);
-        unsafe {
-            (*shm).ram_slots[slot_idx] = ShmGuestRamSlot {
-                gpa,
-                size,
-                shm_offset,
-                active: 1,
-                _pad: 0,
-            };
+        if shm_exported {
+            let shm = self.bridge.shm;
+            let lock = unsafe { &(*shm).ram_slots_lock };
+            spin_lock(lock);
+            unsafe {
+                (*shm).ram_slots[slot_idx] = ShmGuestRamSlot {
+                    gpa,
+                    size,
+                    shm_offset,
+                    active: 1,
+                    _pad: 0,
+                };
+            }
+            spin_unlock(lock);
         }
-        spin_unlock(lock);
 
         Ok(())
     }
@@ -412,6 +437,7 @@ impl VmmHostCore for KvmCoreHost {
             .iter()
             .position(|s| matches!(s, Some(m) if m.gpa == gpa && m.size == size))
             .ok_or(HvError::InvalidParam)?;
+        let was_exported = slots[slot_idx].is_some_and(|m| m.shm_exported);
 
         let region = KvmUserspaceMemoryRegion {
             slot: slot_idx as u32,
@@ -423,49 +449,54 @@ impl VmmHostCore for KvmCoreHost {
         unsafe { kvm_set_user_memory_region(&self.vm_fd, &region) }.map_err(io_to_hv_err)?;
         slots[slot_idx] = None;
 
-        let shm = self.bridge.shm;
-        let lock = unsafe { &(*shm).ram_slots_lock };
-        spin_lock(lock);
-        unsafe {
-            (*shm).ram_slots[slot_idx].active = 0;
+        if was_exported {
+            let shm = self.bridge.shm;
+            let lock = unsafe { &(*shm).ram_slots_lock };
+            spin_lock(lock);
+            unsafe {
+                (*shm).ram_slots[slot_idx].active = 0;
+            }
+            spin_unlock(lock);
         }
-        spin_unlock(lock);
 
         Ok(())
     }
 
-    fn inject_msi(&self, addr: u64, data: u32) -> HvResult<()> {
+    fn irq_inject_msi(&self, _source_id: u32, addr: u64, data: u32) -> HvResult<()> {
         let kvm_msi = KvmMsi {
             address_lo: addr as u32,
             address_hi: (addr >> 32) as u32,
             data,
+            // x86_64 Linux KVM rejects `KVM_MSI_VALID_DEVID` (`-EINVAL`); keep flags/devid 0.
             ..Default::default()
         };
         unsafe { kvm_signal_msi(&self.vm_fd, &kvm_msi) }.map_err(io_to_hv_err)?;
         Ok(())
     }
 
-    fn set_gsi_level(&self, _gsi: u32, _active: bool) -> HvResult<()> {
+    fn irq_set_line(&self, _irq: u32, _level: bool) -> HvResult<()> {
         Err(HvError::Unsupported)
     }
 
-    fn register_doorbell(&self, spec: DoorbellSpec) -> HvResult<()> {
+    fn doorbell_register(&self, spec: DoorbellSpec) -> HvResult<()> {
         if !matches!(spec.size, 1 | 2 | 4 | 8) {
             return Err(HvError::InvalidParam);
         }
+        let io_space = spec.io_space()?;
+        let datamatch = spec.datamatch_opt();
         let raw_fd =
             ffi!(unsafe { eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK) }).map_err(io_to_hv_err)?;
         let evt_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_fd) });
 
         let mut flags = KvmIoEventFdFlag::empty();
-        if spec.space == IoSpace::Pio {
+        if io_space == IoSpace::Pio {
             flags |= KvmIoEventFdFlag::PIO;
         }
-        if spec.datamatch.is_some() {
+        if datamatch.is_some() {
             flags |= KvmIoEventFdFlag::DATA_MATCH;
         }
         let req = KvmIoEventFd {
-            datamatch: spec.datamatch.unwrap_or(0),
+            datamatch: datamatch.unwrap_or(0),
             addr: spec.addr,
             len: spec.size as u32,
             fd: evt_fd.as_raw_fd(),
@@ -475,10 +506,10 @@ impl VmmHostCore for KvmCoreHost {
         unsafe { kvm_ioeventfd(&self.vm_fd, &req) }.map_err(io_to_hv_err)?;
 
         self.doorbells.entries.lock().push(KvmDoorbellEntry {
-            space: spec.space,
+            space: io_space,
             addr: spec.addr,
             size: spec.size,
-            datamatch: spec.datamatch,
+            datamatch,
             dev_id: spec.dev_id,
             queue_idx: spec.queue_idx,
             evt_fd,
@@ -487,7 +518,7 @@ impl VmmHostCore for KvmCoreHost {
         Ok(())
     }
 
-    fn unregister_doorbell(&self, space: IoSpace, addr: u64, size: u8) -> HvResult<()> {
+    fn doorbell_unregister(&self, space: IoSpace, addr: u64, size: u8) -> HvResult<()> {
         let mut removed = Vec::new();
         {
             let mut entries = self.doorbells.entries.lock();

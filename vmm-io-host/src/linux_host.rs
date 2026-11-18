@@ -634,6 +634,11 @@ impl VmmHostIo for LinuxIoHost {
         let shm = self.shm;
         let ndevs = virtio_devs.len().min(MAX_VIRTIO_DEVS);
         let mut boot_info = ShmBootInfo {
+            guest_arch: if cfg!(target_arch = "aarch64") {
+                vmm_core::host::abi::ARCH_AARCH64
+            } else {
+                vmm_core::host::abi::ARCH_X86_64
+            },
             num_cpus: boot_cfg.num_cpus,
             exec_type: match boot_cfg.exec_kind {
                 Some(ExecKind::Linux) => EXEC_TYPE_LINUX,

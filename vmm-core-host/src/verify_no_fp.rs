@@ -376,7 +376,7 @@ pub fn validate_wasm_no_fp(wasm_bytes: &[u8]) -> Result<(), String> {
                 }
             }
             2 => {
-                // Import section: ensure Ring-0 purity (only "env", "vmm", "vmm_bridge" allowed;
+                // Import section: ensure Ring-0 purity (only "env" and "vmm" allowed;
                 // zero WASI imports) and no FP/SIMD imported globals.
                 let (count, mut p) = read_uleb(wasm_bytes, pos)?;
                 for i in 0..count {
@@ -402,7 +402,7 @@ pub fn validate_wasm_no_fp(wasm_bytes: &[u8]) -> Result<(), String> {
                     .map_err(|_| "invalid UTF-8 in Import field name".to_string())?;
                     p = field_end;
 
-                    if !matches!(mod_name, "env" | "vmm" | "vmm_bridge") {
+                    if !matches!(mod_name, "env" | "vmm") {
                         return Err(format!(
                             "disallowed non-Ring-0 Wasm import {mod_name:?}::{field_name:?} at Import[{i}]"
                         ));
