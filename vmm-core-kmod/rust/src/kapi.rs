@@ -12,6 +12,101 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 pub const AIRLOCK_CAP_SVM: u32 = 1 << 0;
 pub const AIRLOCK_CAP_NPT: u32 = 1 << 1;
 pub const AIRLOCK_CAP_IOMMU: u32 = 1 << 2;
+pub const AIRLOCK_CAP_VMX: u32 = 1 << 3;
+pub const AIRLOCK_CAP_EPT: u32 = 1 << 4;
+
+pub const AIRLOCK_VMX_DIRTY_INIT: u32 = 1 << 0;
+pub const AIRLOCK_VMX_DIRTY_RIP_RFLAGS: u32 = 1 << 1;
+pub const AIRLOCK_VMX_DIRTY_RSP: u32 = 1 << 2;
+pub const AIRLOCK_VMX_DIRTY_CRS: u32 = 1 << 3;
+pub const AIRLOCK_VMX_DIRTY_SEGS: u32 = 1 << 4;
+pub const AIRLOCK_VMX_DIRTY_DT: u32 = 1 << 5;
+pub const AIRLOCK_VMX_DIRTY_MSRS: u32 = 1 << 6;
+pub const AIRLOCK_VMX_DIRTY_TSC_OFFSET: u32 = 1 << 7;
+pub const AIRLOCK_VMX_DIRTY_EPTP: u32 = 1 << 8;
+pub const AIRLOCK_VMX_DIRTY_ALL: u32 = 0x01ff;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AirlockVmxSeg {
+    pub base: u64,
+    pub limit: u32,
+    pub ar: u32,
+    pub selector: u16,
+    pub _pad: [u16; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AirlockVmxState {
+    pub gprs: [u64; 16],
+    pub rip: u64,
+    pub rflags: u64,
+
+    pub cr0: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub dr6: u64,
+    pub dr7: u64,
+    pub efer: u64,
+    pub pat: u64,
+    pub sysenter_cs: u64,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
+    pub star: u64,
+    pub lstar: u64,
+    pub cstar: u64,
+    pub sfmask: u64,
+    pub kernel_gs_base: u64,
+    pub tsc_aux: u64,
+    pub tsc_offset: u64,
+
+    pub cs: AirlockVmxSeg,
+    pub ss: AirlockVmxSeg,
+    pub ds: AirlockVmxSeg,
+    pub es: AirlockVmxSeg,
+    pub fs: AirlockVmxSeg,
+    pub gs: AirlockVmxSeg,
+    pub tr: AirlockVmxSeg,
+    pub ldtr: AirlockVmxSeg,
+
+    pub gdtr_base: u64,
+    pub gdtr_limit: u32,
+    pub _pad_gdtr: u32,
+    pub idtr_base: u64,
+    pub idtr_limit: u32,
+    pub _pad_idtr: u32,
+
+    pub eptp: u64,
+    pub msr_bitmap_pa: u64,
+    pub pin_ctls: u32,
+    pub proc_ctls: u32,
+    pub proc2_ctls: u32,
+    pub exit_ctls: u32,
+    pub entry_ctls_base: u32,
+    pub vpid: u16,
+    pub flush_ept: u8,
+    pub irq_window_exit: u8,
+    pub interruptibility_state: u32,
+    pub activity_state: u32,
+    pub entry_intr_info: u32,
+    pub entry_exception_err: u32,
+    pub entry_insn_len: u32,
+    pub dirty_mask: u32,
+
+    pub exit_reason: u32,
+    pub exit_intr_info: u32,
+    pub exit_intr_err: u32,
+    pub idt_vectoring_info: u32,
+    pub idt_vectoring_err: u32,
+    pub exit_insn_len: u32,
+    pub exit_insn_info: u32,
+    pub vmx_insn_err: u32,
+    pub exit_qual: u64,
+    pub guest_phys_addr: u64,
+    pub guest_linear_addr: u64,
+}
 
 pub const PAGE_SIZE_4K: u64 = 4096;
 
@@ -130,6 +225,17 @@ unsafe extern "C" {
         kick_flag: *const u32,
         on_cpu_slot: *mut u32,
         last_pcpu: *mut u32,
+    ) -> i32;
+
+    pub fn airlock_kapi_vmx_run_slice(
+        state: *mut AirlockVmxState,
+        vmcs_pa: u64,
+        vmcs_va: *mut c_void,
+        fpu_buf: *mut u8,
+        guest_xcr0: u64,
+        kick_flag: *const u32,
+        on_cpu_slot: *mut u32,
+        vmcs_initialized: *mut u8,
     ) -> i32;
 
     pub fn airlock_kapi_exec_alloc_from_user(

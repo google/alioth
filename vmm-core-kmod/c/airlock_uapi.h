@@ -15,6 +15,8 @@
 #define AIRLOCK_CAP_SVM       (1U << 0)
 #define AIRLOCK_CAP_NPT       (1U << 1)
 #define AIRLOCK_CAP_IOMMU     (1U << 2)
+#define AIRLOCK_CAP_VMX       (1U << 3)
+#define AIRLOCK_CAP_EPT       (1U << 4)
 
 struct airlock_create_vm {
     __u64 shm_uaddr;      /* 4 KiB-aligned user VA of mmap'd BridgeShm memfd   */

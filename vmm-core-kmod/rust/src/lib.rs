@@ -31,8 +31,8 @@ use vmm_core::host::abi::BridgeShm;
 use host_impl::{LinuxCoreBridge, LinuxHvCore};
 use kapi::{
     airlock_kapi_kthread_spawn, airlock_kapi_kthread_stop, AirlockCreateVmReq, AirlockKthread,
-    EventfdBinding, PinnedUserMem, WaitQueue, AIRLOCK_CAP_IOMMU, AIRLOCK_CAP_NPT, AIRLOCK_CAP_SVM,
-    PAGE_SIZE_4K,
+    EventfdBinding, PinnedUserMem, WaitQueue, AIRLOCK_CAP_EPT, AIRLOCK_CAP_IOMMU, AIRLOCK_CAP_NPT,
+    AIRLOCK_CAP_SVM, AIRLOCK_CAP_VMX, PAGE_SIZE_4K,
 };
 use vcpu_thread::{
     on_i2c_eventfd_wakeup, rx_kthread_main, vcpu_kthread_main, RxRouterCtx, VcpuRunner,
@@ -272,8 +272,10 @@ impl Drop for VmInstance {
 
 #[no_mangle]
 pub unsafe extern "C" fn airlock_rust_init() -> i32 {
-    if !arch::svm::is_supported() {
-        kerr!("AMD SVM with NPT is required by airlock.ko");
+    let has_svm = arch::svm::is_supported();
+    let has_vmx = !has_svm && arch::vmx::is_supported();
+    if !has_svm && !has_vmx {
+        kerr!("AMD SVM+NPT or Intel VMX+EPT is required by airlock.ko");
         return -95; // -EOPNOTSUPP
     }
 
@@ -282,13 +284,25 @@ pub unsafe extern "C" fn airlock_rust_init() -> i32 {
         return -5; // -EIO
     }
 
-    let caps = AIRLOCK_CAP_SVM | AIRLOCK_CAP_NPT | AIRLOCK_CAP_IOMMU;
+    let mut caps = AIRLOCK_CAP_IOMMU;
+    if has_svm {
+        caps |= AIRLOCK_CAP_SVM | AIRLOCK_CAP_NPT;
+    }
+    if has_vmx {
+        caps |= AIRLOCK_CAP_VMX | AIRLOCK_CAP_EPT;
+    }
     DETECTED_CAPS.store(caps, Ordering::Release);
     let cpus = unsafe { kapi::airlock_kapi_num_possible_cpus() };
     let tsc = unsafe { kapi::airlock_kapi_tsc_khz() };
-    kinfo!(
-        "Rust Ring-0 core + #![no_std] Wasmtime ready (svm=1, npt=1, possible_cpus={cpus}, tsc_khz={tsc})"
-    );
+    if has_svm {
+        kinfo!(
+            "Rust Ring-0 core + #![no_std] Wasmtime ready (svm=1, npt=1, possible_cpus={cpus}, tsc_khz={tsc})"
+        );
+    } else {
+        kinfo!(
+            "Rust Ring-0 core + #![no_std] Wasmtime ready (vmx=1, ept=1, possible_cpus={cpus}, tsc_khz={tsc})"
+        );
+    }
     0
 }
 

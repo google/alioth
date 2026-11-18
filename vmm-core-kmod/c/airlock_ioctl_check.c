@@ -40,10 +40,16 @@ int main(int argc, char **argv)
         close(afd);
         return 1;
     }
-    if ((caps & (AIRLOCK_CAP_SVM | AIRLOCK_CAP_NPT)) != (AIRLOCK_CAP_SVM | AIRLOCK_CAP_NPT)) {
-        fprintf(stderr, "missing SVM+NPT caps: got 0x%x\n", caps);
-        close(afd);
-        return 1;
+    {
+        __u32 svm_ok = (caps & (AIRLOCK_CAP_SVM | AIRLOCK_CAP_NPT)) ==
+                       (AIRLOCK_CAP_SVM | AIRLOCK_CAP_NPT);
+        __u32 vmx_ok = (caps & (AIRLOCK_CAP_VMX | AIRLOCK_CAP_EPT)) ==
+                       (AIRLOCK_CAP_VMX | AIRLOCK_CAP_EPT);
+        if (!svm_ok && !vmx_ok) {
+            fprintf(stderr, "missing SVM+NPT or VMX+EPT caps: got 0x%x\n", caps);
+            close(afd);
+            return 1;
+        }
     }
 
     if (check_kvm) {
