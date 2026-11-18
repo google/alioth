@@ -12,22 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Ring-0 physical PCI passthrough backend (`PciHostManager`) and zero-hop
-//! physical MSI-X -> guest vLAPIC interrupt routing (`IDT 80..=111`).
+//! Ring-0 physical PCI passthrough backend (`PciHostManager`), multi-domain
+//! hardware IOMMU management, and zero-hop physical MSI-X -> guest vLAPIC
+//! interrupt routing (`IDT 80..=111`).
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use vmm_core::host::abi::MAX_PASSTHROUGH_DEVS;
-use vmm_core::host::{HvError, HvResult, MemObjId, PciBarInfo, PciBarKind, PciDevId};
+use vmm_core::host::abi::{IOMMU_DOM_NONE, MAX_PASSTHROUGH_DEVS};
+use vmm_core::host::{
+    HvError, HvResult, IommuDomainFlags, IommuDomainId, IommuProt, MemObjId, PciBarInfo,
+    PciBarKind, PciDevId,
+};
 
 use crate::arch::irq::{IRQ_VMM_END, IRQ_VMM_START};
 use crate::mm::mmio::{mmio_map_region, MmioMapping};
 use crate::util::SpinLock;
 
 use super::host_impl::MotorHvCore;
+use super::iommu::system_iommu;
 use super::pci_cfg::{
     host_pio_read, host_pio_write, is_bdf_passthrough, pci_cfg_read16, pci_cfg_read32,
     pci_cfg_read8, pci_cfg_write16, pci_cfg_write32, pci_cfg_write8, probe_mmio_bar, probe_pio_bar,
@@ -47,6 +52,7 @@ const COMMON_STATUS_OFFSET: usize = 0x14;
 const HOST_CMD_SAFE_IDLE: u16 = 0x0001 | 0x0002 | 0x0400; // IO | MEM | INTX_DISABLE (BUS_MASTER = 0)
 
 const NUM_VMM_IRQS: usize = (IRQ_VMM_END - IRQ_VMM_START + 1) as usize;
+const MAX_IOMMU_DOMAINS: usize = 64;
 
 /// Global Bus-0 claim bitmap preventing concurrent VMs from attaching the same BDF.
 static CLAIMED_BUS0_BITMAP: [AtomicU64; 4] = [
@@ -184,6 +190,12 @@ pub fn handle_host_msix_irq(host_vec: u8) -> bool {
     woke
 }
 
+#[derive(Clone, Copy)]
+struct MotorIommuDomain {
+    hw_dom: u32,
+    flags: IommuDomainFlags,
+}
+
 enum HostBarDesc {
     Empty,
     Io {
@@ -295,6 +307,8 @@ impl AttachedHostPciDev {
 
 pub struct PciHostManager {
     self_hv: AtomicUsize,
+    default_stage2_hw_dom: SpinLock<Option<u32>>,
+    domains: SpinLock<Vec<Option<MotorIommuDomain>>>,
     devs: SpinLock<Vec<Option<AttachedHostPciDev>>>,
 }
 
@@ -306,10 +320,14 @@ impl Default for PciHostManager {
 
 impl PciHostManager {
     pub fn new() -> Self {
+        let mut doms = Vec::with_capacity(MAX_IOMMU_DOMAINS);
+        doms.resize_with(MAX_IOMMU_DOMAINS, || None);
         let mut slots = Vec::with_capacity(MAX_PASSTHROUGH_DEVS);
         slots.resize_with(MAX_PASSTHROUGH_DEVS, || None);
         Self {
             self_hv: AtomicUsize::new(0),
+            default_stage2_hw_dom: SpinLock::new(None),
+            domains: SpinLock::new(doms),
             devs: SpinLock::new(slots),
         }
     }
@@ -319,7 +337,135 @@ impl PciHostManager {
             .store(hv as *const MotorHvCore as usize, Ordering::Release);
     }
 
-    pub fn attach(&self, stage2: &Stage2Mmu, host_bdf: u16) -> HvResult<PciDevId> {
+    pub fn iommu_domain_create(
+        &self,
+        stage2: &Stage2Mmu,
+        flags: IommuDomainFlags,
+    ) -> HvResult<IommuDomainId> {
+        if flags.contains(IommuDomainFlags::NESTED_STAGE1) {
+            return Err(HvError::Unsupported);
+        }
+        let iommu = system_iommu().ok_or(HvError::Unsupported)?;
+        let hw_dom = iommu.alloc_domain()?;
+        if flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            if let Err(e) = stage2.bind_stage2_iommu_domain(hw_dom) {
+                iommu.free_domain(hw_dom);
+                return Err(e);
+            }
+        }
+        let mut doms = self.domains.lock(line!());
+        let Some(id) = doms.iter().position(Option::is_none) else {
+            drop(doms);
+            if flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+                stage2.unbind_stage2_iommu_domain(hw_dom);
+            }
+            iommu.free_domain(hw_dom);
+            return Err(HvError::NoMemory);
+        };
+        doms[id] = Some(MotorIommuDomain { hw_dom, flags });
+        Ok(id as IommuDomainId)
+    }
+
+    pub fn iommu_domain_free(&self, stage2: &Stage2Mmu, dom: IommuDomainId) -> HvResult<()> {
+        let idx = dom as usize;
+        if idx >= MAX_IOMMU_DOMAINS {
+            return Err(HvError::InvalidParam);
+        }
+        let entry = {
+            let mut doms = self.domains.lock(line!());
+            doms[idx].take().ok_or(HvError::InvalidParam)?
+        };
+        if entry.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            stage2.unbind_stage2_iommu_domain(entry.hw_dom);
+        }
+        if let Some(iommu) = system_iommu() {
+            iommu.free_domain(entry.hw_dom);
+        }
+        Ok(())
+    }
+
+    fn get_domain(&self, dom: IommuDomainId) -> HvResult<MotorIommuDomain> {
+        let doms = self.domains.lock(line!());
+        doms.get(dom as usize)
+            .and_then(|s| *s)
+            .ok_or(HvError::InvalidParam)
+    }
+
+    pub fn iommu_map(
+        &self,
+        stage2: &Stage2Mmu,
+        dom: IommuDomainId,
+        iova: u64,
+        size: u64,
+        gpa: u64,
+        prot: IommuProt,
+    ) -> HvResult<()> {
+        if size == 0 || (iova & 0xfff) != 0 || (size & 0xfff) != 0 || (gpa & 0xfff) != 0 {
+            return Err(HvError::InvalidParam);
+        }
+        let iommu = system_iommu().ok_or(HvError::Unsupported)?;
+        let entry = self.get_domain(dom)?;
+        if entry.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            return Err(HvError::InvalidParam);
+        }
+        let runs = stage2.collect_gpa_hpa_runs(gpa, size, prot.contains(IommuProt::WRITE))?;
+        let mut cur_iova = iova;
+        let mut mapped_len = 0u64;
+        for (hpa, len) in runs {
+            if let Err(e) = iommu.map_dma(entry.hw_dom, cur_iova, hpa, len, prot) {
+                if mapped_len > 0 {
+                    let _ = iommu.unmap_dma(entry.hw_dom, iova, mapped_len);
+                }
+                return Err(e);
+            }
+            cur_iova += len;
+            mapped_len += len;
+        }
+        Ok(())
+    }
+
+    pub fn iommu_unmap(&self, dom: IommuDomainId, iova: u64, size: u64) -> HvResult<()> {
+        if size == 0 || (iova & 0xfff) != 0 || (size & 0xfff) != 0 {
+            return Err(HvError::InvalidParam);
+        }
+        let iommu = system_iommu().ok_or(HvError::Unsupported)?;
+        let entry = self.get_domain(dom)?;
+        if entry.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            return Err(HvError::InvalidParam);
+        }
+        iommu.unmap_dma(entry.hw_dom, iova, size)
+    }
+
+    fn resolve_hw_domain(&self, stage2: &Stage2Mmu, iommu_dom: IommuDomainId) -> HvResult<u32> {
+        if iommu_dom == IOMMU_DOM_NONE {
+            if let Some(d) = *self.default_stage2_hw_dom.lock(line!()) {
+                return Ok(d);
+            }
+            let iommu = system_iommu().ok_or(HvError::Unsupported)?;
+            let hw_dom = iommu.alloc_domain()?;
+            if let Err(e) = stage2.bind_stage2_iommu_domain(hw_dom) {
+                iommu.free_domain(hw_dom);
+                return Err(e);
+            }
+            let mut guard = self.default_stage2_hw_dom.lock(line!());
+            if let Some(existing) = *guard {
+                drop(guard);
+                stage2.unbind_stage2_iommu_domain(hw_dom);
+                iommu.free_domain(hw_dom);
+                return Ok(existing);
+            }
+            *guard = Some(hw_dom);
+            return Ok(hw_dom);
+        }
+        Ok(self.get_domain(iommu_dom)?.hw_dom)
+    }
+
+    pub fn attach(
+        &self,
+        stage2: &Stage2Mmu,
+        host_bdf: u16,
+        iommu_dom: IommuDomainId,
+    ) -> HvResult<PciDevId> {
         if (host_bdf >> 8) != 0 || host_bdf == 0 || !is_bdf_passthrough(host_bdf) {
             log::error!(
                 "vmm::pci_host: rejected attach of unauthorized BDF {host_bdf:#06x} (missing from pci_passthrough=)"
@@ -337,23 +483,43 @@ impl PciHostManager {
             return Err(HvError::InvalidParam);
         }
 
+        let iommu = system_iommu().ok_or(HvError::Unsupported)?;
+        let hw_dom = self.resolve_hw_domain(stage2, iommu_dom)?;
+
         if !try_claim_bdf(host_bdf) {
             log::error!("vmm::pci_host: BDF {host_bdf:#06x} is already claimed by an active VM");
             return Err(HvError::InvalidParam);
         }
 
-        // Fail closed if no active IOMMU is available to isolate DMA.
-        if let Err(e) = stage2.attach_iommu_endpoint(host_bdf) {
+        if let Err(e) = iommu.attach_endpoint(hw_dom, host_bdf) {
             unclaim_bdf(host_bdf);
             return Err(e);
         }
 
         let res = self.attach_inner(stage2, host_bdf, vendor, device);
         if res.is_err() {
-            stage2.detach_iommu_endpoint(host_bdf);
+            let _ = iommu.detach_to_blocked(host_bdf);
             unclaim_bdf(host_bdf);
         }
         res
+    }
+
+    pub fn set_iommu_domain(
+        &self,
+        stage2: &Stage2Mmu,
+        dev_id: PciDevId,
+        iommu_dom: IommuDomainId,
+    ) -> HvResult<()> {
+        let iommu = system_iommu().ok_or(HvError::Unsupported)?;
+        let hw_dom = self.resolve_hw_domain(stage2, iommu_dom)?;
+        let host_bdf = {
+            let devs = self.devs.lock(line!());
+            devs.get(dev_id as usize)
+                .and_then(Option::as_ref)
+                .ok_or(HvError::InvalidParam)?
+                .host_bdf
+        };
+        iommu.attach_endpoint(hw_dom, host_bdf)
     }
 
     fn attach_inner(
@@ -503,7 +669,9 @@ impl PciHostManager {
     fn finalize_detached(stage2: &Stage2Mmu, mut dev: AttachedHostPciDev) {
         dev.reset_hardware();
         Self::cleanup_bar_objs(stage2, &dev.bars);
-        stage2.detach_iommu_endpoint(dev.host_bdf);
+        if let Some(iommu) = system_iommu() {
+            let _ = iommu.detach_to_blocked(dev.host_bdf);
+        }
         let bdf = dev.host_bdf;
         drop(dev);
         unclaim_bdf(bdf);
@@ -534,6 +702,29 @@ impl PciHostManager {
         }
         for dev in taken {
             Self::finalize_detached(stage2, dev);
+        }
+
+        let mut taken_doms = Vec::new();
+        {
+            let mut doms = self.domains.lock(line!());
+            for slot in doms.iter_mut() {
+                if let Some(d) = slot.take() {
+                    taken_doms.push(d);
+                }
+            }
+        }
+        let def_dom = self.default_stage2_hw_dom.lock(line!()).take();
+        if let Some(iommu) = system_iommu() {
+            for d in taken_doms {
+                if d.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+                    stage2.unbind_stage2_iommu_domain(d.hw_dom);
+                }
+                iommu.free_domain(d.hw_dom);
+            }
+            if let Some(hw) = def_dom {
+                stage2.unbind_stage2_iommu_domain(hw);
+                iommu.free_domain(hw);
+            }
         }
     }
 
@@ -611,33 +802,28 @@ impl PciHostManager {
             .ok_or(HvError::InvalidParam)?;
         let info = match &dev.bars[bar_idx as usize] {
             HostBarDesc::Empty => PciBarInfo::default(),
-            HostBarDesc::Io { size, .. } => PciBarInfo {
-                kind: PciBarKind::Io,
-                prefetchable: false,
-                size: *size,
-                mem_obj: None,
-            },
+            HostBarDesc::Io { size, .. } => PciBarInfo::io(*size),
             HostBarDesc::Mmio {
                 size,
                 is_64,
                 prefetchable,
                 mem_obj,
                 ..
-            } => PciBarInfo {
-                kind: if *is_64 {
+            } => PciBarInfo::mem(
+                if *is_64 {
                     PciBarKind::Mem64
                 } else {
                     PciBarKind::Mem32
                 },
-                prefetchable: *prefetchable,
-                size: *size,
-                mem_obj: *mem_obj,
-            },
+                *prefetchable,
+                *size,
+                *mem_obj,
+            ),
         };
         Ok(info)
     }
 
-    pub fn bar_io(
+    fn bar_io(
         &self,
         dev_id: PciDevId,
         bar_idx: u8,
@@ -697,6 +883,22 @@ impl PciHostManager {
                 }
             }
         }
+    }
+
+    pub fn bar_read(&self, dev_id: PciDevId, bar_idx: u8, offset: u64, size: u8) -> HvResult<u64> {
+        self.bar_io(dev_id, bar_idx, offset, size, None)
+    }
+
+    pub fn bar_write(
+        &self,
+        dev_id: PciDevId,
+        bar_idx: u8,
+        offset: u64,
+        size: u8,
+        val: u64,
+    ) -> HvResult<()> {
+        let _ = self.bar_io(dev_id, bar_idx, offset, size, Some(val))?;
+        Ok(())
     }
 
     pub fn configure_msix(

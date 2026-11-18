@@ -6,13 +6,14 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
-    RawCpuid, RawSegReg, RawVmEntry, RawVmExit, VcpuCommPage, GPR_R10, GPR_R11, GPR_R12, GPR_R13,
-    GPR_R14, GPR_R15, GPR_R8, GPR_R9, GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX,
-    GPR_RSI, GPR_RSP, SYNC_REG_GPRS, SYNC_REG_RIP_RFLAGS, SYNC_REG_SREGS,
+    SegRegAbi, VcpuCommPage, VmEntryAbi, VmExitAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14,
+    GPR_R15, GPR_R8, GPR_R9, GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI,
+    GPR_RSP, SEG_BASE_DS, SEG_BASE_ES, SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SYNC_GPRS,
+    SYNC_PC_PSTATE, SYNC_SYSREGS,
 };
 use vmm_core::host::{
-    DtReg, DtRegVal, HvError, HvResult, Reg, RegId, RegVal, SReg, SegReg, SegRegVal, VmEntry,
-    VmExit,
+    DtReg, DtRegVal, HvArchFeature, HvError, HvResult, Reg, RegEntry, RegId, RegVal, SReg, SegReg,
+    SegRegVal, VcpuConfig, VmEntry, VmExit,
 };
 use vmm_core::hw::reg::SegAccess;
 
@@ -481,7 +482,7 @@ pub struct SvmVcpu {
     guest_tsc_offset: u64,
     last_tlb_gen: u64,
     last_pcpu: u32,
-    cpuids: Vec<RawCpuid>,
+    cpuids: Vec<HvArchFeature>,
 }
 
 impl Drop for SvmVcpu {
@@ -630,12 +631,12 @@ impl SvmVcpu {
         self.guest_xcr0
     }
 
-    pub fn configure_cpuids(&mut self, cpuids: &[RawCpuid]) -> HvResult<()> {
+    pub fn configure_vcpu(&mut self, cfg: &VcpuConfig<'_>) -> HvResult<()> {
         self.cpuids.clear();
         self.cpuids
-            .try_reserve_exact(cpuids.len())
+            .try_reserve_exact(cfg.features.len())
             .map_err(|_| HvError::NoMemory)?;
-        self.cpuids.extend_from_slice(cpuids);
+        self.cpuids.extend_from_slice(cfg.features);
         Ok(())
     }
 
@@ -657,6 +658,20 @@ impl SvmVcpu {
         vmcb.control.int_state &= !1;
     }
 
+    pub fn complete_pio(&mut self, is_in: bool, size: u8, data: u32, insn_len: u8) {
+        if is_in {
+            let prev = self.gprs[GPR_RAX];
+            let next = match size {
+                1 => (prev & !0xff) | ((data as u64) & 0xff),
+                2 => (prev & !0xffff) | ((data as u64) & 0xffff),
+                _ => (data as u64) & 0xffff_ffff,
+            };
+            self.gprs[GPR_RAX] = next;
+            self.vmcb_mut().save.rax = next;
+        }
+        self.advance_rip(insn_len);
+    }
+
     pub fn complete_rdmsr(&mut self, val: u64, insn_len: u8) {
         let rax = (val as u32) as u64;
         self.gprs[GPR_RAX] = rax;
@@ -672,7 +687,7 @@ impl SvmVcpu {
             EVENT_INJ_VALID | EVENT_INJ_ERR_VALID | EVENT_TYPE_EXC | 13;
     }
 
-    fn inject_exception(&mut self, vector: u8, error_code: Option<u32>) {
+    pub fn inject_exception(&mut self, vector: u8, error_code: Option<u32>) {
         let mut ev = EVENT_INJ_VALID | EVENT_TYPE_EXC | (vector as u64);
         if let Some(ec) = error_code {
             ev |= EVENT_INJ_ERR_VALID | ((ec as u64) << 32);
@@ -702,16 +717,15 @@ impl SvmVcpu {
         }
     }
 
-    pub fn get_regs(&self, lapic: &VcpuLapic, ids: &[RegId], out: &mut [RegVal]) -> HvResult<()> {
-        if ids.len() != out.len() {
-            return Err(HvError::InvalidParam);
-        }
+    pub fn get_regs(&self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
         let vmcb = self.vmcb();
-        for (&id, dst) in ids.iter().zip(out.iter_mut()) {
-            *dst = match id {
+        for entry in regs.iter_mut() {
+            let id = entry.to_id()?;
+            let val = match id {
                 RegId::Gpr(Reg::Rip) => RegVal::Scalar(vmcb.save.rip),
                 RegId::Gpr(Reg::Rflags) => RegVal::Scalar(vmcb.save.rflags),
                 RegId::Gpr(r) => RegVal::Scalar(self.gprs[Self::gpr_idx(r).unwrap()]),
+                RegId::Aarch64Gpr(_) => return Err(HvError::InvalidParam),
                 RegId::SReg(SReg::Cr0) => RegVal::Scalar(vmcb.save.cr0),
                 RegId::SReg(SReg::Cr2) => RegVal::Scalar(vmcb.save.cr2),
                 RegId::SReg(SReg::Cr3) => RegVal::Scalar(vmcb.save.cr3),
@@ -735,7 +749,7 @@ impl SvmVcpu {
                     base: vmcb.save.idtr.base,
                     limit: vmcb.save.idtr.limit as u16,
                 }),
-                RegId::Msr(msr) => {
+                RegId::SysReg(msr) => {
                     let v = match msr {
                         MSR_IA32_EFER => self.guest_efer,
                         MSR_STAR => vmcb.save.star,
@@ -760,12 +774,14 @@ impl SvmVcpu {
                 }
                 RegId::MpState => RegVal::MpState(lapic.mp_state()),
             };
+            entry.set_val(val);
         }
         Ok(())
     }
 
-    pub fn set_regs(&mut self, lapic: &VcpuLapic, regs: &[(RegId, RegVal)]) -> HvResult<()> {
-        for &(id, val) in regs {
+    pub fn set_regs(&mut self, lapic: &VcpuLapic, regs: &[RegEntry]) -> HvResult<()> {
+        for entry in regs {
+            let (id, val) = entry.to_pair()?;
             match (id, val) {
                 (RegId::Gpr(Reg::Rip), RegVal::Scalar(v)) => self.vmcb_mut().save.rip = v,
                 (RegId::Gpr(Reg::Rflags), RegVal::Scalar(v)) => {
@@ -828,7 +844,7 @@ impl SvmVcpu {
                     idtr.base = d.base;
                     idtr.limit = d.limit as u32;
                 }
-                (RegId::Msr(msr), RegVal::Scalar(v)) => match msr {
+                (RegId::SysReg(msr), RegVal::Scalar(v)) => match msr {
                     MSR_IA32_EFER => {
                         self.guest_efer = v & !EFER_SVME;
                         self.vmcb_mut().save.efer = self.guest_efer | EFER_SVME;
@@ -871,76 +887,99 @@ impl SvmVcpu {
 
     pub fn sync_to_comm(&self, comm: &mut VcpuCommPage) {
         let vmcb = self.vmcb();
-        comm.gprs = self.gprs;
-        comm.rip = vmcb.save.rip;
-        comm.rflags = vmcb.save.rflags;
-        comm.cr0 = vmcb.save.cr0;
-        comm.cr2 = vmcb.save.cr2;
-        comm.cr3 = vmcb.save.cr3;
-        comm.cr4 = vmcb.save.cr4;
-        comm.efer = self.guest_efer;
-        comm.cs = RawSegReg::from(vmcb_to_seg(vmcb.save.cs));
-        comm.ds_base = vmcb.save.ds.base;
-        comm.es_base = vmcb.save.es.base;
-        comm.fs_base = vmcb.save.fs.base;
-        comm.gs_base = vmcb.save.gs.base;
-        comm.ss_base = vmcb.save.ss.base;
-        comm.synced_regs = SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS | SYNC_REG_SREGS;
+        let x86 = comm.x86_mut();
+        x86.gprs = self.gprs;
+        x86.rip = vmcb.save.rip;
+        x86.rflags = vmcb.save.rflags;
+        x86.cr0 = vmcb.save.cr0;
+        x86.cr2 = vmcb.save.cr2;
+        x86.cr3 = vmcb.save.cr3;
+        x86.cr4 = vmcb.save.cr4;
+        x86.efer = self.guest_efer;
+        x86.cs = SegRegAbi::from(vmcb_to_seg(vmcb.save.cs));
+        x86.seg_bases[SEG_BASE_ES] = vmcb.save.es.base;
+        x86.seg_bases[SEG_BASE_SS] = vmcb.save.ss.base;
+        x86.seg_bases[SEG_BASE_DS] = vmcb.save.ds.base;
+        x86.seg_bases[SEG_BASE_FS] = vmcb.save.fs.base;
+        x86.seg_bases[SEG_BASE_GS] = vmcb.save.gs.base;
+        comm.synced_regs = SYNC_GPRS | SYNC_PC_PSTATE | SYNC_SYSREGS;
+    }
+
+    pub fn flush_comm_regs(&mut self, comm: &mut VcpuCommPage) {
+        let dirty = comm.dirty_regs;
+        if dirty == 0 {
+            return;
+        }
+        let (gprs, rip, rflags, cr0, cr2, cr3, cr4, efer, cs) = {
+            let x86 = comm.x86();
+            (
+                x86.gprs,
+                x86.rip,
+                x86.rflags,
+                x86.cr0,
+                x86.cr2,
+                x86.cr3,
+                x86.cr4,
+                x86.efer,
+                x86.cs,
+            )
+        };
+        if (dirty & SYNC_GPRS) != 0 {
+            self.gprs = gprs;
+        }
+        let guest_efer = efer & !EFER_SVME;
+        if (dirty & SYNC_SYSREGS) != 0 {
+            self.guest_efer = guest_efer;
+        }
+        let vmcb = self.vmcb_mut();
+        if (dirty & SYNC_GPRS) != 0 {
+            vmcb.save.rax = gprs[GPR_RAX];
+            vmcb.save.rsp = gprs[GPR_RSP];
+        }
+        if (dirty & SYNC_PC_PSTATE) != 0 {
+            vmcb.save.rip = rip;
+            vmcb.save.rflags = rflags | 0x2;
+            vmcb.control.int_state &= !1;
+        }
+        if (dirty & SYNC_SYSREGS) != 0 {
+            vmcb.save.cr0 = cr0;
+            vmcb.save.cr2 = cr2;
+            vmcb.save.cr3 = cr3;
+            vmcb.save.cr4 = cr4;
+            vmcb.save.efer = guest_efer | EFER_SVME;
+            let cs_seg = seg_to_vmcb(SegRegVal::from(cs));
+            vmcb.save.cpl = ((cs_seg.attrib >> 5) & 0x3) as u8;
+            vmcb.save.cs = cs_seg;
+        }
+        comm.dirty_regs = 0;
     }
 
     fn flush_from_comm(&mut self, comm: &mut VcpuCommPage) {
-        let dirty = comm.dirty_regs;
-        if dirty != 0 {
-            if (dirty & SYNC_REG_GPRS) != 0 {
-                self.gprs = comm.gprs;
-            }
-            let guest_efer = comm.efer & !EFER_SVME;
-            if (dirty & SYNC_REG_SREGS) != 0 {
-                self.guest_efer = guest_efer;
-            }
-            let vmcb = self.vmcb_mut();
-            if (dirty & SYNC_REG_GPRS) != 0 {
-                vmcb.save.rax = comm.gprs[GPR_RAX];
-                vmcb.save.rsp = comm.gprs[GPR_RSP];
-            }
-            if (dirty & SYNC_REG_RIP_RFLAGS) != 0 {
-                vmcb.save.rip = comm.rip;
-                vmcb.save.rflags = comm.rflags | 0x2;
-                vmcb.control.int_state &= !1;
-            }
-            if (dirty & SYNC_REG_SREGS) != 0 {
-                vmcb.save.cr0 = comm.cr0;
-                vmcb.save.cr2 = comm.cr2;
-                vmcb.save.cr3 = comm.cr3;
-                vmcb.save.cr4 = comm.cr4;
-                vmcb.save.efer = guest_efer | EFER_SVME;
-                let cs_seg = seg_to_vmcb(SegRegVal::from(comm.cs));
-                vmcb.save.cpl = ((cs_seg.attrib >> 5) & 0x3) as u8;
-                vmcb.save.cs = cs_seg;
-            }
-            comm.dirty_regs = 0;
-        }
-
+        self.flush_comm_regs(comm);
         let entry = comm.entry.to_entry();
-        comm.entry = RawVmEntry::default();
+        comm.entry = VmEntryAbi::default();
         match entry {
-            VmEntry::None | VmEntry::Io { .. } | VmEntry::Mmio { .. } => {}
-            VmEntry::Msr { error, .. } => {
-                if error != 0 {
+            VmEntry::None
+            | VmEntry::Io { .. }
+            | VmEntry::Mmio { .. }
+            | VmEntry::Cpuid { .. }
+            | VmEntry::Hypercall { .. } => {}
+            VmEntry::SysReg { fault, .. } => {
+                if fault {
                     self.inject_gp0();
                 }
             }
             VmEntry::InjectFault { vector, error_code } => {
                 self.inject_exception(vector, error_code);
             }
-            VmEntry::Shutdown | VmEntry::Reboot => {}
         }
     }
 
     fn lookup_cpuid(&self, func: u32, index: u32) -> (u32, u32, u32, u32) {
         for c in &self.cpuids {
-            if c.func == func && (c.has_index == 0 || c.index == index) {
-                return (c.eax, c.ebx, c.ecx, c.edx);
+            let (c_func, c_idx, eax, ebx, ecx, edx) = c.x86_cpuid();
+            if c_func == func && (c_idx.is_none() || c_idx == Some(index)) {
+                return (eax, ebx, ecx, edx);
             }
         }
         (0, 0, 0, 0)
@@ -1149,9 +1188,7 @@ impl SvmVcpu {
                     Some((self.gprs[GPR_RAX] & mask) as u32)
                 };
                 self.sync_to_comm(comm);
-                let mut raw = RawVmExit::from_exit(VmExit::Io { port, write, size });
-                raw.insn_len = insn_len;
-                comm.exit = raw;
+                comm.exit = VmExitAbi::from_exit(VmExit::Io { port, write, size });
                 Ok(FastExit::Pio {
                     port,
                     write,
@@ -1289,13 +1326,16 @@ impl SvmVcpu {
                     let vmcb = self.vmcb();
                     (vmcb.control.insn_len, vmcb.control.insn_bytes)
                 };
+                let mut insn = [0u8; 16];
+                insn[..15].copy_from_slice(&insn_bytes);
                 self.sync_to_comm(comm);
-                comm.exit = RawVmExit::from_exit(VmExit::MmioFault {
+                comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {
                     gpa,
                     gva: None,
                     is_write,
                     insn_len,
-                    insn_bytes,
+                    insn,
+                    syndrome: 0,
                 });
                 Ok(FastExit::MmioFault { gpa, is_write })
             }

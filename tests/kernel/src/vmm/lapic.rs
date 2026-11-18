@@ -4,7 +4,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
-use vmm_core::host::abi::{RawVmExit, VcpuCommPage, SYNC_REG_GPRS, SYNC_REG_RIP_RFLAGS};
+use vmm_core::host::abi::{VcpuCommPage, VmExitAbi, SYNC_GPRS, SYNC_PC_PSTATE};
 use vmm_core::host::{HvError, HvResult, MpState};
 
 use crate::arch::time::{nanos_to_tsc_delta, rdtsc_now, tsc_delta_to_nanos, Instant};
@@ -647,18 +647,22 @@ impl VcpuLapic {
         stage2: &Stage2Mmu,
         comm: &mut VcpuCommPage,
     ) -> HvResult<IpiAction> {
-        let mode64 = (comm.efer & (1 << 10)) != 0 && ((comm.cs.access >> 13) & 1) != 0;
+        let mode64 = {
+            let x86 = comm.x86();
+            (x86.efer & (1 << 10)) != 0 && ((x86.cs.access >> 13) & 1) != 0
+        };
         let hint_len = comm.exit.insn_len as usize;
         let mut buf = [0u8; 15];
         let avail = if hint_len > 0 {
             let n = hint_len.min(15);
-            buf[..n].copy_from_slice(&comm.exit.insn_bytes[..n]);
+            buf[..n].copy_from_slice(&comm.exit.insn[..n]);
             n
         } else {
+            let x86 = comm.x86();
             let rip_gva = if mode64 {
-                comm.rip
+                x86.rip
             } else {
-                comm.cs.base.wrapping_add(comm.rip) & 0xffff_ffff
+                x86.cs.base.wrapping_add(x86.rip) & 0xffff_ffff
             };
             fetch_guest_insn_bytes(stage2, comm, rip_gva, &mut buf)?
         };
@@ -780,7 +784,7 @@ impl VcpuLapic {
                         _ => {
                             log::error!(
                                 "xAPIC unhandled 0F {opcode:#04x} at rip={:#x} gpa={gpa:#x}",
-                                comm.rip
+                                comm.x86().rip
                             );
                             return Err(HvError::Unsupported);
                         }
@@ -844,7 +848,7 @@ impl VcpuLapic {
                         _ => {
                             log::error!(
                                 "xAPIC unhandled op {opcode:#04x} at rip={:#x} gpa={gpa:#x}",
-                                comm.rip
+                                comm.x86().rip
                             );
                             return Err(HvError::Unsupported);
                         }
@@ -854,72 +858,76 @@ impl VcpuLapic {
             _ => {
                 log::error!(
                     "xAPIC unhandled op {op0:#04x} at rip={:#x} gpa={gpa:#x}",
-                    comm.rip
+                    comm.x86().rip
                 );
                 return Err(HvError::Unsupported);
             }
         }
 
         let step = if hint_len > 0 { hint_len } else { pos };
-        comm.rip = comm.rip.wrapping_add(step as u64);
-        comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-        comm.exit = RawVmExit::default();
+        let next_rip = comm.x86().rip.wrapping_add(step as u64);
+        comm.x86_mut().rip = next_rip;
+        comm.dirty_regs |= SYNC_PC_PSTATE;
+        comm.exit = VmExitAbi::default();
         Ok(ipi)
     }
 }
 
 fn read_comm_gpr(comm: &VcpuCommPage, reg: u8, size: u8, rex_present: bool) -> u64 {
+    let gprs = &comm.x86().gprs;
     match size {
         1 => {
             if !rex_present && (4..8).contains(&reg) {
-                (comm.gprs[(reg - 4) as usize] >> 8) & 0xff
+                (gprs[(reg - 4) as usize] >> 8) & 0xff
             } else {
-                comm.gprs[reg as usize] & 0xff
+                gprs[reg as usize] & 0xff
             }
         }
-        2 => comm.gprs[reg as usize] & 0xffff,
-        4 => comm.gprs[reg as usize] & 0xffff_ffff,
-        _ => comm.gprs[reg as usize],
+        2 => gprs[reg as usize] & 0xffff,
+        4 => gprs[reg as usize] & 0xffff_ffff,
+        _ => gprs[reg as usize],
     }
 }
 
 fn write_comm_gpr(comm: &mut VcpuCommPage, reg: u8, size: u8, rex_present: bool, val: u64) {
+    let gprs = &mut comm.x86_mut().gprs;
     match size {
         1 => {
             if !rex_present && (4..8).contains(&reg) {
-                let dst = &mut comm.gprs[(reg - 4) as usize];
+                let dst = &mut gprs[(reg - 4) as usize];
                 *dst = (*dst & !0xff00) | ((val & 0xff) << 8);
             } else {
-                let dst = &mut comm.gprs[reg as usize];
+                let dst = &mut gprs[reg as usize];
                 *dst = (*dst & !0xff) | (val & 0xff);
             }
         }
         2 => {
-            let dst = &mut comm.gprs[reg as usize];
+            let dst = &mut gprs[reg as usize];
             *dst = (*dst & !0xffff) | (val & 0xffff);
         }
         4 => {
-            comm.gprs[reg as usize] = val & 0xffff_ffff;
+            gprs[reg as usize] = val & 0xffff_ffff;
         }
         _ => {
-            comm.gprs[reg as usize] = val;
+            gprs[reg as usize] = val;
         }
     }
-    comm.dirty_regs |= SYNC_REG_GPRS;
+    comm.dirty_regs |= SYNC_GPRS;
 }
 
 fn translate_guest_gva(stage2: &Stage2Mmu, comm: &VcpuCommPage, gva: u64) -> HvResult<u64> {
     const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-    if (comm.cr0 & (1 << 31)) == 0 {
+    let x86 = comm.x86();
+    if (x86.cr0 & (1 << 31)) == 0 {
         return Ok(gva & 0xffff_ffff);
     }
     let read_u64 = |gpa: u64| -> HvResult<u64> {
         let hpa = stage2.gpa_to_hpa(gpa, false).ok_or(HvError::HardwareFault)?;
         Ok(unsafe { *((hpa + PAGING_DIRECT_MAP_OFFSET) as *const u64) })
     };
-    if (comm.efer & (1 << 10)) != 0 {
-        let mut table = comm.cr3 & PTE_ADDR_MASK;
-        if (comm.cr4 & (1 << 12)) != 0 {
+    if (x86.efer & (1 << 10)) != 0 {
+        let mut table = x86.cr3 & PTE_ADDR_MASK;
+        if (x86.cr4 & (1 << 12)) != 0 {
             let e = read_u64(table + ((gva >> 48) & 0x1ff) * 8)?;
             if (e & 1) == 0 {
                 return Err(HvError::HardwareFault);

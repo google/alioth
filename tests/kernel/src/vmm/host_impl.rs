@@ -1,5 +1,5 @@
 // Ring-0 implementations of `VmmHostCore` (`MotorHvCore`) and `VmmCoreBridge` (`MotorCoreBridge`),
-// plus `#![no_std]` Wasmtime host-import registration with tiny (<128 B) stack frames.
+// plus `#![no_std]` Wasmtime host-import registration with tiny (<128 B) stack frames (ABI v2).
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -10,13 +10,15 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use vmm_core::host::abi::{
-    spin_lock, spin_unlock, BridgeShm, CoreToIoEntry, IoToCoreEntry, RawCpuid, RawDoorbellSpec,
-    RawPciBarInfo, RawRegEntry, ShmBootInfo, ShmDeviceMsixRouting, ShmVirtioDeviceSpec,
-    ShmVirtioQueueConfig, CORE_MSG_SHUTDOWN, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
+    spin_lock, spin_unlock, BridgeShm, CoreToIoEntry, IoToCoreEntry, ShmBootInfo,
+    ShmDeviceMsixRouting, ShmVirtioDeviceSpec, ShmVirtioQueueConfig, ARCH_X86_64,
+    CORE_MSG_SHUTDOWN, IRQCHIP_MSI_ONLY, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
 };
 use vmm_core::host::{
-    DoorbellSpec, HostCaps, HvError, HvResult, IoSpace, MemObjId, MemProt, PayloadKind, PciBarInfo,
-    PciDevId, RegId, RegVal, VcpuId, VmmCoreBridge, VmmHostCore,
+    DoorbellSpec, GpaMapFlags, HostCaps, HvArchFeature, HvArchHeader, HvError, HvResult,
+    IommuDomainFlags, IommuDomainId, IommuInvalidation, IommuProt, IommuStage1Config, IoSpace,
+    MemAllocFlags, MemObjId, PayloadKind, PciBarInfo, PciDevId, RegEntry, VcpuConfig,
+    VcpuConfigAbi, VcpuId, VmmCoreBridge, VmmHostCore,
 };
 use wasmtime::{Caller, Linker, SharedMemory};
 use zerocopy::{AsBytes, FromBytes};
@@ -223,7 +225,7 @@ impl MotorHvCore {
 }
 
 fn push_cpuid(
-    out: &mut Vec<RawCpuid>,
+    out: &mut Vec<HvArchFeature>,
     func: u32,
     index: Option<u32>,
     eax: u32,
@@ -231,23 +233,21 @@ fn push_cpuid(
     ecx: u32,
     edx: u32,
 ) {
-    out.push(RawCpuid {
-        func,
-        has_index: u32::from(index.is_some()),
-        index: index.unwrap_or(0),
-        eax,
-        ebx,
-        ecx,
-        edx,
-    });
+    out.push(HvArchFeature::from_x86_cpuid(
+        func, index, eax, ebx, ecx, edx,
+    ));
 }
 
 impl VmmHostCore for MotorHvCore {
     fn caps(&self) -> HostCaps {
-        HostCaps::DOORBELLS
+        if super::iommu::system_iommu().is_some() {
+            HostCaps::DOORBELLS | HostCaps::STAGE2_IOMMU
+        } else {
+            HostCaps::DOORBELLS
+        }
     }
 
-    fn supported_cpuids(&self, dst: &mut [RawCpuid]) -> HvResult<usize> {
+    fn arch_caps(&self, out_hdr: &mut HvArchHeader, dst: &mut [HvArchFeature]) -> HvResult<usize> {
         let mut leaves = Vec::with_capacity(32);
 
         let l0 = core::arch::x86_64::__cpuid(0x0);
@@ -328,6 +328,7 @@ impl VmmHostCore for MotorHvCore {
             }
         }
 
+        let tsc_khz = crate::arch::time::tsc_khz();
         // KVM paravirtual clock & timing leaves (`"KVMKVMKVM\0\0\0"`, max leaf `0x4000_0010`)
         push_cpuid(
             &mut leaves,
@@ -350,15 +351,7 @@ impl VmmHostCore for MotorHvCore {
             0,
         );
         // Paravirtual TSC kHz (EAX) & 1 GHz virtual LAPIC bus kHz (EBX = 1_000_000)
-        push_cpuid(
-            &mut leaves,
-            0x4000_0010,
-            None,
-            crate::arch::time::tsc_khz(),
-            1_000_000,
-            0,
-            0,
-        );
+        push_cpuid(&mut leaves, 0x4000_0010, None, tsc_khz, 1_000_000, 0, 0);
 
         let ext0 = core::arch::x86_64::__cpuid(0x8000_0000);
         let max_ext = ext0.eax.min(0x8000_0008);
@@ -374,9 +367,6 @@ impl VmmHostCore for MotorHvCore {
 
         if max_ext >= 0x8000_0001 {
             let e1 = core::arch::x86_64::__cpuid(0x8000_0001);
-            // Whitelist safe architectural extended ISA bits (LAHF_LM, ABM/LZCNT, SSE4A,
-            // MisAlignSse, 3DNowPrefetch, XOP, FMA4, TBM) while masking SVM, SKINIT, WDT,
-            // OSVW, TOPOEXT, PerfCtrExt*, and MWAITX.
             let ecx_e1_allow = (1 << 0)
                 | (1 << 5)
                 | (1 << 6)
@@ -386,7 +376,6 @@ impl VmmHostCore for MotorHvCore {
                 | (1 << 16)
                 | (1 << 21);
             let ecx_e1 = e1.ecx & ecx_e1_allow;
-            // Mask MCE (7) and MCA (14) consistently with leaf 0x1 EDX.
             let edx_e1 = e1.edx & !((1 << 7) | (1 << 14));
             push_cpuid(
                 &mut leaves,
@@ -406,7 +395,6 @@ impl VmmHostCore for MotorHvCore {
         }
         if max_ext >= 0x8000_0007 {
             let e7 = core::arch::x86_64::__cpuid(0x8000_0007);
-            // Keep Invariant TSC (bit 8)
             push_cpuid(&mut leaves, 0x8000_0007, None, 0, 0, 0, e7.edx & (1 << 8));
         }
         if max_ext >= 0x8000_0008 {
@@ -414,24 +402,40 @@ impl VmmHostCore for MotorHvCore {
             push_cpuid(&mut leaves, 0x8000_0008, None, e8.eax & 0xffff, 0, 0, 0);
         }
 
+        let hw_ipa_bits = if max_ext >= 0x8000_0008 {
+            (core::arch::x86_64::__cpuid(0x8000_0008).eax & 0xff).clamp(36, 48) as u8
+        } else {
+            48
+        };
+        *out_hdr = HvArchHeader {
+            guest_arch: ARCH_X86_64,
+            max_gpa_bits: hw_ipa_bits,
+            irqchip_model: IRQCHIP_MSI_ONLY,
+            _pad: 0,
+            timer_freq_hz: (tsc_khz as u64) * 1000,
+            gic_dist_gpa: 0,
+            gic_redist_gpa: 0,
+            gic_its_gpa: 0,
+        };
+
         let n = leaves.len().min(dst.len());
         dst[..n].copy_from_slice(&leaves[..n]);
         Ok(n)
     }
 
-    fn vcpu_configure(&self, vcpu: VcpuId, cpuids: &[RawCpuid]) -> HvResult<()> {
+    fn vcpu_configure(&self, vcpu: VcpuId, cfg: &VcpuConfig<'_>) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
         let mut arch = slot.arch.lock(line!());
-        arch.configure_cpuids(cpuids)
+        arch.configure_vcpu(cfg)
     }
 
-    fn vcpu_get_regs(&self, vcpu: VcpuId, ids: &[RegId], out: &mut [RegVal]) -> HvResult<()> {
+    fn vcpu_get_regs(&self, vcpu: VcpuId, regs: &mut [RegEntry]) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
         let arch = slot.arch.lock(line!());
-        arch.get_regs(&slot.lapic, ids, out)
+        arch.get_regs(&slot.lapic, regs)
     }
 
-    fn vcpu_set_regs(&self, vcpu: VcpuId, regs: &[(RegId, RegVal)]) -> HvResult<()> {
+    fn vcpu_set_regs(&self, vcpu: VcpuId, regs: &[RegEntry]) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
         let mut arch = slot.arch.lock(line!());
         arch.set_regs(&slot.lapic, regs)
@@ -444,8 +448,8 @@ impl VmmHostCore for MotorHvCore {
         Ok(())
     }
 
-    fn mem_alloc(&self, size: u64) -> HvResult<MemObjId> {
-        self.stage2.mem_alloc(size)
+    fn mem_alloc(&self, size: u64, flags: MemAllocFlags) -> HvResult<MemObjId> {
+        self.stage2.mem_alloc(size, flags)
     }
 
     fn mem_free(&self, obj: MemObjId) -> HvResult<()> {
@@ -466,16 +470,16 @@ impl VmmHostCore for MotorHvCore {
         size: u64,
         obj: MemObjId,
         offset: u64,
-        prot: MemProt,
+        flags: GpaMapFlags,
     ) -> HvResult<()> {
-        self.stage2.gpa_map(gpa, size, obj, offset, prot)
+        self.stage2.gpa_map(gpa, size, obj, offset, flags)
     }
 
     fn gpa_unmap(&self, gpa: u64, size: u64) -> HvResult<()> {
         self.stage2.gpa_unmap(gpa, size)
     }
 
-    fn inject_msi(&self, addr: u64, data: u32) -> HvResult<()> {
+    fn irq_inject_msi(&self, _source_id: u32, addr: u64, data: u32) -> HvResult<()> {
         let vector = (data & 0xff) as u8;
         if vector < 16 {
             return Ok(());
@@ -492,7 +496,6 @@ impl VmmHostCore for MotorHvCore {
                 let cluster = dest >> 16;
                 let logical_mask = dest & 0xffff;
                 if cluster == 0 && (dest & !0xff) == 0 {
-                    // Flat logical or x2APIC cluster 0
                     (logical_mask & (1u32 << (id & 0xf))) != 0
                 } else {
                     cluster == (id >> 4) && (logical_mask & (1u32 << (id & 0xf))) != 0
@@ -505,24 +508,59 @@ impl VmmHostCore for MotorHvCore {
         Ok(())
     }
 
-    fn set_gsi_level(&self, _gsi: u32, _active: bool) -> HvResult<()> {
+    fn irq_set_line(&self, _line: u32, _active: bool) -> HvResult<()> {
         Err(HvError::Unsupported)
     }
 
-    fn register_doorbell(&self, spec: DoorbellSpec) -> HvResult<()> {
+    fn doorbell_register(&self, spec: DoorbellSpec) -> HvResult<()> {
         self.doorbells.register(spec)
     }
 
-    fn unregister_doorbell(&self, space: IoSpace, addr: u64, size: u8) -> HvResult<()> {
+    fn doorbell_unregister(&self, space: IoSpace, addr: u64, size: u8) -> HvResult<()> {
         self.doorbells.unregister(space, addr, size)
     }
 
-    fn pci_attach(&self, host_bdf: u16) -> HvResult<PciDevId> {
-        self.pci.attach(&self.stage2, host_bdf)
+    fn iommu_domain_create(&self, flags: IommuDomainFlags) -> HvResult<IommuDomainId> {
+        self.pci.iommu_domain_create(&self.stage2, flags)
+    }
+
+    fn iommu_domain_free(&self, dom: IommuDomainId) -> HvResult<()> {
+        self.pci.iommu_domain_free(&self.stage2, dom)
+    }
+
+    fn iommu_map(
+        &self,
+        dom: IommuDomainId,
+        iova: u64,
+        size: u64,
+        gpa: u64,
+        prot: IommuProt,
+    ) -> HvResult<()> {
+        self.pci.iommu_map(&self.stage2, dom, iova, size, gpa, prot)
+    }
+
+    fn iommu_unmap(&self, dom: IommuDomainId, iova: u64, size: u64) -> HvResult<()> {
+        self.pci.iommu_unmap(dom, iova, size)
+    }
+
+    fn iommu_bind_stage1(&self, _dom: IommuDomainId, _cfg: &IommuStage1Config) -> HvResult<()> {
+        Err(HvError::Unsupported)
+    }
+
+    fn iommu_invalidate(&self, _dom: IommuDomainId, _inv: &IommuInvalidation) -> HvResult<()> {
+        Err(HvError::Unsupported)
+    }
+
+    fn pci_attach(&self, host_bdf: u16, iommu_dom: IommuDomainId) -> HvResult<PciDevId> {
+        self.pci.attach(&self.stage2, host_bdf, iommu_dom)
     }
 
     fn pci_detach(&self, dev: PciDevId) -> HvResult<()> {
         self.pci.detach(&self.stage2, dev)
+    }
+
+    fn pci_set_iommu_domain(&self, dev: PciDevId, iommu_dom: IommuDomainId) -> HvResult<()> {
+        self.pci.set_iommu_domain(&self.stage2, dev, iommu_dom)
     }
 
     fn pci_reset(&self, dev: PciDevId) -> HvResult<()> {
@@ -541,15 +579,19 @@ impl VmmHostCore for MotorHvCore {
         self.pci.bar_info(dev, bar_idx)
     }
 
-    fn pci_bar_io(
+    fn pci_bar_read(&self, dev: PciDevId, bar_idx: u8, offset: u64, size: u8) -> HvResult<u64> {
+        self.pci.bar_read(dev, bar_idx, offset, size)
+    }
+
+    fn pci_bar_write(
         &self,
         dev: PciDevId,
         bar_idx: u8,
         offset: u64,
         size: u8,
-        write: Option<u64>,
-    ) -> HvResult<u64> {
-        self.pci.bar_io(dev, bar_idx, offset, size, write)
+        val: u64,
+    ) -> HvResult<()> {
+        self.pci.bar_write(dev, bar_idx, offset, size, val)
     }
 
     fn pci_configure_msix(
@@ -615,6 +657,7 @@ impl VmmCoreBridge for MotorCoreBridge {
         let (base_off, kind_len) = match kind {
             PayloadKind::Kernel => (0u64, kernel_size),
             PayloadKind::Initramfs => (kernel_size, initramfs_size),
+            PayloadKind::Firmware => return Ok(0),
         };
         if offset >= kind_len || dst.is_empty() {
             return Ok(0);
@@ -807,23 +850,33 @@ where
     T: Send + 'static,
     H: VmmHostCore + ?Sized,
 {
-    linker.func_wrap("vmm", "hv_caps", move |mut caller: Caller<'_, T>| -> u32 {
+    linker.func_wrap("vmm", "hv_caps", move |mut caller: Caller<'_, T>| -> u64 {
         get_ctx(caller.data_mut()).host.caps().bits()
     })?;
 
     linker.func_wrap(
         "vmm",
-        "hv_supported_cpuids",
-        move |mut caller: Caller<'_, T>, dst_ptr: u32, max_entries: u32| -> i32 {
+        "hv_arch_caps",
+        move |mut caller: Caller<'_, T>,
+              hdr_out_ptr: u32,
+              feats_out_ptr: u32,
+              max_feats: u32|
+              -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let cap = (max_entries as usize).min(256);
-            let mut buf = vec![RawCpuid::default(); cap];
-            let count = match ctx.host.supported_cpuids(&mut buf) {
+            let mut hdr = Box::new(HvArchHeader::default());
+            let cap = (max_feats as usize).min(256);
+            let mut buf = vec![HvArchFeature::default(); cap];
+            let count = match ctx.host.arch_caps(&mut hdr, &mut buf) {
                 Ok(n) => n.min(cap),
                 Err(e) => return e.code(),
             };
-            if let Err(e) = write_slice(&ctx.memory, dst_ptr, &buf[..count]) {
+            if let Err(e) = write_struct(&ctx.memory, hdr_out_ptr, &*hdr) {
                 return e.code();
+            }
+            if count > 0 {
+                if let Err(e) = write_slice(&ctx.memory, feats_out_ptr, &buf[..count]) {
+                    return e.code();
+                }
             }
             count as i32
         },
@@ -832,17 +885,29 @@ where
     linker.func_wrap(
         "vmm",
         "vcpu_configure",
-        move |mut caller: Caller<'_, T>, vcpu: u32, cpuids_ptr: u32, cpuids_len: u32| -> i32 {
+        move |mut caller: Caller<'_, T>, vcpu: u32, cfg_ptr: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let n = cpuids_len as usize;
+            let abi = match read_struct::<VcpuConfigAbi>(&ctx.memory, cfg_ptr) {
+                Ok(a) => a,
+                Err(e) => return e.code(),
+            };
+            let n = abi.features_len as usize;
             if n > 256 {
                 return HvError::InvalidParam.code();
             }
-            let mut buf = vec![RawCpuid::default(); n];
-            if let Err(e) = read_slice(&ctx.memory, cpuids_ptr, &mut buf) {
-                return e.code();
+            let mut feats = vec![HvArchFeature::default(); n];
+            if n > 0 {
+                if let Err(e) = read_slice(&ctx.memory, abi.features_ptr, &mut feats) {
+                    return e.code();
+                }
             }
-            unit_rc(ctx.host.vcpu_configure(vcpu, &buf))
+            let cfg = VcpuConfig {
+                guest_arch: abi.guest_arch,
+                flags: abi.flags,
+                cpu_hw_id: abi.cpu_hw_id,
+                features: &feats,
+            };
+            unit_rc(ctx.host.vcpu_configure(vcpu, &cfg))
         },
     )?;
 
@@ -855,25 +920,14 @@ where
             if n > 64 {
                 return HvError::InvalidParam.code();
             }
-            let mut raw = vec![RawRegEntry::default(); n];
-            if let Err(e) = read_slice(&ctx.memory, regs_ptr, &mut raw) {
+            let mut regs = vec![RegEntry::default(); n];
+            if let Err(e) = read_slice(&ctx.memory, regs_ptr, &mut regs) {
                 return e.code();
             }
-            let mut ids = vec![RegId::MpState; n];
-            let mut vals = vec![RegVal::Scalar(0); n];
-            for i in 0..n {
-                ids[i] = match raw[i].to_id() {
-                    Ok(id) => id,
-                    Err(e) => return e.code(),
-                };
-            }
-            if let Err(e) = ctx.host.vcpu_get_regs(vcpu, &ids, &mut vals) {
+            if let Err(e) = ctx.host.vcpu_get_regs(vcpu, &mut regs) {
                 return e.code();
             }
-            for i in 0..n {
-                raw[i].set_val(vals[i]);
-            }
-            unit_rc(write_slice(&ctx.memory, regs_ptr, &raw))
+            unit_rc(write_slice(&ctx.memory, regs_ptr, &regs))
         },
     )?;
 
@@ -886,18 +940,11 @@ where
             if n > 64 {
                 return HvError::InvalidParam.code();
             }
-            let mut raw = vec![RawRegEntry::default(); n];
-            if let Err(e) = read_slice(&ctx.memory, regs_ptr, &mut raw) {
+            let mut regs = vec![RegEntry::default(); n];
+            if let Err(e) = read_slice(&ctx.memory, regs_ptr, &mut regs) {
                 return e.code();
             }
-            let mut pairs = Vec::with_capacity(n);
-            for r in &raw {
-                match r.to_pair() {
-                    Ok(p) => pairs.push(p),
-                    Err(e) => return e.code(),
-                }
-            }
-            unit_rc(ctx.host.vcpu_set_regs(vcpu, &pairs))
+            unit_rc(ctx.host.vcpu_set_regs(vcpu, &regs))
         },
     )?;
 
@@ -912,8 +959,9 @@ where
     linker.func_wrap(
         "vmm",
         "mem_alloc",
-        move |mut caller: Caller<'_, T>, size: u64| -> i32 {
-            match get_ctx(caller.data_mut()).host.mem_alloc(size) {
+        move |mut caller: Caller<'_, T>, size: u64, flags: u32| -> i32 {
+            let flags = MemAllocFlags::from_bits_retain(flags);
+            match get_ctx(caller.data_mut()).host.mem_alloc(size, flags) {
                 Ok(id) => id as i32,
                 Err(e) => e.code(),
             }
@@ -974,13 +1022,13 @@ where
               size: u64,
               obj: u32,
               offset: u64,
-              prot: u32|
+              flags: u32|
               -> i32 {
-            let prot = MemProt::from_bits_retain(prot);
+            let flags = GpaMapFlags::from_bits_retain(flags);
             unit_rc(
                 get_ctx(caller.data_mut())
                     .host
-                    .gpa_map(gpa, size, obj, offset, prot),
+                    .gpa_map(gpa, size, obj, offset, flags),
             )
         },
     )?;
@@ -995,44 +1043,47 @@ where
 
     linker.func_wrap(
         "vmm",
-        "inject_msi",
-        move |mut caller: Caller<'_, T>, addr: u64, data: u32| -> i32 {
-            unit_rc(get_ctx(caller.data_mut()).host.inject_msi(addr, data))
-        },
-    )?;
-
-    linker.func_wrap(
-        "vmm",
-        "set_gsi_level",
-        move |mut caller: Caller<'_, T>, gsi: u32, active: u32| -> i32 {
+        "irq_inject_msi",
+        move |mut caller: Caller<'_, T>, src_id: u32, addr: u64, data: u32| -> i32 {
             unit_rc(
                 get_ctx(caller.data_mut())
                     .host
-                    .set_gsi_level(gsi, active != 0),
+                    .irq_inject_msi(src_id, addr, data),
             )
         },
     )?;
 
     linker.func_wrap(
         "vmm",
-        "register_doorbell",
-        move |mut caller: Caller<'_, T>, spec_ptr: u32| -> i32 {
-            let ctx = get_ctx(caller.data_mut());
-            let raw = match read_struct::<RawDoorbellSpec>(&ctx.memory, spec_ptr) {
-                Ok(r) => r,
-                Err(e) => return e.code(),
-            };
-            let spec = match raw.to_spec() {
-                Ok(s) => s,
-                Err(e) => return e.code(),
-            };
-            unit_rc(ctx.host.register_doorbell(spec))
+        "irq_set_line",
+        move |mut caller: Caller<'_, T>, line: u32, active: u32| -> i32 {
+            unit_rc(
+                get_ctx(caller.data_mut())
+                    .host
+                    .irq_set_line(line, active != 0),
+            )
         },
     )?;
 
     linker.func_wrap(
         "vmm",
-        "unregister_doorbell",
+        "doorbell_register",
+        move |mut caller: Caller<'_, T>, spec_ptr: u32| -> i32 {
+            let ctx = get_ctx(caller.data_mut());
+            let mut spec = Box::new(DoorbellSpec::default());
+            if let Err(e) = read_bytes(&ctx.memory, spec_ptr, spec.as_bytes_mut()) {
+                return e.code();
+            }
+            if let Err(e) = spec.io_space() {
+                return e.code();
+            }
+            unit_rc(ctx.host.doorbell_register(*spec))
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "doorbell_unregister",
         move |mut caller: Caller<'_, T>, space: u32, addr: u64, size: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
             let io_space = match IoSpace::from_u32(space) {
@@ -1042,18 +1093,16 @@ where
             if size > u8::MAX as u32 {
                 return HvError::InvalidParam.code();
             }
-            unit_rc(ctx.host.unregister_doorbell(io_space, addr, size as u8))
+            unit_rc(ctx.host.doorbell_unregister(io_space, addr, size as u8))
         },
     )?;
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_attach",
-        move |mut caller: Caller<'_, T>, host_bdf: u32| -> i32 {
-            if host_bdf > u16::MAX as u32 {
-                return HvError::InvalidParam.code();
-            }
-            match get_ctx(caller.data_mut()).host.pci_attach(host_bdf as u16) {
+        "iommu_domain_create",
+        move |mut caller: Caller<'_, T>, flags: u32| -> i32 {
+            let flags = IommuDomainFlags::from_bits_retain(flags);
+            match get_ctx(caller.data_mut()).host.iommu_domain_create(flags) {
                 Ok(id) => id as i32,
                 Err(e) => e.code(),
             }
@@ -1062,7 +1111,85 @@ where
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_detach",
+        "iommu_domain_free",
+        move |mut caller: Caller<'_, T>, dom: u32| -> i32 {
+            unit_rc(get_ctx(caller.data_mut()).host.iommu_domain_free(dom))
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "iommu_map",
+        move |mut caller: Caller<'_, T>,
+              dom: u32,
+              iova: u64,
+              size: u64,
+              gpa: u64,
+              prot: u32|
+              -> i32 {
+            let prot = IommuProt::from_bits_retain(prot);
+            unit_rc(
+                get_ctx(caller.data_mut())
+                    .host
+                    .iommu_map(dom, iova, size, gpa, prot),
+            )
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "iommu_unmap",
+        move |mut caller: Caller<'_, T>, dom: u32, iova: u64, size: u64| -> i32 {
+            unit_rc(get_ctx(caller.data_mut()).host.iommu_unmap(dom, iova, size))
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "iommu_bind_stage1",
+        move |mut caller: Caller<'_, T>, dom: u32, cfg_ptr: u32| -> i32 {
+            let ctx = get_ctx(caller.data_mut());
+            let cfg = match read_struct::<IommuStage1Config>(&ctx.memory, cfg_ptr) {
+                Ok(c) => c,
+                Err(e) => return e.code(),
+            };
+            unit_rc(ctx.host.iommu_bind_stage1(dom, &cfg))
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "iommu_invalidate",
+        move |mut caller: Caller<'_, T>, dom: u32, inv_ptr: u32| -> i32 {
+            let ctx = get_ctx(caller.data_mut());
+            let inv = match read_struct::<IommuInvalidation>(&ctx.memory, inv_ptr) {
+                Ok(i) => i,
+                Err(e) => return e.code(),
+            };
+            unit_rc(ctx.host.iommu_invalidate(dom, &inv))
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "pci_attach",
+        move |mut caller: Caller<'_, T>, host_bdf: u32, iommu_dom: u32| -> i32 {
+            if host_bdf > u16::MAX as u32 {
+                return HvError::InvalidParam.code();
+            }
+            match get_ctx(caller.data_mut())
+                .host
+                .pci_attach(host_bdf as u16, iommu_dom)
+            {
+                Ok(id) => id as i32,
+                Err(e) => e.code(),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "pci_detach",
         move |mut caller: Caller<'_, T>, dev: u32| -> i32 {
             unit_rc(get_ctx(caller.data_mut()).host.pci_detach(dev))
         },
@@ -1070,7 +1197,19 @@ where
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_reset",
+        "pci_set_iommu_domain",
+        move |mut caller: Caller<'_, T>, dev: u32, iommu_dom: u32| -> i32 {
+            unit_rc(
+                get_ctx(caller.data_mut())
+                    .host
+                    .pci_set_iommu_domain(dev, iommu_dom),
+            )
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "pci_reset",
         move |mut caller: Caller<'_, T>, dev: u32| -> i32 {
             unit_rc(get_ctx(caller.data_mut()).host.pci_reset(dev))
         },
@@ -1078,23 +1217,24 @@ where
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_read_config",
-        move |mut caller: Caller<'_, T>, dev: u32, offset: u32, size: u32, out_ptr: u32| -> i32 {
+        "pci_read_config",
+        move |mut caller: Caller<'_, T>, dev: u32, offset: u32, size: u32| -> i64 {
             if offset > u16::MAX as u32 || size > u8::MAX as u32 {
-                return HvError::InvalidParam.code();
+                return HvError::InvalidParam.code() as i64;
             }
-            let ctx = get_ctx(caller.data_mut());
-            let val = match ctx.host.pci_read_config(dev, offset as u16, size as u8) {
-                Ok(v) => v,
-                Err(e) => return e.code(),
-            };
-            unit_rc(write_struct(&ctx.memory, out_ptr, &val))
+            match get_ctx(caller.data_mut())
+                .host
+                .pci_read_config(dev, offset as u16, size as u8)
+            {
+                Ok(v) => v as i64,
+                Err(e) => e.code() as i64,
+            }
         },
     )?;
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_write_config",
+        "pci_write_config",
         move |mut caller: Caller<'_, T>, dev: u32, offset: u32, size: u32, val: u32| -> i32 {
             if offset > u16::MAX as u32 || size > u8::MAX as u32 {
                 return HvError::InvalidParam.code();
@@ -1109,14 +1249,14 @@ where
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_bar_info",
+        "pci_bar_info",
         move |mut caller: Caller<'_, T>, dev: u32, bar_idx: u32, out_ptr: u32| -> i32 {
             if bar_idx >= 6 {
                 return HvError::InvalidParam.code();
             }
             let ctx = get_ctx(caller.data_mut());
             let info = match ctx.host.pci_bar_info(dev, bar_idx as u8) {
-                Ok(i) => RawPciBarInfo::from(i),
+                Ok(i) => i,
                 Err(e) => return e.code(),
             };
             unit_rc(write_struct(&ctx.memory, out_ptr, &info))
@@ -1125,39 +1265,53 @@ where
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_bar_io",
+        "pci_bar_read",
         move |mut caller: Caller<'_, T>,
               dev: u32,
               bar_idx: u32,
               offset: u64,
               size: u32,
-              is_write: u32,
-              val: u64,
               out_ptr: u32|
               -> i32 {
             if bar_idx >= 6 || size > u8::MAX as u32 {
                 return HvError::InvalidParam.code();
             }
             let ctx = get_ctx(caller.data_mut());
-            let write = (is_write != 0).then_some(val);
             let res = match ctx
                 .host
-                .pci_bar_io(dev, bar_idx as u8, offset, size as u8, write)
+                .pci_bar_read(dev, bar_idx as u8, offset, size as u8)
             {
                 Ok(v) => v,
                 Err(e) => return e.code(),
             };
-            if is_write == 0 {
-                unit_rc(write_struct(&ctx.memory, out_ptr, &res))
-            } else {
-                0
-            }
+            unit_rc(write_struct(&ctx.memory, out_ptr, &res))
         },
     )?;
 
     linker.func_wrap(
         "vmm",
-        "hv_pci_configure_msix",
+        "pci_bar_write",
+        move |mut caller: Caller<'_, T>,
+              dev: u32,
+              bar_idx: u32,
+              offset: u64,
+              size: u32,
+              val: u64|
+              -> i32 {
+            if bar_idx >= 6 || size > u8::MAX as u32 {
+                return HvError::InvalidParam.code();
+            }
+            unit_rc(
+                get_ctx(caller.data_mut())
+                    .host
+                    .pci_bar_write(dev, bar_idx as u8, offset, size as u8, val),
+            )
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "pci_configure_msix",
         move |mut caller: Caller<'_, T>,
               dev: u32,
               entry_idx: u32,
@@ -1189,15 +1343,15 @@ where
     B: VmmCoreBridge + ?Sized,
 {
     linker.func_wrap(
-        "vmm_bridge",
-        "bridge_boot_info",
+        "vmm",
+        "io_boot_info",
         move |mut caller: Caller<'_, T>,
               boot_info_out_ptr: u32,
               devs_out_ptr: u32,
               max_devs: u32|
               -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let mut info = alloc::boxed::Box::new(ShmBootInfo::default());
+            let mut info = Box::new(ShmBootInfo::default());
             let cap = (max_devs as usize).min(MAX_VIRTIO_DEVS);
             let mut devs = vec![ShmVirtioDeviceSpec::default(); cap];
             let count = match ctx.bridge.boot_info(&mut info, &mut devs) {
@@ -1221,8 +1375,8 @@ where
     )?;
 
     linker.func_wrap(
-        "vmm_bridge",
-        "bridge_read_payload",
+        "vmm",
+        "io_read_payload",
         move |mut caller: Caller<'_, T>, kind: u32, offset: u64, dst_ptr: u32, len: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
             let pkind = match PayloadKind::from_u32(kind) {
@@ -1247,8 +1401,8 @@ where
     )?;
 
     linker.func_wrap(
-        "vmm_bridge",
-        "bridge_configure_queues",
+        "vmm",
+        "io_configure_queues",
         move |mut caller: Caller<'_, T>, dev: u32, queues_ptr: u32, num_queues: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
             let n = num_queues as usize;
@@ -1264,11 +1418,11 @@ where
     )?;
 
     linker.func_wrap(
-        "vmm_bridge",
-        "bridge_update_irq_route",
+        "vmm",
+        "io_update_irq_route",
         move |mut caller: Caller<'_, T>, dev: u32, routing_ptr: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let mut routing = alloc::boxed::Box::new(ShmDeviceMsixRouting::default());
+            let mut routing = Box::new(ShmDeviceMsixRouting::default());
             if let Err(e) = read_bytes(&ctx.memory, routing_ptr, routing.as_bytes_mut()) {
                 return e.code();
             }
@@ -1277,30 +1431,30 @@ where
     )?;
 
     linker.func_wrap(
-        "vmm_bridge",
-        "bridge_send_cmd",
+        "vmm",
+        "io_send_cmd",
         move |mut caller: Caller<'_, T>, entry_ptr: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let entry = match read_struct::<CoreToIoEntry>(&ctx.memory, entry_ptr) {
-                Ok(e) => e,
-                Err(e) => return e.code(),
-            };
+            let mut entry = Box::new(CoreToIoEntry::default());
+            if let Err(e) = read_bytes(&ctx.memory, entry_ptr, entry.as_bytes_mut()) {
+                return e.code();
+            }
             unit_rc(ctx.bridge.send_io_cmd(&entry))
         },
     )?;
 
     linker.func_wrap(
-        "vmm_bridge",
-        "bridge_recv_cmd",
+        "vmm",
+        "io_recv_cmd",
         move |mut caller: Caller<'_, T>, entry_out_ptr: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let mut out = IoToCoreEntry::default();
+            let mut out = Box::new(IoToCoreEntry::default());
             let got = match ctx.bridge.recv_io_cmd(&mut out) {
                 Ok(g) => g,
                 Err(e) => return e.code(),
             };
             if got {
-                if let Err(e) = write_struct(&ctx.memory, entry_out_ptr, &out) {
+                if let Err(e) = write_struct(&ctx.memory, entry_out_ptr, &*out) {
                     return e.code();
                 }
             }

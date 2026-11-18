@@ -77,7 +77,9 @@ mod nested_vmm {
     use core::sync::atomic::Ordering;
     use moto_sys::sys_mem::PAGE_SIZE_SMALL;
     use moto_sys::{SysCpu, SysHandle, SysMem, SysObj, SysRay};
-    use vmm_core::host::abi::{BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN, EXEC_TYPE_PVH};
+    use vmm_core::host::abi::{
+        ARCH_X86_64, BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN, EXEC_TYPE_PVH,
+    };
 
     static L2_KLOADER: &[u8] = include_bytes!("../../../target/test-guest/kloader");
     static L2_INITRD: &[u8] = include_bytes!("../../../target/test-guest/initrd-test-guest");
@@ -140,6 +142,7 @@ mod nested_vmm {
 
         let shm = shm_addr as *mut BridgeShm;
         unsafe {
+            (*shm).boot_info.guest_arch = ARCH_X86_64;
             (*shm).boot_info.num_cpus = L2_NUM_CPUS;
             (*shm).boot_info.exec_type = EXEC_TYPE_PVH;
             (*shm).boot_info.mem_size = L2_MEM_SIZE;
@@ -282,8 +285,8 @@ mod passthrough_vmm {
     use moto_sys::sys_mem::{PAGE_SIZE_MID, PAGE_SIZE_SMALL};
     use moto_sys::{SysCpu, SysHandle, SysMem, SysObj, SysRay};
     use vmm_core::host::abi::{
-        BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN, EXEC_TYPE_LINUX, EXEC_TYPE_NONE,
-        EXEC_TYPE_PVH, IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX, IoToCoreEntry,
+        ARCH_X86_64, BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN, EXEC_TYPE_LINUX,
+        EXEC_TYPE_NONE, EXEC_TYPE_PVH, IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX, IoToCoreEntry,
         MAX_PASSTHROUGH_DEVS,
     };
 
@@ -663,6 +666,7 @@ mod passthrough_vmm {
 
         let shm = shm_addr as *mut BridgeShm;
         unsafe {
+            (*shm).boot_info.guest_arch = ARCH_X86_64;
             (*shm).boot_info.num_cpus = cfg.num_cpus;
             (*shm).boot_info.exec_type = cfg.exec_type;
             (*shm).boot_info.mem_size = ram_size;

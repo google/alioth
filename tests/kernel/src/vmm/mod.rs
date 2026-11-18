@@ -308,7 +308,7 @@ pub fn try_wake(sys_obj: &Arc<SysObject>) -> Result<(), ErrorCode> {
                     spin_unlock(lock);
 
                     if msi.enabled != 0 && msi.addr != 0 {
-                        let _ = vm.hv.inject_msi(msi.addr, msi.data);
+                        let _ = vm.hv.irq_inject_msi(msi.source_id, msi.addr, msi.data);
                     }
                 }
             }
@@ -341,7 +341,9 @@ pub fn try_wake(sys_obj: &Arc<SysObject>) -> Result<(), ErrorCode> {
         drop(rx);
         match res {
             Ok(rc) if rc == VmAction::Continue as i32 => {}
-            Ok(rc) if rc == VmAction::Shutdown as i32 => vm.hv.signal_shutdown(),
+            Ok(rc) if rc == VmAction::Shutdown as i32 || rc == VmAction::Reboot as i32 => {
+                vm.hv.signal_shutdown();
+            }
             Ok(rc) => {
                 log::error!("vmm_on_bridge_rx returned error {rc}");
                 vm.hv.signal_shutdown();

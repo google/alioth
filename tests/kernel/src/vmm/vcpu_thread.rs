@@ -4,9 +4,10 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use vmm_core::host::abi::{
-    BridgeShm, CoreToIoEntry, RawVmExit, VcpuCommPage, CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY,
+    BridgeShm, CoreToIoEntry, VcpuCommPage, VmEntryAbi, VmExitAbi, CORE_MSG_SHUTDOWN,
+    CORE_MSG_VIRTIO_NOTIFY,
 };
-use vmm_core::host::{HvError, MpState, VmAction, VmExit};
+use vmm_core::host::{HvError, MpState, VmAction, VmEntry, VmExit};
 
 use crate::uspace::process::{Thread, VcpuThreadHandler};
 use crate::util::SpinLock;
@@ -222,10 +223,25 @@ impl VcpuThreadHandler for VcpuRunner {
                         self.slot.arch.lock(line!()).complete_rdmsr(val, insn_len);
                     } else {
                         self.slot.arch.lock(line!()).sync_to_comm(comm);
-                        let mut raw = RawVmExit::from_exit(VmExit::MsrRead { msr });
-                        raw.insn_len = insn_len;
-                        comm.exit = raw;
+                        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+                            id: msr,
+                            write: None,
+                        });
                         self.call_wasm_exit(thread);
+                        let mut arch = self.slot.arch.lock(line!());
+                        arch.flush_comm_regs(comm);
+                        let entry = comm.entry.to_entry();
+                        comm.entry = VmEntryAbi::default();
+                        match entry {
+                            VmEntry::SysReg { fault: true, .. } => arch.inject_gp0(),
+                            VmEntry::InjectFault { vector, error_code } => {
+                                arch.inject_exception(vector, error_code);
+                            }
+                            VmEntry::SysReg { data, fault: false } => {
+                                arch.complete_rdmsr(data, insn_len);
+                            }
+                            _ => arch.complete_rdmsr(0, insn_len),
+                        }
                     }
                 }
                 FastExit::MsrWrite { msr, val, insn_len } => {
@@ -241,10 +257,22 @@ impl VcpuThreadHandler for VcpuRunner {
                         self.slot.arch.lock(line!()).advance_rip(insn_len);
                     } else {
                         self.slot.arch.lock(line!()).sync_to_comm(comm);
-                        let mut raw = RawVmExit::from_exit(VmExit::MsrWrite { msr, val });
-                        raw.insn_len = insn_len;
-                        comm.exit = raw;
+                        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+                            id: msr,
+                            write: Some(val),
+                        });
                         self.call_wasm_exit(thread);
+                        let mut arch = self.slot.arch.lock(line!());
+                        arch.flush_comm_regs(comm);
+                        let entry = comm.entry.to_entry();
+                        comm.entry = VmEntryAbi::default();
+                        match entry {
+                            VmEntry::SysReg { fault: true, .. } => arch.inject_gp0(),
+                            VmEntry::InjectFault { vector, error_code } => {
+                                arch.inject_exception(vector, error_code);
+                            }
+                            _ => arch.advance_rip(insn_len),
+                        }
                     }
                 }
                 FastExit::Pio {
@@ -256,7 +284,7 @@ impl VcpuThreadHandler for VcpuRunner {
                     let matched_doorbell =
                         write.and_then(|val| self.hv.doorbells.match_pio(port, size, val as u64));
                     if let Some((dev_id, queue_idx)) = matched_doorbell {
-                        comm.exit = RawVmExit::default();
+                        comm.exit = VmExitAbi::default();
                         self.slot.arch.lock(line!()).advance_rip(insn_len);
                         let notify = CoreToIoEntry {
                             msg_type: CORE_MSG_VIRTIO_NOTIFY,
@@ -272,6 +300,21 @@ impl VcpuThreadHandler for VcpuRunner {
                         }
                     } else {
                         self.call_wasm_exit(thread);
+                        let mut arch = self.slot.arch.lock(line!());
+                        arch.flush_comm_regs(comm);
+                        let entry = comm.entry.to_entry();
+                        comm.entry = VmEntryAbi::default();
+                        match entry {
+                            VmEntry::InjectFault { vector, error_code } => {
+                                arch.inject_exception(vector, error_code);
+                            }
+                            VmEntry::Io { data } => {
+                                arch.complete_pio(write.is_none(), size, data, insn_len);
+                            }
+                            _ => {
+                                arch.complete_pio(write.is_none(), size, 0, insn_len);
+                            }
+                        }
                     }
                 }
                 FastExit::MmioFault { gpa, .. } => {

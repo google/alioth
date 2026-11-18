@@ -18,7 +18,7 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use vmm_core::host::{HvResult, MemProt};
+use vmm_core::host::{HvResult, IommuProt};
 
 pub trait IommuProvider: Send + Sync + 'static {
     fn alloc_domain(&self) -> HvResult<u32>;
@@ -31,7 +31,7 @@ pub trait IommuProvider: Send + Sync + 'static {
         iova: u64,
         hpa: u64,
         size: u64,
-        prot: MemProt,
+        prot: IommuProt,
     ) -> HvResult<()>;
     fn unmap_dma(&self, domain: u32, iova: u64, size: u64) -> HvResult<()>;
 }

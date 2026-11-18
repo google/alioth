@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
-use vmm_core::host::{HvError, HvResult, MemProt};
+use vmm_core::host::{HvError, HvResult, IommuProt};
 
 use crate::mm::mmio::{mmio_map_region, MmioMapping};
 use crate::mm::phys::{phys_allocate_frameless, raw_ram_segments};
@@ -408,17 +408,17 @@ impl IommuProvider for VirtioIommuDriver {
         iova: u64,
         hpa: u64,
         size: u64,
-        prot: MemProt,
+        prot: IommuProt,
     ) -> HvResult<()> {
         if size == 0 || (iova & 0xfff) != 0 || (hpa & 0xfff) != 0 || (size & 0xfff) != 0 {
             return Err(HvError::InvalidParam);
         }
         let virt_end = iova.checked_add(size - 1).ok_or(HvError::InvalidParam)?;
         let mut flags = 0u32;
-        if prot.contains(MemProt::READ) {
+        if prot.contains(IommuProt::READ) {
             flags |= VIRTIO_IOMMU_MAP_F_READ;
         }
-        if prot.contains(MemProt::WRITE) {
+        if prot.contains(IommuProt::WRITE) {
             flags |= VIRTIO_IOMMU_MAP_F_WRITE;
         }
         if flags == 0 {

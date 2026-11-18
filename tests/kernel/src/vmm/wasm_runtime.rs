@@ -12,7 +12,7 @@ use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use vmm_core::host::abi::VcpuCommPage;
+use vmm_core::host::abi::{VcpuCommPage, VmmInitDesc, VMM_CORE_ABI_VERSION};
 use vmm_core::host::{HvError, VmmCoreBridge, VmmHostCore};
 use wasmtime::{
     Config, CustomCodeMemory, Engine, ExternType, Instance, LinearMemory, Linker, MemoryCreator,
@@ -452,17 +452,32 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
             .instantiate(&mut init_store, &module)
             .map_err(|e| format!("init instantiate failed: {e}"))?;
         let vmm_init = init_instance
-            .get_typed_func::<(), i32>(&mut init_store, "vmm_init")
+            .get_typed_func::<(u32, u32), i32>(&mut init_store, "vmm_init")
             .map_err(|e| format!("missing vmm_init: {e}"))?;
-        let vmm_num_cpus = init_instance
-            .get_typed_func::<(), u32>(&mut init_store, "vmm_num_cpus")
-            .map_err(|e| format!("missing vmm_num_cpus: {e}"))?;
-        let vmm_stack_top = init_instance
-            .get_typed_func::<u32, u32>(&mut init_store, "vmm_stack_top")
-            .map_err(|e| format!("missing vmm_stack_top: {e}"))?;
+        let _vmm_reset = init_instance
+            .get_typed_func::<(), i32>(&mut init_store, "vmm_reset")
+            .map_err(|e| format!("missing vmm_reset: {e}"))?;
+
+        let sp_global = init_instance
+            .get_global(&mut init_store, "__stack_pointer")
+            .ok_or_else(|| "missing __stack_pointer global in vmm-core".to_string())?;
+        let initial_sp = match sp_global.get(&mut init_store) {
+            Val::I32(v) if v >= 64 => v as u32,
+            other => return Err(format!("unexpected __stack_pointer value: {other:?}")),
+        };
+        let desc_ptr = (initial_sp - 64) & !15;
+        if (desc_ptr as usize)
+            .checked_add(size_of::<VmmInitDesc>())
+            .is_none_or(|end| end > shared_memory.data().len())
+        {
+            return Err(format!("desc_ptr {desc_ptr:#x} out of linear memory bounds"));
+        }
+        sp_global
+            .set(&mut init_store, Val::I32(desc_ptr as i32))
+            .map_err(|e| format!("failed reserving VmmInitDesc stack slot: {e}"))?;
 
         let init_rc = vmm_init
-            .call(&mut init_store, ())
+            .call(&mut init_store, (VMM_CORE_ABI_VERSION, desc_ptr))
             .map_err(|e| format!("vmm_init trapped: {e}"))?;
         if init_rc < 0 {
             return Err(format!(
@@ -470,14 +485,25 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
                 HvError::from_code(init_rc)
             ));
         }
-        let comm_base = init_rc as usize;
-        let num_cpus = vmm_num_cpus
-            .call(&mut init_store, ())
-            .map_err(|e| format!("vmm_num_cpus trapped: {e}"))?;
+
+        let desc: VmmInitDesc = unsafe {
+            core::ptr::read_unaligned(
+                shared_memory.data().as_ptr().add(desc_ptr as usize) as *const VmmInitDesc,
+            )
+        };
+        let num_cpus = desc.num_cpus;
         if num_cpus == 0 || num_cpus > 64 {
-            return Err(format!("invalid vmm_num_cpus={num_cpus}"));
+            return Err(format!("invalid VmmInitDesc.num_cpus={num_cpus}"));
+        }
+        if desc.comm_page_stride as usize != size_of::<VcpuCommPage>() {
+            return Err(format!(
+                "VmmInitDesc.comm_page_stride mismatch ({} != {})",
+                desc.comm_page_stride,
+                size_of::<VcpuCommPage>(),
+            ));
         }
 
+        let comm_base = desc.comm_pages_ptr as usize;
         let comm_total = (num_cpus as usize)
             .checked_mul(size_of::<VcpuCommPage>())
             .ok_or_else(|| "VcpuCommPage size overflow".to_string())?;
@@ -496,11 +522,28 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
             ));
         }
 
+        let stacks_base = desc.stacks_base_ptr as usize;
+        let stack_size = desc.stack_stride as usize;
+        if stack_size < 4096 || (stack_size & 15) != 0 || (stacks_base & 15) != 0 {
+            return Err(format!(
+                "invalid worker stack layout base={stacks_base:#x} size={stack_size:#x}"
+            ));
+        }
+        let stacks_total = ((num_cpus as usize) + 1)
+            .checked_mul(stack_size)
+            .ok_or_else(|| "worker stack total size overflow".to_string())?;
+        if stacks_base
+            .checked_add(stacks_total)
+            .is_none_or(|end| end > shared_memory.data().len())
+        {
+            return Err(format!(
+                "worker_stacks_base {stacks_base:#x} out of linear memory bounds"
+            ));
+        }
+
         let mut vcpu_workers = Vec::with_capacity(num_cpus as usize);
         for vcpu_id in 0..num_cpus {
-            let stack_top = vmm_stack_top
-                .call(&mut init_store, vcpu_id)
-                .map_err(|e| format!("vmm_stack_top({vcpu_id}) trapped: {e}"))?;
+            let stack_top = (stacks_base + ((vcpu_id as usize) + 1) * stack_size) as u32;
             let mut store = Store::new(
                 &engine,
                 MotorWasmState {
@@ -512,12 +555,6 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
                 .instantiate(&mut store, &module)
                 .map_err(|e| format!("vcpu {vcpu_id} instantiate failed: {e}"))?;
             bind_worker_stack(&mut store, &instance, stack_top)?;
-            let bind_fn = instance
-                .get_typed_func::<(u32, u32), ()>(&mut store, "vmm_bind_vcpu")
-                .map_err(|e| format!("missing vmm_bind_vcpu: {e}"))?;
-            bind_fn
-                .call(&mut store, (vcpu_id, stack_top))
-                .map_err(|e| format!("vmm_bind_vcpu({vcpu_id}) trapped: {e}"))?;
             let on_vcpu_exit = instance
                 .get_typed_func::<u32, i32>(&mut store, "vmm_on_vcpu_exit")
                 .map_err(|e| format!("missing vmm_on_vcpu_exit: {e}"))?;
@@ -530,9 +567,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
             });
         }
 
-        let rx_stack_top = vmm_stack_top
-            .call(&mut init_store, num_cpus)
-            .map_err(|e| format!("vmm_stack_top(rx) trapped: {e}"))?;
+        let rx_stack_top = (stacks_base + ((num_cpus as usize) + 1) * stack_size) as u32;
         let mut rx_store = Store::new(
             &engine,
             MotorWasmState {
