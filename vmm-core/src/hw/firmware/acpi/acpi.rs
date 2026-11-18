@@ -211,7 +211,7 @@ fn create_mcfg() -> AcpiTableMcfg<1> {
         },
         reserved: [0; 8],
         allocations: [AcpiMcfgAllocation {
-            address: transmute!(PCIE_CONFIG_START as u64),
+            address: transmute!(PCIE_CONFIG_START),
             pci_segment: 0,
             start_bus_number: 0,
             end_bus_number: 0,

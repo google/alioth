@@ -18,52 +18,55 @@ use alloc::vec::Vec;
 
 use crate::sync::Mutex;
 
-use crate::host::abi::RawCpuid;
-use crate::host::{MpState, RegId, RegVal, VcpuId, VmmHostCore};
+use crate::host::abi::{ARCH_AARCH64, ARCH_X86_64, HvArchFeature, HvArchHeader};
+use crate::host::{MpState, RegEntry, RegId, RegVal, VcpuConfig, VcpuId, VmmHostCore};
 use crate::hw::{Board, Result};
 use crate::loader::InitState;
 use crate::mem::{AddrOpt, MemRange, MemRegion, MemRegionEntry, MemRegionType};
 
 pub mod layout {
-    pub const REAL_MODE_IVT_START: usize = 0x0;
+    pub const REAL_MODE_IVT_START: u64 = 0x0;
 
-    pub const BIOS_DATA_AREA_START: usize = 0x400;
-    pub const BIOS_DATA_END: usize = 0x500;
+    pub const BIOS_DATA_AREA_START: u64 = 0x400;
+    pub const BIOS_DATA_END: u64 = 0x500;
 
-    pub const BOOT_GDT_START: usize = 0x500;
-    pub const BOOT_GDT_LIMIT: usize = 0x100;
-    pub const BOOT_IDT_START: usize = 0x600;
-    pub const BOOT_IDT_LIMIT: usize = 0xa00;
+    pub const BOOT_GDT_START: u64 = 0x500;
+    pub const BOOT_GDT_LIMIT: u64 = 0x100;
+    pub const BOOT_IDT_START: u64 = 0x600;
+    pub const BOOT_IDT_LIMIT: u64 = 0xa00;
 
-    pub const LINUX_BOOT_PARAMS_START: usize = 0x1000; // size: 4KiB
-    pub const HVM_START_INFO_START: usize = 0x1000; // size: 4KiB
+    pub const LINUX_BOOT_PARAMS_START: u64 = 0x1000; // size: 4KiB
+    pub const HVM_START_INFO_START: u64 = 0x1000; // size: 4KiB
 
-    pub const KERNEL_CMD_LINE_START: usize = 0x2000;
+    pub const KERNEL_CMD_LINE_START: u64 = 0x2000;
     pub const KERNEL_CMD_LINE_LIMIT: usize = 0x1000;
 
-    pub const BOOT_PAGING_START: usize = 0x3000;
-    pub const BOOT_PAGING_LIMIT: usize = 0x4000;
+    pub const BOOT_PAGING_START: u64 = 0x3000;
+    pub const BOOT_PAGING_LIMIT: u64 = 0x4000;
 
-    pub const EBDA_START: usize = 0x8_0000;
-    pub const EBDA_END: usize = 0xA_0000;
+    pub const EBDA_START: u64 = 0x8_0000;
+    pub const EBDA_END: u64 = 0xa_0000;
 
-    pub const KERNEL_IMAGE_START: usize = 0x100_0000; // 16 MiB
+    pub const KERNEL_IMAGE_START: u64 = 0x100_0000; // 16 MiB
 
-    pub const RAM_32_END: usize = 0x8000_0000; // 2 GiB
-    pub const RAM_32_SIZE: usize = RAM_32_END; // 2 GiB
+    /// Standard ARM64 `mach-virt` Guest RAM base (1 GiB).
+    pub const ARM64_RAM_START: u64 = 0x4000_0000;
 
-    pub const MMIO_32_START: usize = 0x8000_0000; // 2 GiB
-    pub const MMIO_32_END: usize = 0xe000_0000; // 3.5 GiB
+    pub const RAM_32_END: u64 = 0x8000_0000; // 2 GiB
+    pub const RAM_32_SIZE: u64 = RAM_32_END; // 2 GiB
 
-    pub const PCIE_CONFIG_START: usize = 0xe000_0000; // 3.5 GiB
-    pub const PCIE_CONFIG_END: usize = 0xf000_0000; // 3.75 GiB, size = 256 MiB
+    pub const MMIO_32_START: u64 = 0x8000_0000; // 2 GiB
+    pub const MMIO_32_END: u64 = 0xe000_0000; // 3.5 GiB
 
-    pub const IOAPIC_START: usize = 0xfec0_0000;
-    pub const APIC_START: usize = 0xfee0_0000;
+    pub const PCIE_CONFIG_START: u64 = 0xe000_0000; // 3.5 GiB
+    pub const PCIE_CONFIG_END: u64 = 0xf000_0000; // 3.75 GiB, size = 256 MiB
+
+    pub const IOAPIC_START: u64 = 0xfec0_0000;
+    pub const APIC_START: u64 = 0xfee0_0000;
 
     pub const MEM_64_START: u64 = 0x1_0000_0000; // 4GiB
 
-    pub const PAGE_SIZE: usize = 0x1000; // 4KiB
+    pub const PAGE_SIZE: u64 = 0x1000; // 4KiB
 }
 
 pub mod msr {
@@ -282,42 +285,46 @@ pub mod reg {
     }
 }
 
-use layout::{BIOS_DATA_END, EBDA_END, EBDA_START, MEM_64_START, RAM_32_SIZE};
+use layout::{ARM64_RAM_START, BIOS_DATA_END, EBDA_END, EBDA_START, MEM_64_START, RAM_32_SIZE};
 
 pub struct ArchBoard {
-    cpuids: Vec<RawCpuid>,
+    pub hdr: HvArchHeader,
+    pub features: Vec<HvArchFeature>,
     guest_msrs: Mutex<Vec<(VcpuId, u32, u64)>>,
 }
 
 impl ArchBoard {
     pub fn new(hv: &dyn VmmHostCore) -> Result<Self> {
-        let mut cpuids = vec![RawCpuid::default(); 256];
-        let count = hv.supported_cpuids(&mut cpuids)?;
-        cpuids.truncate(count);
-        for cpuid in &mut cpuids {
-            if cpuid.func == 0x1 {
-                cpuid.ecx |= (1 << 24) | (1 << 31);
-            } else if cpuid.func == 0x8000_001f {
-                // AMD Volume 3, section E.4.17.
+        let mut hdr = HvArchHeader::default();
+        let mut features = vec![HvArchFeature::default(); 256];
+        let count = hv.arch_caps(&mut hdr, &mut features)?;
+        features.truncate(count);
+        if hdr.guest_arch == 0 || hdr.guest_arch == ARCH_X86_64 {
+            for feat in &mut features {
+                let (func, _idx, eax, ebx, mut ecx, edx) = feat.x86_cpuid();
+                if func == 0x1 {
+                    ecx |= (1 << 24) | (1 << 31);
+                    feat.set_x86_regs(eax, ebx, ecx, edx);
+                }
             }
         }
         Ok(Self {
-            cpuids,
+            hdr,
+            features,
             guest_msrs: Mutex::new(Vec::new()),
         })
     }
 
     pub fn lookup_cpuid(&self, vcpu: VcpuId, func: u32, index: u32) -> (u32, u32, u32, u32) {
-        for c in &self.cpuids {
-            if c.func == func && (c.has_index == 0 || c.index == index) {
-                let mut ebx = c.ebx;
-                let mut edx = c.edx;
+        for feat in &self.features {
+            let (f_func, f_idx, eax, mut ebx, ecx, mut edx) = feat.x86_cpuid();
+            if f_func == func && (f_idx.is_none() || f_idx == Some(index)) {
                 if func == 0x1 {
                     ebx = (ebx & 0x00ff_ffff) | (vcpu << 24);
                 } else if func == 0xb {
                     edx = vcpu;
                 }
-                return (c.eax, ebx, c.ecx, edx);
+                return (eax, ebx, ecx, edx);
             }
         }
         (0, 0, 0, 0)
@@ -354,39 +361,59 @@ impl Board {
             + init_state.sregs.len()
             + init_state.seg_regs.len()
             + init_state.dt_regs.len()
-            + init_state.regs.len();
+            + init_state.regs.len()
+            + init_state.arch_regs.len();
         let mut batch = Vec::with_capacity(total);
-        batch.push((RegId::MpState, RegVal::MpState(MpState::Runnable)));
+        batch.push(RegEntry::from_pair(
+            RegId::MpState,
+            RegVal::MpState(MpState::Runnable),
+        ));
         for &(r, v) in &init_state.sregs {
-            batch.push((RegId::SReg(r), RegVal::Scalar(v)));
+            batch.push(RegEntry::from_pair(RegId::SReg(r), RegVal::Scalar(v)));
         }
         for &(r, v) in &init_state.seg_regs {
-            batch.push((RegId::SegReg(r), RegVal::Seg(v)));
+            batch.push(RegEntry::from_pair(RegId::SegReg(r), RegVal::Seg(v)));
         }
         for &(r, v) in &init_state.dt_regs {
-            batch.push((RegId::DtReg(r), RegVal::Dt(v)));
+            batch.push(RegEntry::from_pair(RegId::DtReg(r), RegVal::Dt(v)));
         }
         for &(r, v) in &init_state.regs {
-            batch.push((RegId::Gpr(r), RegVal::Scalar(v)));
+            batch.push(RegEntry::from_pair(RegId::Gpr(r), RegVal::Scalar(v)));
         }
+        batch.extend_from_slice(&init_state.arch_regs);
         self.hv.vcpu_set_regs(id, &batch)?;
         Ok(())
     }
 
     pub fn init_vcpu(&self, id: VcpuId) -> Result<()> {
-        let mut cpuids = self.arch.cpuids.clone();
-        for cpuid in &mut cpuids {
-            if cpuid.func == 0x1 {
-                cpuid.ebx &= 0x00ff_ffff;
-                cpuid.ebx |= id << 24;
-            } else if cpuid.func == 0xb {
-                cpuid.edx = id;
+        let mut features = self.arch.features.clone();
+        if self.config.guest_arch != ARCH_AARCH64 {
+            for feat in &mut features {
+                let (func, _idx, eax, mut ebx, ecx, mut edx) = feat.x86_cpuid();
+                if func == 0x1 {
+                    ebx = (ebx & 0x00ff_ffff) | (id << 24);
+                    feat.set_x86_regs(eax, ebx, ecx, edx);
+                } else if func == 0xb {
+                    edx = id;
+                    feat.set_x86_regs(eax, ebx, ecx, edx);
+                }
             }
         }
-        self.hv.vcpu_configure(id, &cpuids)?;
+        let cfg = VcpuConfig {
+            guest_arch: self.config.guest_arch,
+            flags: 0,
+            cpu_hw_id: id as u64,
+            features: &features,
+        };
+        self.hv.vcpu_configure(id, &cfg)?;
         if id > 0 {
-            self.hv
-                .vcpu_set_regs(id, &[(RegId::MpState, RegVal::MpState(MpState::Uninitialized))])?;
+            self.hv.vcpu_set_regs(
+                id,
+                &[RegEntry::from_pair(
+                    RegId::MpState,
+                    RegVal::MpState(MpState::Uninitialized),
+                )],
+            )?;
         }
         Ok(())
     }
@@ -394,6 +421,13 @@ impl Board {
     pub fn create_ram(&self) -> Result<()> {
         let config = &self.config;
         let memory = &self.memory;
+
+        if config.guest_arch == ARCH_AARCH64 {
+            let pages = memory.alloc_anon_mem(config.mem_size)?;
+            let region = MemRegion::with_mapped(pages, MemRegionType::Ram);
+            memory.add_region(AddrOpt::Fixed(ARM64_RAM_START), Arc::new(region))?;
+            return Ok(());
+        }
 
         let low_mem_size = core::cmp::min(config.mem_size, RAM_32_SIZE);
         let pages_low = memory.alloc_anon_mem(low_mem_size)?;

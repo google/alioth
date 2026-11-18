@@ -19,8 +19,10 @@ use core::fmt::{self, Debug, Display, Formatter};
 use core::mem::size_of;
 use core::sync::atomic::AtomicU8;
 
+use crate::host::abi::ARCH_AARCH64;
 use crate::host::{self, HostCaps, VirtioDeviceSpec, VmmCoreBridge, VmmHostCore};
 use crate::hw::ioapic::IoApic;
+use crate::hw::iommu::CoreIommu;
 use crate::hw::pci::bus::PciBus;
 use crate::hw::pci::passthrough::PassthroughPciDev;
 use crate::hw::pci::{self, PciDevice};
@@ -111,9 +113,11 @@ impl Machine {
         config: BoardConfig,
     ) -> Result<Self, Error> {
         let memory = Memory::new(hv.clone());
+        let iommu = Arc::new(CoreIommu::new(hv.clone()));
         let arch = ArchBoard::new(hv.as_ref())?;
-        let ioapic = (!hv.caps().contains(HostCaps::HW_IOAPIC))
-            .then(|| Arc::new(IoApic::new(hv.clone())));
+        let ioapic = (config.guest_arch != ARCH_AARCH64
+            && !hv.caps().contains(HostCaps::HW_IRQCHIP))
+        .then(|| Arc::new(IoApic::new(hv.clone())));
 
         let num_cpus_alloc = config.num_cpu.max(1) as usize;
         let comm_pages = (0..num_cpus_alloc)
@@ -130,6 +134,7 @@ impl Machine {
             hv,
             bridge,
             memory,
+            iommu,
             comm_pages,
             worker_stacks,
             arch,
@@ -162,17 +167,18 @@ impl Machine {
     }
 
     pub fn add_pci_dev(&mut self, dev: PciDevice) -> Result<(), Error> {
-        self.add_pci_dev_at(None, dev)
+        let _ = self.add_pci_dev_at(None, dev)?;
+        Ok(())
     }
 
-    pub fn add_pci_dev_at(&mut self, bdf: Option<pci::Bdf>, dev: PciDevice) -> Result<(), Error> {
+    pub fn add_pci_dev_at(&mut self, bdf: Option<pci::Bdf>, dev: PciDevice) -> Result<pci::Bdf, Error> {
         let config = dev.dev.config();
         let bdf = self.board.pci_bus.add(bdf, config.clone())?;
         let header = config.get_header();
         header.set_bdf(bdf);
         log::info!("{} located at {bdf}", dev.name);
         self.board.pci_devs.write().push(dev);
-        Ok(())
+        Ok(bdf)
     }
 
     pub fn add_virtio_spec(
@@ -186,13 +192,17 @@ impl Machine {
             self.board.bridge.clone(),
         )?);
         let pci_dev = PciDevice::new(dev.name.clone(), dev.clone());
-        self.add_pci_dev_at(explicit_bdf, pci_dev)?;
+        let assigned_bdf = self.add_pci_dev_at(explicit_bdf, pci_dev)?;
+        dev.set_guest_bdf(assigned_bdf.0);
         Ok(dev)
     }
 
     pub fn add_passthrough_dev(&mut self, host_bdf: u16) -> Result<(), Error> {
-        let pci_dev = PassthroughPciDev::new(host_bdf, self.board.hv.clone())?;
-        self.add_pci_dev(pci_dev)
+        let dom = self.board.iommu.ensure_shared_stage2_domain()?;
+        let (dev_id, pci_dev) = PassthroughPciDev::new(host_bdf, dom, self.board.hv.clone())?;
+        let assigned_bdf = self.add_pci_dev_at(None, pci_dev)?;
+        self.board.iommu.register_endpoint(assigned_bdf.0, dev_id, dom);
+        Ok(())
     }
 
     pub fn add_payload(&mut self, payload: Payload) {

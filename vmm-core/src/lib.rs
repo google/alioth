@@ -24,8 +24,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::host::abi::{
-    EXEC_TYPE_LINUX, EXEC_TYPE_PVH, MAX_PASSTHROUGH_DEVS, MAX_VIRTIO_DEVS, ShmBootInfo,
-    ShmVirtioDeviceSpec,
+    ARCH_AARCH64, ARCH_X86_64, EXEC_TYPE_LINUX, EXEC_TYPE_LINUX_ARM64, EXEC_TYPE_PVH,
+    MAX_PASSTHROUGH_DEVS, MAX_VIRTIO_DEVS, ShmBootInfo, ShmVirtioDeviceSpec,
 };
 use crate::host::{CoreBootInfo, VirtioDeviceSpec, VmmCoreBridge, VmmHostCore};
 use crate::hw::BoardConfig;
@@ -59,6 +59,7 @@ pub fn read_boot_config(
     let exec_type = match raw_boot.exec_type {
         EXEC_TYPE_LINUX => Some(ExecType::Linux),
         EXEC_TYPE_PVH => Some(ExecType::Pvh),
+        EXEC_TYPE_LINUX_ARM64 => Some(ExecType::LinuxArm64),
         _ => None,
     };
     let cmd_line_len = (raw_boot.cmd_line_len as usize).min(raw_boot.cmd_line.len());
@@ -74,9 +75,17 @@ pub fn read_boot_config(
     };
     let num_pci = (raw_boot.num_pci_devs as usize).min(MAX_PASSTHROUGH_DEVS);
     let pci_devs = raw_boot.pci_devs[..num_pci].to_vec();
+    let guest_arch = if raw_boot.guest_arch != 0 {
+        raw_boot.guest_arch
+    } else if exec_type == Some(ExecType::LinuxArm64) {
+        ARCH_AARCH64
+    } else {
+        ARCH_X86_64
+    };
     let boot_info = CoreBootInfo {
+        guest_arch,
         num_cpus: raw_boot.num_cpus,
-        mem_size: raw_boot.mem_size as usize,
+        mem_size: raw_boot.mem_size,
         exec_type,
         kernel_size: raw_boot.kernel_size,
         initramfs_size,
@@ -121,11 +130,14 @@ pub fn init_machine(
         hv,
         bridge,
         BoardConfig {
+            guest_arch: boot_info.guest_arch,
             mem_size: boot_info.mem_size,
             num_cpu: boot_info.num_cpus,
         },
     )?;
-    vm.add_com1()?;
+    if boot_info.guest_arch != ARCH_AARCH64 {
+        vm.add_com1()?;
+    }
 
     if let Some(payload) = payload {
         vm.add_payload(payload);

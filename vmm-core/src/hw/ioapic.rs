@@ -15,11 +15,12 @@
 //! Intel 82093AA I/O APIC (`0xfec0_0000`) emulation for Split-IRQChip / Ring-0 hosts.
 //!
 //! Translates legacy ISA/GSI pin assertions (`0..24`) into architectural x86 MSI
-//! `(addr, data)` writes delivered via [`VmmHostCore::inject_msi`].
+//! `(addr, data)` writes delivered via [`VmmHostCore::irq_inject_msi`].
 
 use alloc::sync::Arc;
 use core::fmt::{self, Debug, Formatter};
 
+use crate::host::abi::IRQ_SRC_CHIPSET;
 use crate::host::VmmHostCore;
 use crate::hw::layout::APIC_START;
 use crate::mem;
@@ -110,15 +111,15 @@ impl IoApic {
         let dest_id = (rte >> 56) & 0xff;
         let rh = u64::from(delivery_mode == 0b001);
 
-        let addr = (APIC_START as u64) | (dest_id << 12) | (rh << 3) | (dest_mode << 2);
+        let addr = APIC_START | (dest_id << 12) | (rh << 3) | (dest_mode << 2);
         let data = vector | (delivery_mode << 8) | (1 << 14) | (trigger_level << 15);
         Some((addr, data))
     }
 
     #[inline]
     fn deliver_msi(&self, addr: u64, data: u32) {
-        if let Err(e) = self.hv.inject_msi(addr, data) {
-            log::error!("IoApic: inject_msi({addr:#x}, {data:#x}) failed: {e}");
+        if let Err(e) = self.hv.irq_inject_msi(IRQ_SRC_CHIPSET, addr, data) {
+            log::error!("IoApic: irq_inject_msi({addr:#x}, {data:#x}) failed: {e}");
         }
     }
 
@@ -317,8 +318,8 @@ mod tests {
         ioapic.write(REG_IOWIN, 4, 0x24).unwrap();
 
         ioapic.pulse_irq(4);
-        let msis = host.take_msis();
-        assert_eq!(msis, vec![(0xfee0_1000, 0x4024)]);
+        let msis = host.take_msis_with_src();
+        assert_eq!(msis, vec![(IRQ_SRC_CHIPSET, 0xfee0_1000, 0x4024)]);
 
         // Configure pin 5: level-triggered, logical dest 0x02, vector 0x35.
         let pin5_lo = IDX_REDTBL_BASE + 5 * 2;
@@ -333,13 +334,13 @@ mod tests {
         // Assert level line: fires once and sets Remote IRR (suppressing duplicates).
         ioapic.set_irq(5, true);
         ioapic.set_irq(5, true);
-        let msis = host.take_msis();
-        assert_eq!(msis, vec![(0xfee0_2004, 0xc035)]);
+        let msis = host.take_msis_with_src();
+        assert_eq!(msis, vec![(IRQ_SRC_CHIPSET, 0xfee0_2004, 0xc035)]);
 
         // EOIR write while line is still asserted clears Remote IRR and re-fires!
         ioapic.write(REG_EOIR, 4, 0x35).unwrap();
-        let msis = host.take_msis();
-        assert_eq!(msis, vec![(0xfee0_2004, 0xc035)]);
+        let msis = host.take_msis_with_src();
+        assert_eq!(msis, vec![(IRQ_SRC_CHIPSET, 0xfee0_2004, 0xc035)]);
 
         // Deassert line, then EOI: clears Remote IRR without re-firing.
         ioapic.set_irq(5, false);

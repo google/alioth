@@ -372,8 +372,8 @@ impl Serial {
             ioapic.pulse_irq(self.gsi);
         } else if let Err(e) = self
             .hv
-            .set_gsi_level(self.gsi, true)
-            .and_then(|()| self.hv.set_gsi_level(self.gsi, false))
+            .irq_set_line(self.gsi, true)
+            .and_then(|()| self.hv.irq_set_line(self.gsi, false))
         {
             log::error!("Serial {:#x}: sending interrupt: {:?}", self.base_port, e);
         }

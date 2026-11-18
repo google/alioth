@@ -60,6 +60,7 @@ struct VirtioPciMsixVector {
 
 pub struct PciIrqRouting {
     dev_id: u32,
+    pci_bdf: Arc<AtomicU16>,
     msix_vector: VirtioPciMsixVector,
     msix_entries: Arc<Vec<RwLock<MsixTableEntry>>>,
     bridge: Arc<dyn VmmCoreBridge>,
@@ -92,12 +93,15 @@ impl PciIrqRouting {
 
     pub fn sync_to_host(&self) {
         let mut routing = ShmDeviceMsixRouting::default();
+        let source_id = self.pci_bdf.load(Ordering::Acquire) as u32;
         let config_vec = self.msix_vector.config.load(Ordering::Acquire);
         if let Some((addr, data)) = self.resolve_vector(config_vec) {
             routing.config_msi = ShmMsiEntry {
                 addr,
                 data,
+                source_id,
                 enabled: 1,
+                _pad: 0,
             };
         }
         for (i, q) in self
@@ -111,7 +115,9 @@ impl PciIrqRouting {
                 routing.queue_msis[i] = ShmMsiEntry {
                     addr,
                     data,
+                    source_id,
                     enabled: 1,
+                    _pad: 0,
                 };
             }
         }
@@ -275,29 +281,29 @@ impl VirtioDoorbellTracker {
             return;
         }
         if let Some(old_addr) = st.registered_addr.take()
-            && let Err(e) = self.hv.unregister_doorbell(IoSpace::Mmio, old_addr, 2)
+            && let Err(e) = self.hv.doorbell_unregister(IoSpace::Mmio, old_addr, 2)
         {
             log::error!(
-                "dev {}: unregister_doorbell({old_addr:#x}) failed: {e}",
+                "dev {}: doorbell_unregister({old_addr:#x}) failed: {e}",
                 self.dev_id
             );
         }
         if let Some(new_addr) = desired_addr {
             for q_idx in 0..self.num_queues {
-                let spec = DoorbellSpec {
-                    space: IoSpace::Mmio,
-                    addr: new_addr,
-                    size: 2,
-                    datamatch: Some(q_idx as u64),
-                    dev_id: self.dev_id,
-                    queue_idx: q_idx,
-                };
-                if let Err(e) = self.hv.register_doorbell(spec) {
+                let spec = DoorbellSpec::new(
+                    IoSpace::Mmio,
+                    new_addr,
+                    2,
+                    Some(q_idx as u64),
+                    self.dev_id,
+                    q_idx,
+                );
+                if let Err(e) = self.hv.doorbell_register(spec) {
                     log::error!(
-                        "dev {}: register_doorbell({new_addr:#x}, q={q_idx}) failed: {e}",
+                        "dev {}: doorbell_register({new_addr:#x}, q={q_idx}) failed: {e}",
                         self.dev_id
                     );
-                    let _ = self.hv.unregister_doorbell(IoSpace::Mmio, new_addr, 2);
+                    let _ = self.hv.doorbell_unregister(IoSpace::Mmio, new_addr, 2);
                     return;
                 }
             }
@@ -364,7 +370,7 @@ impl VirtioPciRegisterMmio {
             raw_queues[i] = ShmVirtioQueueConfig {
                 size: q.size.load(Ordering::Acquire),
                 enabled: u16::from(q.enabled.load(Ordering::Acquire)),
-                _pad: 0,
+                iommu_dom: 0,
                 desc_gpa: q.desc.load(Ordering::Acquire),
                 avail_gpa: q.driver.load(Ordering::Acquire),
                 used_gpa: q.device.load(Ordering::Acquire),
@@ -758,9 +764,14 @@ pub struct VirtioPciDevice {
     pub reg: Arc<Register>,
     pub config: Arc<EmulatedConfig>,
     pub registers: Arc<VirtioPciRegisterMmio>,
+    pub pci_bdf: Arc<AtomicU16>,
 }
 
 impl VirtioPciDevice {
+    pub fn set_guest_bdf(&self, bdf: u16) {
+        self.pci_bdf.store(bdf, Ordering::Release);
+    }
+
     pub fn from_spec(
         spec: VirtioDeviceSpec,
         hv: Arc<dyn VmmHostCore>,
@@ -900,8 +911,11 @@ impl VirtioPciDevice {
                 .collect(),
         };
 
+        let pci_bdf = Arc::new(AtomicU16::new(spec.pci_bdf));
+
         let irq_routing = Arc::new(PciIrqRouting {
             dev_id: spec.dev,
+            pci_bdf: pci_bdf.clone(),
             msix_vector,
             msix_entries: msix_entries.clone(),
             bridge: bridge.clone(),
@@ -965,14 +979,14 @@ impl VirtioPciDevice {
             on_change: Some(irq_routing_tbl_cb),
         })));
         bar0.ranges
-            .push(MemRange::Span((12 << 10) - msix_table_size));
+            .push(MemRange::Span((12 << 10) - msix_table_size as u64));
         bar0.ranges.push(MemRange::Emulated(registers.clone()));
         if device_config.size() > 0 {
             bar0.ranges.push(MemRange::Emulated(device_config))
         }
         let mut bars = PciBar::empty_6();
         let mut bar_masks = [0; 6];
-        let bar0_mask = !((bar0.size as u64).next_power_of_two() - 1);
+        let bar0_mask = !(bar0.size.next_power_of_two() - 1);
         bar_masks[0] = bar0_mask as u32;
         bar_masks[1] = (bar0_mask >> 32) as u32;
         bars[0] = PciBar::Mem64(Arc::new(bar0));
@@ -987,6 +1001,7 @@ impl VirtioPciDevice {
             reg,
             config,
             registers,
+            pci_bdf,
         })
     }
 }
@@ -1084,22 +1099,8 @@ mod tests {
         assert_eq!(
             host.doorbells(),
             vec![
-                DoorbellSpec {
-                    space: IoSpace::Mmio,
-                    addr: notify_addr,
-                    size: 2,
-                    datamatch: Some(0),
-                    dev_id: 2,
-                    queue_idx: 0,
-                },
-                DoorbellSpec {
-                    space: IoSpace::Mmio,
-                    addr: notify_addr,
-                    size: 2,
-                    datamatch: Some(1),
-                    dev_id: 2,
-                    queue_idx: 1,
-                },
+                DoorbellSpec::new(IoSpace::Mmio, notify_addr, 2, Some(0), 2, 0),
+                DoorbellSpec::new(IoSpace::Mmio, notify_addr, 2, Some(1), 2, 1),
             ]
         );
 

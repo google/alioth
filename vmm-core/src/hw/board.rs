@@ -23,16 +23,15 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use zerocopy::AsBytes;
 
 use crate::host::abi::{
-    CORE_MSG_SHUTDOWN, CoreToIoEntry, GPR_RAX, GPR_RBX, GPR_RCX, GPR_RDX, IO_MSG_REQUEST_SHUTDOWN,
-    IO_MSG_SERIAL_RX, IoToCoreEntry, RawVmEntry, SYNC_REG_GPRS, SYNC_REG_RIP_RFLAGS,
-    SYNC_REG_SREGS, VcpuCommPage,
+    ARCH_AARCH64, CORE_MSG_SHUTDOWN, CoreToIoEntry, IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX,
+    IoToCoreEntry, SYNC_SYSREGS, VcpuCommPage, VmEntryAbi,
 };
 use crate::host::{
     self, PayloadKind, VcpuId, VmAction, VmEntry, VmExit, VmmCoreBridge, VmmHostCore,
 };
-use crate::loader::{self, ExecType, InitState, Payload, PayloadReader, linux, xen};
+use crate::loader::{self, ExecType, InitState, Payload, PayloadReader, linux, linux_arm64, xen};
 use crate::mem::mmio::Mmio;
-use crate::mem::{self, AddrOpt, MemRegion, MemRegionType, Memory};
+use crate::mem::{self, AddrOpt, IoExitOutcome, MemRegion, MemRegionType, Memory};
 use crate::sync::RwLock;
 use crate::virtio;
 
@@ -42,6 +41,7 @@ pub mod hw_x86_64;
 pub use hw_x86_64::*;
 pub mod insn_decode;
 pub mod ioapic;
+pub mod iommu;
 #[path = "pci/pci.rs"]
 pub mod pci;
 pub mod serial;
@@ -127,8 +127,19 @@ pub const WORKER_STACK_SIZE: usize = 64 * 1024;
 pub struct StackAlign16(pub [u8; 16]);
 
 pub struct BoardConfig {
-    pub mem_size: usize,
+    pub guest_arch: u32,
+    pub mem_size: u64,
     pub num_cpu: u32,
+}
+
+impl Default for BoardConfig {
+    fn default() -> Self {
+        Self {
+            guest_arch: crate::host::abi::ARCH_X86_64,
+            mem_size: 0,
+            num_cpu: 1,
+        }
+    }
 }
 
 #[repr(transparent)]
@@ -154,6 +165,7 @@ pub struct Board {
     pub hv: Arc<dyn VmmHostCore>,
     pub bridge: Arc<dyn VmmCoreBridge>,
     pub memory: Memory,
+    pub iommu: Arc<iommu::CoreIommu>,
     pub comm_pages: Box<[VcpuCommSlot]>,
     pub worker_stacks: Box<[StackAlign16]>,
     pub arch: ArchBoard,
@@ -169,6 +181,9 @@ pub struct Board {
 
 impl Board {
     pub fn create_firmware_data(&self, _init_state: &InitState) -> Result<()> {
+        if self.config.guest_arch == ARCH_AARCH64 {
+            return Ok(());
+        }
         let iommu_bdf = self.pci_devs.read().iter().find_map(|dev| {
             let cfg = dev.dev.config();
             let header = cfg.get_header();
@@ -184,14 +199,14 @@ impl Board {
         });
         let ram = self.memory.ram_bus();
         let mut acpi_table = create_acpi_with_iommu(self.config.num_cpu, iommu_bdf);
-        acpi_table.relocate((EBDA_START + size_of::<AcpiTableRsdp>()) as u64);
+        acpi_table.relocate(EBDA_START + size_of::<AcpiTableRsdp>() as u64);
         ram.write_range(
-            EBDA_START as u64,
+            EBDA_START,
             size_of::<AcpiTableRsdp>(),
             acpi_table.rsdp().as_bytes(),
         )?;
         ram.write_range(
-            (EBDA_START + size_of::<AcpiTableRsdp>()) as u64,
+            EBDA_START + size_of::<AcpiTableRsdp>() as u64,
             acpi_table.tables().len(),
             acpi_table.tables(),
         )?;
@@ -224,15 +239,26 @@ impl Board {
                 payload.cmd_line.as_deref(),
                 initramfs_reader.as_mut(),
             )?,
+            ExecType::LinuxArm64 => linux_arm64::load(
+                &self.memory.ram_bus(),
+                &mem_regions,
+                self.config.num_cpu,
+                &self.arch.hdr,
+                &mut kernel_reader,
+                payload.cmd_line.as_deref(),
+                initramfs_reader.as_mut(),
+            )?,
         };
         Ok(init_state)
     }
 
     fn add_pci_devs(&self) -> Result<()> {
-        self.memory
-            .add_io_dev(Some(CONFIG_ADDRESS), self.pci_bus.io_bus.clone())?;
+        if self.config.guest_arch != ARCH_AARCH64 {
+            self.memory
+                .add_io_dev(Some(CONFIG_ADDRESS), self.pci_bus.io_bus.clone())?;
+        }
         self.memory.add_region(
-            AddrOpt::Fixed(PCIE_CONFIG_START as u64),
+            AddrOpt::Fixed(PCIE_CONFIG_START),
             Arc::new(MemRegion::with_emulated(
                 self.pci_bus.segment.clone(),
                 MemRegionType::Reserved,
@@ -263,6 +289,11 @@ impl Board {
         Ok(())
     }
 
+    /// Base address of the contiguous `[u8; (num_cpu + 1) * WORKER_STACK_SIZE]` shadow stack pool.
+    pub fn worker_stacks_base(&self) -> usize {
+        self.worker_stacks.as_ptr() as usize
+    }
+
     /// Number of preallocated worker shadow stacks (`0..num_cpu` for vCPUs, `num_cpu` for bridge RX).
     pub fn num_worker_stacks(&self) -> u32 {
         (self.worker_stacks.len() / (WORKER_STACK_SIZE / size_of::<StackAlign16>())) as u32
@@ -273,8 +304,7 @@ impl Board {
         if slot >= self.num_worker_stacks() {
             return None;
         }
-        let base = self.worker_stacks.as_ptr() as usize;
-        Some(base + (slot as usize + 1) * WORKER_STACK_SIZE)
+        Some(self.worker_stacks_base() + (slot as usize + 1) * WORKER_STACK_SIZE)
     }
 
     /// Base pointer to the contiguous `[VcpuCommPage; num_cpu]` array in Wasm linear memory.
@@ -302,7 +332,7 @@ impl Board {
         if let Some(ioapic) = &self.ioapic {
             ioapic.reset();
             self.memory.add_region(
-                AddrOpt::Fixed(IOAPIC_START as u64),
+                AddrOpt::Fixed(IOAPIC_START),
                 Arc::new(MemRegion::with_emulated(
                     ioapic.clone(),
                     MemRegionType::Reserved,
@@ -331,6 +361,7 @@ impl Board {
         if let Some(com1) = self.com1.read().as_ref() {
             com1.reset();
         }
+        self.iommu.reset();
         self.arch.reset();
         self.memory.reset()?;
         self.init_vm()
@@ -353,111 +384,133 @@ impl Board {
         let _ = self.bridge.send_io_cmd(&entry);
     }
 
-    /// Handle one slow-path VM exit recorded in `comm`, populating `comm.entry` and `comm.dirty_regs`.
+    /// Handle one slow-path VM exit recorded in `comm` using the single ABI v2 exit-completion
+    /// rule:
+    /// - For host-trapped instruction exits (`Io`, `Mmio`, `Cpuid`, `SysReg`, `Hypercall`),
+    ///   `vmm-core` writes the completion payload into `comm.entry` and **the host** completes
+    ///   register writeback and advances `RIP`/`PC`.
+    /// - Only on `MmioFault` does `vmm-core` mutate `comm` registers, advance `RIP`/`PC`, and set
+    ///   `comm.dirty_regs`.
     pub fn handle_vcpu_exit(&self, id: VcpuId, comm: &mut VcpuCommPage) -> Result<VmAction, Error> {
         let vm_exit = comm.exit.to_exit()?;
-        let insn_len = comm.exit.insn_len;
-        let vm_entry = match vm_exit {
-            VmExit::Io { port, write, size } => {
-                let entry = self.memory.handle_io(port, write, size)?;
-                if insn_len > 0 {
-                    if let VmEntry::Io { data } = entry {
-                        match size {
-                            1 => {
-                                comm.gprs[GPR_RAX] =
-                                    (comm.gprs[GPR_RAX] & !0xff) | ((data as u64) & 0xff);
-                            }
-                            2 => {
-                                comm.gprs[GPR_RAX] =
-                                    (comm.gprs[GPR_RAX] & !0xffff) | ((data as u64) & 0xffff);
-                            }
-                            _ => {
-                                comm.gprs[GPR_RAX] = data as u64;
-                            }
-                        }
-                        comm.dirty_regs |= SYNC_REG_GPRS;
-                    }
-                    if !matches!(entry, VmEntry::Shutdown | VmEntry::Reboot) {
-                        comm.rip = comm.rip.wrapping_add(insn_len as u64);
-                        comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-                    }
-                }
-                entry
+        let map_io = |out: IoExitOutcome| -> (VmAction, VmEntry) {
+            match out {
+                IoExitOutcome::Continue(e) => (VmAction::Continue, e),
+                IoExitOutcome::Shutdown => (VmAction::Shutdown, VmEntry::None),
+                IoExitOutcome::Reboot => (VmAction::Reboot, VmEntry::None),
             }
-            VmExit::Mmio { gpa, write, size } => self.memory.handle_mmio(gpa, write, size)?,
+        };
+
+        let (action, vm_entry) = match vm_exit {
+            VmExit::Io { port, write, size } => map_io(self.memory.handle_io(port, write, size)?),
+            VmExit::Mmio { gpa, write, size } => map_io(self.memory.handle_mmio(gpa, write, size)?),
             VmExit::MmioFault {
                 gpa,
                 gva,
+                syndrome,
                 is_write,
                 insn_len,
-                insn_bytes,
-            } => insn_decode::emulate_mmio_fault(
-                &self.memory,
-                comm,
-                gpa,
-                gva,
-                is_write,
-                insn_len,
-                &insn_bytes,
-            )?,
+                insn,
+            } => {
+                let out = if self.config.guest_arch == ARCH_AARCH64 {
+                    insn_decode::emulate_arm64_mmio_syndrome(&self.memory, comm, gpa, syndrome)?
+                } else {
+                    insn_decode::emulate_mmio_fault(
+                        &self.memory,
+                        comm,
+                        gpa,
+                        gva,
+                        is_write,
+                        insn_len,
+                        &insn,
+                    )?
+                };
+                map_io(out)
+            }
             VmExit::Cpuid { func, index } => {
                 let (eax, ebx, ecx, edx) = self.arch.lookup_cpuid(id, func, index);
-                comm.gprs[GPR_RAX] = eax as u64;
-                comm.gprs[GPR_RBX] = ebx as u64;
-                comm.gprs[GPR_RCX] = ecx as u64;
-                comm.gprs[GPR_RDX] = edx as u64;
-                let step = if insn_len > 0 { insn_len as u64 } else { 2 };
-                comm.rip = comm.rip.wrapping_add(step);
-                comm.dirty_regs |= SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS;
-                VmEntry::None
+                (
+                    VmAction::Continue,
+                    VmEntry::Cpuid {
+                        eax,
+                        ebx,
+                        ecx,
+                        edx,
+                    },
+                )
             }
-            VmExit::MsrRead { msr } => {
-                let val = if msr == msr::IA32_EFER {
-                    comm.efer
-                } else {
-                    self.arch.read_msr(id, msr)
-                };
-                if insn_len > 0 {
-                    comm.gprs[GPR_RAX] = (val as u32) as u64;
-                    comm.gprs[GPR_RDX] = (val >> 32) & 0xffff_ffff;
-                    comm.rip = comm.rip.wrapping_add(insn_len as u64);
-                    comm.dirty_regs |= SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS;
+            VmExit::SysReg { id: sr_id, write } => match write {
+                None => {
+                    let val = if self.config.guest_arch != ARCH_AARCH64 && sr_id == msr::IA32_EFER {
+                        comm.x86().efer
+                    } else {
+                        self.arch.read_msr(id, sr_id)
+                    };
+                    (
+                        VmAction::Continue,
+                        VmEntry::SysReg {
+                            data: val,
+                            fault: false,
+                        },
+                    )
                 }
-                VmEntry::Msr { data: val, error: 0 }
-            }
-            VmExit::MsrWrite { msr, val } => {
-                if msr == msr::IA32_EFER {
-                    comm.efer = val;
-                    comm.dirty_regs |= SYNC_REG_SREGS;
-                } else {
-                    self.arch.write_msr(id, msr, val);
+                Some(val) => {
+                    if self.config.guest_arch != ARCH_AARCH64 && sr_id == msr::IA32_EFER {
+                        comm.x86_mut().efer = val;
+                        comm.dirty_regs |= SYNC_SYSREGS;
+                    } else {
+                        self.arch.write_msr(id, sr_id, val);
+                    }
+                    (
+                        VmAction::Continue,
+                        VmEntry::SysReg {
+                            data: 0,
+                            fault: false,
+                        },
+                    )
                 }
-                if insn_len > 0 {
-                    comm.rip = comm.rip.wrapping_add(insn_len as u64);
-                    comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-                }
-                VmEntry::Msr { data: 0, error: 0 }
-            }
-            VmExit::Shutdown => VmEntry::Shutdown,
-            VmExit::Reboot => VmEntry::Reboot,
+            },
+            VmExit::Hypercall { nr, arg0: _ } => match nr as u32 {
+                // ARM PSCI SYSTEM_OFF
+                0x8400_0008 => (VmAction::Shutdown, VmEntry::None),
+                // ARM PSCI SYSTEM_RESET
+                0x8400_0009 => (VmAction::Reboot, VmEntry::None),
+                // ARM PSCI_VERSION -> v1.0 (0x0001_0000)
+                0x8400_0000 => (
+                    VmAction::Continue,
+                    VmEntry::Hypercall {
+                        ret0: 0x0001_0000,
+                        ret1: 0,
+                    },
+                ),
+                _ => (
+                    VmAction::Continue,
+                    VmEntry::Hypercall {
+                        ret0: (-1i64) as u64,
+                        ret1: 0,
+                    },
+                ),
+            },
+            VmExit::Shutdown => (VmAction::Shutdown, VmEntry::None),
+            VmExit::Reboot => (VmAction::Reboot, VmEntry::None),
             VmExit::Interrupted => match self.state.load(Ordering::Acquire) {
-                STATE_SHUTDOWN => VmEntry::Shutdown,
-                STATE_REBOOT_PENDING => VmEntry::Reboot,
-                _ => VmEntry::None,
+                STATE_SHUTDOWN => (VmAction::Shutdown, VmEntry::None),
+                STATE_REBOOT_PENDING => (VmAction::Reboot, VmEntry::None),
+                _ => (VmAction::Continue, VmEntry::None),
             },
         };
 
-        comm.entry = RawVmEntry::from_entry(vm_entry);
-        match vm_entry {
-            VmEntry::Shutdown => {
+        comm.entry = VmEntryAbi::from_entry(vm_entry);
+        match action {
+            VmAction::Shutdown => {
                 log::info!("vcpu {id} requested shutdown");
                 Ok(VmAction::Shutdown)
             }
-            VmEntry::Reboot => {
+            VmAction::Reboot => {
                 log::info!("vcpu {id} requested reboot");
                 Ok(VmAction::Reboot)
             }
-            _ => Ok(VmAction::Continue),
+            VmAction::Continue => Ok(VmAction::Continue),
         }
     }
 
@@ -540,9 +593,9 @@ mod tests {
     use alloc::vec::Vec;
 
     use crate::host::abi::{
-        CORE_MSG_SHUTDOWN, CoreToIoEntry, GPR_RAX, GPR_RDI, GPR_RDX, IO_MSG_REQUEST_SHUTDOWN,
-        IO_MSG_SERIAL_RX, IoToCoreEntry, RawSegReg, RawVmExit, ShmBootInfo, ShmDeviceMsixRouting,
-        ShmVirtioDeviceSpec, ShmVirtioQueueConfig, VcpuCommPage,
+        ARCH_X86_64, CORE_MSG_SHUTDOWN, CoreToIoEntry, GPR_RAX, GPR_RDI, IO_MSG_REQUEST_SHUTDOWN,
+        IO_MSG_SERIAL_RX, IoToCoreEntry, SegRegAbi, ShmBootInfo, ShmDeviceMsixRouting,
+        ShmVirtioDeviceSpec, ShmVirtioQueueConfig, VcpuCommPage, VmExitAbi,
     };
     use crate::host::test::FakeHost;
     use crate::host::{HvResult, PayloadKind, VmAction, VmEntry, VmExit, VmmCoreBridge};
@@ -602,13 +655,14 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_vcpu_exit_mmio_fault_ioapic_and_msrs() {
+    fn test_handle_vcpu_exit_mmio_fault_ioapic_and_sysregs() {
         let hv = Arc::new(FakeHost::default());
         let bridge = Arc::new(DummyBridge::default());
         let machine = Machine::new(
             hv,
             bridge,
             BoardConfig {
+                guest_arch: ARCH_X86_64,
                 mem_size: 16 << 20,
                 num_cpu: 2,
             },
@@ -619,88 +673,101 @@ mod tests {
         board
             .memory
             .add_region(
-                AddrOpt::Fixed(IOAPIC_START as u64),
+                AddrOpt::Fixed(IOAPIC_START),
                 Arc::new(MemRegion::with_emulated(ioapic, MemRegionType::Reserved)),
             )
             .unwrap();
 
-        let mut comm = VcpuCommPage {
-            rip: 0x1000,
-            rflags: Rflags::RESERVED_1.bits() as u64,
-            cr0: (Cr0::PE | Cr0::PG).bits() as u64,
-            cr4: Cr4::PAE.bits() as u64,
-            efer: (Efer::LME | Efer::LMA).bits() as u64,
-            cs: RawSegReg {
+        let mut comm = VcpuCommPage::default();
+        {
+            let x86 = comm.x86_mut();
+            x86.rip = 0x1000;
+            x86.rflags = Rflags::RESERVED_1.bits() as u64;
+            x86.cr0 = (Cr0::PE | Cr0::PG).bits() as u64;
+            x86.cr4 = Cr4::PAE.bits() as u64;
+            x86.efer = (Efer::LME | Efer::LMA).bits() as u64;
+            x86.cs = SegRegAbi {
                 base: 0,
                 limit: 0xffff_ffff,
                 access: 0xa09b,
                 selector: 0x10,
                 _pad: [0; 6],
-            },
-            ..Default::default()
-        };
+            };
+        }
 
         // 1. Write IOREGSEL = 0x01 (IOAPICVER) via `mov byte [rdi], 0x01` (0xc6 0x07 0x01)
-        let mut insn = [0u8; 15];
+        let mut insn = [0u8; 16];
         insn[..3].copy_from_slice(&[0xc6, 0x07, 0x01]);
-        comm.gprs[GPR_RDI] = IOAPIC_START as u64;
-        comm.exit = RawVmExit::from_exit(VmExit::MmioFault {
-            gpa: IOAPIC_START as u64,
+        comm.x86_mut().gprs[GPR_RDI] = IOAPIC_START;
+        comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {
+            gpa: IOAPIC_START,
             gva: None,
+            syndrome: 0,
             is_write: true,
             insn_len: 3,
-            insn_bytes: insn,
+            insn,
         });
         assert_eq!(
             board.handle_vcpu_exit(0, &mut comm).unwrap(),
             VmAction::Continue
         );
-        assert_eq!(comm.rip, 0x1003);
+        assert_eq!(comm.x86().rip, 0x1003);
 
         // 2. Read IOWIN (`0xfec0_0010`) via `mov eax, dword [rdi + 0x10]` (0x8b 0x47 0x10)
-        let mut insn2 = [0u8; 15];
+        let mut insn2 = [0u8; 16];
         insn2[..3].copy_from_slice(&[0x8b, 0x47, 0x10]);
-        comm.exit = RawVmExit::from_exit(VmExit::MmioFault {
-            gpa: (IOAPIC_START + 0x10) as u64,
+        comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {
+            gpa: IOAPIC_START + 0x10,
             gva: None,
+            syndrome: 0,
             is_write: false,
             insn_len: 3,
-            insn_bytes: insn2,
+            insn: insn2,
         });
         assert_eq!(
             board.handle_vcpu_exit(0, &mut comm).unwrap(),
             VmAction::Continue
         );
-        assert_eq!(comm.gprs[GPR_RAX], 0x0017_0020);
-        assert_eq!(comm.rip, 0x1006);
+        assert_eq!(comm.x86().gprs[GPR_RAX], 0x0017_0020);
+        assert_eq!(comm.x86().rip, 0x1006);
 
-        // 3. MSR write + read (`IA32_TSC_AUX` = 0xc000_0103) with raw Ring-0 `insn_len = 2`
-        comm.exit = RawVmExit::from_exit(VmExit::MsrWrite {
-            msr: 0xc000_0103,
-            val: 0x0000_0002_0000_0007,
+        // 3. Single exit-completion rule: `EXIT_SYSREG` writes `comm.entry` without mutating GPRs/RIP!
+        comm.dirty_regs = 0;
+        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+            id: 0xc000_0103,
+            write: Some(0x0000_0002_0000_0007),
         });
-        comm.exit.insn_len = 2;
         assert_eq!(
             board.handle_vcpu_exit(1, &mut comm).unwrap(),
             VmAction::Continue
         );
-        assert_eq!(comm.rip, 0x1008);
+        assert_eq!(comm.x86().rip, 0x1006); // Host advances RIP on trapped SysReg!
+        assert_eq!(comm.dirty_regs, 0);
 
-        comm.exit = RawVmExit::from_exit(VmExit::MsrRead { msr: 0xc000_0103 });
-        comm.exit.insn_len = 2;
+        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+            id: 0xc000_0103,
+            write: None,
+        });
         assert_eq!(
             board.handle_vcpu_exit(1, &mut comm).unwrap(),
             VmAction::Continue
         );
-        assert_eq!(comm.gprs[GPR_RAX], 7);
-        assert_eq!(comm.gprs[GPR_RDX], 2);
-        assert_eq!(comm.rip, 0x100a);
         assert_eq!(
             comm.entry.to_entry(),
-            VmEntry::Msr {
+            VmEntry::SysReg {
                 data: 0x0000_0002_0000_0007,
-                error: 0
+                fault: false,
             }
+        );
+
+        // 4. PSCI `SYSTEM_OFF` hypercall returns `VmAction::Shutdown`.
+        comm.exit = VmExitAbi::from_exit(VmExit::Hypercall {
+            nr: 0x8400_0008,
+            arg0: 0,
+        });
+        assert_eq!(
+            board.handle_vcpu_exit(0, &mut comm).unwrap(),
+            VmAction::Shutdown
         );
     }
 
@@ -712,6 +779,7 @@ mod tests {
             hv,
             bridge.clone(),
             BoardConfig {
+                guest_arch: ARCH_X86_64,
                 mem_size: 16 << 20,
                 num_cpu: 2,
             },
@@ -726,6 +794,7 @@ mod tests {
         let s1 = board.worker_stack_top(1).unwrap();
         let s2 = board.worker_stack_top(2).unwrap();
         assert_eq!(s0 & 15, 0);
+        assert_eq!(s0 - board.worker_stacks_base(), super::WORKER_STACK_SIZE);
         assert_eq!(s1 - s0, super::WORKER_STACK_SIZE);
         assert_eq!(s2 - s1, super::WORKER_STACK_SIZE);
         assert!(board.worker_stack_top(3).is_none());
@@ -742,20 +811,22 @@ mod tests {
 
         unsafe {
             let comm0 = board.comm_page_mut(0);
-            comm0.exit = RawVmExit::from_exit(VmExit::Io {
+            comm0.exit = VmExitAbi::from_exit(VmExit::Io {
                 port: 0x3f8,
                 write: None,
                 size: 1,
             });
-            comm0.exit.insn_len = 1;
         }
         assert_eq!(board.on_vcpu_exit(0).unwrap(), VmAction::Continue);
-        assert_eq!(unsafe { board.comm_page_mut(0).gprs[GPR_RAX] } & 0xff, b'Z' as u64);
+        assert_eq!(
+            unsafe { board.comm_page_mut(0).entry.to_entry() },
+            VmEntry::Io { data: b'Z' as u32 }
+        );
 
         // ACPI S5 sleep write (`outb 0x34, 0x600`) on vcpu 0 immediately returns `VmAction::Shutdown`,
         // sends `CORE_MSG_SHUTDOWN` to `vmm-io`, and causes peer vcpu 1's interrupted exit to return Shutdown.
         unsafe {
-            board.comm_page_mut(0).exit = RawVmExit::from_exit(VmExit::Io {
+            board.comm_page_mut(0).exit = VmExitAbi::from_exit(VmExit::Io {
                 port: 0x600,
                 write: Some(0x34),
                 size: 1,
@@ -771,7 +842,7 @@ mod tests {
         );
 
         unsafe {
-            board.comm_page_mut(1).exit = RawVmExit::from_exit(VmExit::Interrupted);
+            board.comm_page_mut(1).exit = VmExitAbi::from_exit(VmExit::Interrupted);
         }
         assert_eq!(board.on_vcpu_exit(1).unwrap(), VmAction::Shutdown);
 

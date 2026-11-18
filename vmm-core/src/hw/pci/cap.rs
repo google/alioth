@@ -130,8 +130,8 @@ pub trait PciCap: Mmio {
 }
 
 impl SlotBackend for Box<dyn PciCap> {
-    fn size(&self) -> usize {
-        Mmio::size(self.as_ref())
+    fn size(&self) -> u64 {
+        Mmio::size(self.as_ref()) as u64
     }
 }
 

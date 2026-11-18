@@ -196,9 +196,9 @@ fn desired_bar_addr(
             }
             let port = (bars[index] & !BAR_IO_MASK) as u16;
             if port == 0
-                || (port as usize)
+                || (port as u64)
                     .checked_add(region.size())
-                    .is_none_or(|end| end > (u16::MAX as usize) + 1)
+                    .is_none_or(|end| end > (u16::MAX as u64) + 1)
             {
                 return None;
             }
@@ -214,7 +214,10 @@ fn desired_bar_addr(
                 return None;
             }
             let addr = (bars[index] & !BAR_MEM_MASK) as u32;
-            if addr == 0 || addr.checked_add(region.size() as u32).is_none() {
+            let Ok(sz32) = u32::try_from(region.size()) else {
+                return None;
+            };
+            if addr == 0 || addr.checked_add(sz32).is_none() {
                 return None;
             }
             Some(addr as u64)
@@ -233,7 +236,7 @@ fn desired_bar_addr(
             let addr = hi | lo;
             if addr == 0
                 || addr
-                    .checked_add(region.size() as u64)
+                    .checked_add(region.size())
                     .is_none_or(|end| end > MAX_GUEST_PA_END)
             {
                 return None;

@@ -38,7 +38,7 @@ use core::fmt::{self, Debug, Formatter};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::host::{HvError, PciBarKind, PciDevId, VmmHostCore};
+use crate::host::{HvError, IommuDomainId, PciBarKind, PciDevId, VmmHostCore};
 use crate::hw::pci::cap::{
     MsixCap, MsixCapMmio, MsixCapOffset, MsixMsgCtrl, MsixTableEntry, MsixTableMmio, PciCap,
     PciCapHdr, PciCapId, PciCapList,
@@ -298,7 +298,7 @@ impl Mmio for TrappedBarRegionMmio {
         let val =
             self.guard
                 .hv
-                .pci_bar_io(self.guard.dev_id, self.bar_idx, abs as u64, size, None)?;
+                .pci_bar_read(self.guard.dev_id, self.bar_idx, abs as u64, size)?;
         if let Some(ref vc) = self.virtio_common
             && abs == vc.offset + VIRTIO_COMMON_DF_OFF
             && size == 4
@@ -351,12 +351,12 @@ impl Mmio for TrappedBarRegionMmio {
                 forward_val = val | (VIRTIO_F_ACCESS_PLATFORM_WORD1 as u64);
             }
         }
-        self.guard.hv.pci_bar_io(
+        self.guard.hv.pci_bar_write(
             self.guard.dev_id,
             self.bar_idx,
             abs as u64,
             size,
-            Some(forward_val),
+            forward_val,
         )?;
         Ok(())
     }
@@ -459,8 +459,12 @@ fn read_cfg_bytes(
 }
 
 impl PassthroughPciDev {
-    pub fn new(host_bdf: u16, hv: Arc<dyn VmmHostCore>) -> pci::Result<PciDevice> {
-        let dev_id = hv.pci_attach(host_bdf).map_err(mem::Error::Hv)?;
+    pub fn new(
+        host_bdf: u16,
+        iommu_dom: IommuDomainId,
+        hv: Arc<dyn VmmHostCore>,
+    ) -> pci::Result<(PciDevId, PciDevice)> {
+        let dev_id = hv.pci_attach(host_bdf, iommu_dom).map_err(mem::Error::Hv)?;
         let guard = Arc::new(AttachedPciGuard {
             host_bdf,
             dev_id,
@@ -689,7 +693,8 @@ impl PassthroughPciDev {
             let info = hv
                 .pci_bar_info(dev_id, bar_idx)
                 .map_err(mem::Error::Hv)?;
-            match info.kind {
+            let kind = info.bar_kind().map_err(mem::Error::Hv)?;
+            match kind {
                 PciBarKind::Empty => {
                     bar_idx += 1;
                 }
@@ -710,11 +715,11 @@ impl PassthroughPciDev {
                     bar_idx += 1;
                 }
                 PciBarKind::Mem32 | PciBarKind::Mem64 => {
-                    let is_64 = info.kind == PciBarKind::Mem64;
+                    let is_64 = kind == PciBarKind::Mem64;
                     if is_64 && bar_idx >= 5 {
                         return Err(pci::Error::InvalidBar(bar_idx as usize));
                     }
-                    let raw_size = (info.size as usize).max(4096).next_power_of_two();
+                    let raw_size = info.size.max(4096).next_power_of_two();
                     let bar_msix_tbl = parsed_msix
                         .as_ref()
                         .filter(|m| m.table_bar == bar_idx)
@@ -736,26 +741,27 @@ impl PassthroughPciDev {
                         .cloned();
 
                     let mut ranges: Vec<MemRange> = Vec::new();
-                    if let Some(mem_obj_id) = info.mem_obj
+                    if let Some(mem_obj_id) = info.mem_obj_opt()
                         && info.size >= 4096
                         && (info.size & 0xfff) == 0
-                        && (info.size as usize) == raw_size
+                        && info.size == raw_size
                     {
                         let borrowed =
                             ArcMemPages::from_borrowed(hv.clone(), mem_obj_id, raw_size);
-                        let mut run_start: Option<usize> = None;
+                        let mut run_start: Option<u64> = None;
 
-                        let mut page_off = 0usize;
+                        let mut page_off = 0u64;
                         while page_off < raw_size {
                             let page_end = page_off + 4096;
-                            let overlaps_tbl = bar_msix_tbl
-                                .as_ref()
-                                .is_some_and(|(s, e, _)| page_off < *e && page_end > *s);
-                            let overlaps_pba = bar_msix_pba
-                                .as_ref()
-                                .is_some_and(|(s, e)| page_off < *e && page_end > *s);
+                            let overlaps_tbl = bar_msix_tbl.as_ref().is_some_and(|(s, e, _)| {
+                                page_off < (*e as u64) && page_end > (*s as u64)
+                            });
+                            let overlaps_pba = bar_msix_pba.as_ref().is_some_and(|(s, e)| {
+                                page_off < (*e as u64) && page_end > (*s as u64)
+                            });
                             let overlaps_common = bar_virtio_common.as_ref().is_some_and(|vc| {
-                                page_off < vc.offset + vc.length && page_end > vc.offset
+                                page_off < (vc.offset + vc.length) as u64
+                                    && page_end > vc.offset as u64
                             });
 
                             if overlaps_tbl || overlaps_pba || overlaps_common {
@@ -767,7 +773,7 @@ impl PassthroughPciDev {
                                 ranges.push(MemRange::Emulated(Arc::new(TrappedBarRegionMmio {
                                     guard: guard.clone(),
                                     bar_idx,
-                                    base_offset: page_off,
+                                    base_offset: page_off as usize,
                                     region_size: 4096,
                                     msix_table: bar_msix_tbl.clone(),
                                     msix_pba: bar_msix_pba,
@@ -788,7 +794,7 @@ impl PassthroughPciDev {
                             guard: guard.clone(),
                             bar_idx,
                             base_offset: 0,
-                            region_size: raw_size,
+                            region_size: raw_size as usize,
                             msix_table: bar_msix_tbl,
                             msix_pba: bar_msix_pba,
                             virtio_common: bar_virtio_common,
@@ -805,10 +811,10 @@ impl PassthroughPciDev {
                         callbacks: Mutex::new(vec![]),
                     });
 
-                    let full_mask = !((raw_size as u64) - 1);
+                    let full_mask = !(raw_size - 1);
                     bar_masks[bar_idx as usize] = full_mask as u32;
                     let mut flags = if is_64 { BAR_MEM64 } else { BAR_MEM32 };
-                    if info.prefetchable {
+                    if info.is_prefetchable() {
                         flags |= BAR_PREFETCHABLE;
                     }
                     header.bars[bar_idx as usize] = flags;
@@ -838,7 +844,7 @@ impl PassthroughPciDev {
             virtio_common: virtio_common_opt,
         });
         let name: Arc<String> = Arc::new(format!("pci-passthrough-{}", Bdf(host_bdf)));
-        Ok(PciDevice::new(name, dev))
+        Ok((dev_id, PciDevice::new(name, dev)))
     }
 }
 
@@ -924,16 +930,16 @@ mod tests {
     use alloc::vec::Vec;
 
     use super::*;
-    use crate::host::abi::RawCpuid;
+    use crate::host::abi::{HvArchFeature, HvArchHeader};
     use crate::host::{
-        DoorbellSpec, HostCaps, HvResult, IoSpace, MemObjId, MemProt, PciBarInfo, RegId, RegVal,
-        VcpuId, VmEntry,
+        DoorbellSpec, GpaMapFlags, HostCaps, HvResult, IoSpace, MemAllocFlags, MemObjId,
+        PciBarInfo, RegEntry, VcpuConfig, VcpuId, VmEntry,
     };
-    use crate::mem::{AddrOpt, Memory};
+    use crate::mem::{AddrOpt, IoExitOutcome, Memory};
 
     struct MockPassthroughHost {
         cfg: Mutex<[u8; 256]>,
-        gpa_mappings: Mutex<BTreeMap<u64, (u64, MemObjId, u64, MemProt)>>,
+        gpa_mappings: Mutex<BTreeMap<u64, (u64, MemObjId, u64, GpaMapFlags)>>,
         msix_routes: Mutex<BTreeMap<u16, Option<(u64, u32)>>>,
         bar_io_log: Mutex<Vec<(u8, u64, u8, Option<u64>)>>,
         reset_count: Mutex<u32>,
@@ -993,22 +999,26 @@ mod tests {
         fn caps(&self) -> HostCaps {
             HostCaps::empty()
         }
-        fn supported_cpuids(&self, _dst: &mut [RawCpuid]) -> HvResult<usize> {
+        fn arch_caps(
+            &self,
+            _out_hdr: &mut HvArchHeader,
+            _out_feats: &mut [HvArchFeature],
+        ) -> HvResult<usize> {
             Ok(0)
         }
-        fn vcpu_configure(&self, _vcpu: VcpuId, _cpuids: &[RawCpuid]) -> HvResult<()> {
+        fn vcpu_configure(&self, _vcpu: VcpuId, _cfg: &VcpuConfig<'_>) -> HvResult<()> {
             Ok(())
         }
-        fn vcpu_get_regs(&self, _vcpu: VcpuId, _ids: &[RegId], _out: &mut [RegVal]) -> HvResult<()> {
+        fn vcpu_get_regs(&self, _vcpu: VcpuId, _regs: &mut [RegEntry]) -> HvResult<()> {
             Ok(())
         }
-        fn vcpu_set_regs(&self, _vcpu: VcpuId, _regs: &[(RegId, RegVal)]) -> HvResult<()> {
+        fn vcpu_set_regs(&self, _vcpu: VcpuId, _regs: &[RegEntry]) -> HvResult<()> {
             Ok(())
         }
         fn vcpu_kick(&self, _vcpu: VcpuId) -> HvResult<()> {
             Ok(())
         }
-        fn mem_alloc(&self, _size: u64) -> HvResult<MemObjId> {
+        fn mem_alloc(&self, _size: u64, _flags: MemAllocFlags) -> HvResult<MemObjId> {
             Ok(1)
         }
         fn mem_free(&self, _obj: MemObjId) -> HvResult<()> {
@@ -1026,7 +1036,7 @@ mod tests {
             size: u64,
             obj: MemObjId,
             offset: u64,
-            prot: MemProt,
+            flags: GpaMapFlags,
         ) -> HvResult<()> {
             let end = gpa.checked_add(size).ok_or(HvError::InvalidParam)?;
             if end > (1u64 << 48) {
@@ -1034,26 +1044,26 @@ mod tests {
             }
             self.gpa_mappings
                 .lock()
-                .insert(gpa, (size, obj, offset, prot));
+                .insert(gpa, (size, obj, offset, flags));
             Ok(())
         }
         fn gpa_unmap(&self, gpa: u64, _size: u64) -> HvResult<()> {
             self.gpa_mappings.lock().remove(&gpa);
             Ok(())
         }
-        fn inject_msi(&self, _addr: u64, _data: u32) -> HvResult<()> {
+        fn irq_inject_msi(&self, _src_id: u32, _addr: u64, _data: u32) -> HvResult<()> {
             Ok(())
         }
-        fn set_gsi_level(&self, _gsi: u32, _active: bool) -> HvResult<()> {
+        fn irq_set_line(&self, _irq: u32, _level: bool) -> HvResult<()> {
             Ok(())
         }
-        fn register_doorbell(&self, _spec: DoorbellSpec) -> HvResult<()> {
+        fn doorbell_register(&self, _spec: DoorbellSpec) -> HvResult<()> {
             Ok(())
         }
-        fn unregister_doorbell(&self, _space: IoSpace, _addr: u64, _size: u8) -> HvResult<()> {
+        fn doorbell_unregister(&self, _space: IoSpace, _addr: u64, _size: u8) -> HvResult<()> {
             Ok(())
         }
-        fn pci_attach(&self, host_bdf: u16) -> HvResult<PciDevId> {
+        fn pci_attach(&self, host_bdf: u16, _iommu_dom: IommuDomainId) -> HvResult<PciDevId> {
             assert_eq!(host_bdf, 0x0018);
             Ok(7)
         }
@@ -1100,37 +1110,44 @@ mod tests {
         fn pci_bar_info(&self, dev: PciDevId, bar_idx: u8) -> HvResult<PciBarInfo> {
             assert_eq!(dev, 7);
             if bar_idx == 0 {
-                Ok(PciBarInfo {
-                    kind: PciBarKind::Mem64,
-                    prefetchable: false,
-                    size: 0x4000,
-                    mem_obj: Some(99),
-                })
+                Ok(PciBarInfo::mem(PciBarKind::Mem64, false, 0x4000, Some(99)))
             } else {
                 Ok(PciBarInfo::default())
             }
         }
-        fn pci_bar_io(
+        fn pci_bar_read(
             &self,
             dev: PciDevId,
             bar_idx: u8,
             offset: u64,
             size: u8,
-            write: Option<u64>,
         ) -> HvResult<u64> {
             assert_eq!(dev, 7);
-            if offset >= 0x1000 && offset < 0x1008 {
-                return Ok(if write.is_none() && offset == 0x1004 {
-                    0x3
-                } else {
-                    0
-                });
+            if (0x1000..0x1008).contains(&offset) {
+                return Ok(if offset == 0x1004 { 0x3 } else { 0 });
             }
-            if offset >= 0x3000 && offset < 0x3008 {
+            if (0x3000..0x3008).contains(&offset) {
                 return Ok(0);
             }
-            self.bar_io_log.lock().push((bar_idx, offset, size, write));
+            self.bar_io_log.lock().push((bar_idx, offset, size, None));
             Ok(0xdead_beef)
+        }
+        fn pci_bar_write(
+            &self,
+            dev: PciDevId,
+            bar_idx: u8,
+            offset: u64,
+            size: u8,
+            val: u64,
+        ) -> HvResult<()> {
+            assert_eq!(dev, 7);
+            if (0x1000..0x1008).contains(&offset) || (0x3000..0x3008).contains(&offset) {
+                return Ok(());
+            }
+            self.bar_io_log
+                .lock()
+                .push((bar_idx, offset, size, Some(val)));
+            Ok(())
         }
         fn pci_configure_msix(
             &self,
@@ -1150,11 +1167,10 @@ mod tests {
         let hv: Arc<dyn VmmHostCore> = host.clone();
         let memory = Memory::new(hv.clone());
 
-        let pci_dev = PassthroughPciDev::new(0x0018, hv).unwrap();
+        let (dev_id, pci_dev) = PassthroughPciDev::new(0x0018, 0, hv).unwrap();
+        assert_eq!(dev_id, 7);
         let cfg = pci_dev.dev.config();
 
-        // 1. Verify capability filtering: MSI-X (0x11) + CommonCfg (0x09, type 1) present,
-        //    while PCI_CFG backdoor (type 5) was stripped (`next == 0` on second cap).
         let cap0_ptr = cfg.read(0x34, 1).unwrap() as usize;
         assert_eq!(cap0_ptr, 0x40);
         assert_eq!(cfg.read(cap0_ptr, 1).unwrap(), 0x11);
@@ -1164,11 +1180,6 @@ mod tests {
         assert_eq!(cfg.read(cap1_ptr + 3, 1).unwrap(), 2);
         assert_eq!(cfg.read(cap1_ptr + 1, 1).unwrap(), 0); // End of chain: type 5 stripped!
 
-        // 2. Map BAR0 (16 KiB) into Memory and verify 4 KiB carving:
-        //    - [0x0000..0x1000): Emulated (MSI-X Table)
-        //    - [0x1000..0x2000): DevMem (Stage-2 NPT mapped, obj=99, off=0x1000)
-        //    - [0x2000..0x3000): Emulated (MSI-X PBA)
-        //    - [0x3000..0x4000): DevMem (Stage-2 NPT mapped, obj=99, off=0x3000 — VirtIO regs!)
         let PciBar::Mem64(bar0_region) = &cfg.get_header().bars[0] else {
             panic!("expected Mem64 BAR0");
         };
@@ -1182,11 +1193,11 @@ mod tests {
             assert_eq!(maps.len(), 2);
             assert_eq!(
                 maps.get(&(bar_gpa + 0x1000)),
-                Some(&(0x1000, 99, 0x1000, MemProt::READ | MemProt::WRITE))
+                Some(&(0x1000, 99, 0x1000, GpaMapFlags::BAR_MMIO))
             );
             assert_eq!(
                 maps.get(&(bar_gpa + 0x3000)),
-                Some(&(0x1000, 99, 0x3000, MemProt::READ | MemProt::WRITE))
+                Some(&(0x1000, 99, 0x3000, GpaMapFlags::BAR_MMIO))
             );
         }
         // DevMem MUST NOT appear in Guest RamBus!
@@ -1200,7 +1211,6 @@ mod tests {
         memory.handle_mmio(bar_gpa + 0x18, Some(0x45), 4).unwrap();
         memory.handle_mmio(bar_gpa + 0x1c, Some(0), 4).unwrap(); // Unmask entry 1
 
-        // Still not globally enabled until MsixMsgCtrl bit 15 is set:
         assert!(host.msix_routes.lock().is_empty());
         cfg.write(cap0_ptr + 2, 2, 0x8000).unwrap();
         assert_eq!(
@@ -1208,9 +1218,11 @@ mod tests {
             Some(&Some((0xfee0_1000, 0x45)))
         );
 
-        // Non-MSI-X bytes on shared page 0x0000..0x1000 forward to `pci_bar_io`:
         let read_entry = memory.handle_mmio(bar_gpa + 0x0800, None, 4).unwrap();
-        assert_eq!(read_entry, VmEntry::Mmio { data: 0xdead_beef });
+        assert_eq!(
+            read_entry,
+            IoExitOutcome::Continue(VmEntry::Mmio { data: 0xdead_beef })
+        );
         assert_eq!(host.bar_io_log.lock().len(), 1);
 
         // 4. Toggle Command::BUS_MASTER and verify physical PCI_COMMAND propagation:
@@ -1241,7 +1253,7 @@ mod tests {
             .add_io_dev(Some(CONFIG_ADDRESS), pci_bus.io_bus.clone())
             .unwrap();
 
-        let pci_dev = PassthroughPciDev::new(0x0018, hv).unwrap();
+        let (_dev_id, pci_dev) = PassthroughPciDev::new(0x0018, 0, hv).unwrap();
         let cfg = pci_dev.dev.config();
         let bdf = pci_bus.add(Some(Bdf(0x0010)), cfg.clone()).unwrap();
         assert_eq!(bdf.0, 0x0010); // 00:02.0
@@ -1257,39 +1269,44 @@ mod tests {
 
         let pio_cfg_addr = |reg: u8| -> u32 { 0x8000_0000 | ((bdf.0 as u32) << 8) | (reg as u32) };
 
-        // Size 64-bit BAR0/BAR1 via 0xCF8/0xCFC WITHOUT clearing Command::MEM first!
         memory
             .handle_io(CONFIG_ADDRESS, Some(pio_cfg_addr(0x10)), 4)
             .unwrap();
-        let VmEntry::Io { data: orig_lo } = memory.handle_io(CONFIG_DATA, None, 4).unwrap() else {
+        let IoExitOutcome::Continue(VmEntry::Io { data: orig_lo }) =
+            memory.handle_io(CONFIG_DATA, None, 4).unwrap()
+        else {
             panic!();
         };
         memory
             .handle_io(CONFIG_DATA, Some(0xffff_ffff), 4)
             .unwrap();
-        let VmEntry::Io { data: mask_lo } = memory.handle_io(CONFIG_DATA, None, 4).unwrap() else {
+        let IoExitOutcome::Continue(VmEntry::Io { data: mask_lo }) =
+            memory.handle_io(CONFIG_DATA, None, 4).unwrap()
+        else {
             panic!();
         };
         assert_eq!(mask_lo & !0xf, 0xffff_c000);
-        // BAR must be cleanly unmapped from Stage-2 NPT during the all-ones probe:
         assert!(host.gpa_mappings.lock().is_empty());
 
         memory
             .handle_io(CONFIG_ADDRESS, Some(pio_cfg_addr(0x14)), 4)
             .unwrap();
-        let VmEntry::Io { data: orig_hi } = memory.handle_io(CONFIG_DATA, None, 4).unwrap() else {
+        let IoExitOutcome::Continue(VmEntry::Io { data: orig_hi }) =
+            memory.handle_io(CONFIG_DATA, None, 4).unwrap()
+        else {
             panic!();
         };
         memory
             .handle_io(CONFIG_DATA, Some(0xffff_ffff), 4)
             .unwrap();
-        let VmEntry::Io { data: mask_hi } = memory.handle_io(CONFIG_DATA, None, 4).unwrap() else {
+        let IoExitOutcome::Continue(VmEntry::Io { data: mask_hi }) =
+            memory.handle_io(CONFIG_DATA, None, 4).unwrap()
+        else {
             panic!();
         };
         assert_eq!(mask_hi, 0xffff_ffff);
         assert!(host.gpa_mappings.lock().is_empty());
 
-        // Restore BAR0 lo then BAR1 hi:
         memory
             .handle_io(CONFIG_ADDRESS, Some(pio_cfg_addr(0x10)), 4)
             .unwrap();
@@ -1303,7 +1320,6 @@ mod tests {
         assert_eq!(host.gpa_mappings.lock().len(), 2);
         assert!(host.gpa_mappings.lock().contains_key(&(orig_gpa + 0x1000)));
 
-        // Enable BUS_MASTER via 32-bit dword write to 0x04 over 0xCF8/0xCFC:
         memory
             .handle_io(CONFIG_ADDRESS, Some(pio_cfg_addr(0x04)), 4)
             .unwrap();
@@ -1317,7 +1333,6 @@ mod tests {
         let phys_cmd = u16::from_le_bytes(host.cfg.lock()[0x04..0x06].try_into().unwrap());
         assert_ne!(phys_cmd & (HOST_CMD_BUS_MASTER as u16), 0);
 
-        // Enable MSI-X via 32-bit dword write at cap_offset + 0 over 0xCF8/0xCFC:
         memory
             .handle_mmio(orig_gpa + 0x10, Some(0xfee0_2000), 4)
             .unwrap();
@@ -1340,8 +1355,6 @@ mod tests {
     fn test_passthrough_virtio_common_cfg_auto_acks_access_platform() {
         let host = MockPassthroughHost::new();
         {
-            // Model Cloud Hypervisor's VirtIO layout: CommonCfg @ 0x1000, NotifyCfg @ 0x3000,
-            // with `VIRTIO_F_ACCESS_PLATFORM` offered in word 1 (`0x1004` returns `0x3`).
             let mut cfg = host.cfg.lock();
             cfg[0x52] = 16;
             cfg[0x53] = 1; // CommonCfg
@@ -1358,7 +1371,7 @@ mod tests {
         let hv: Arc<dyn VmmHostCore> = host.clone();
         let memory = Memory::new(hv.clone());
 
-        let pci_dev = PassthroughPciDev::new(0x0018, hv).unwrap();
+        let (_dev_id, pci_dev) = PassthroughPciDev::new(0x0018, 0, hv).unwrap();
         let cfg = pci_dev.dev.config();
         let PciBar::Mem64(bar0_region) = &cfg.get_header().bars[0] else {
             panic!("expected Mem64 BAR0");
@@ -1368,8 +1381,6 @@ mod tests {
             .unwrap();
         cfg.get_header().set_command(Command::MEM);
 
-        // NotifyCfg page (0x3000..0x4000) stays Stage-2 NPT mapped (0 exits on QueueNotify!),
-        // while CommonCfg page (0x1000..0x2000) is trapped to upgrade `driver_feature[1]`:
         {
             let maps = host.gpa_mappings.lock();
             assert!(!maps.contains_key(&(bar_gpa + 0x1000)));
@@ -1377,13 +1388,11 @@ mod tests {
         }
         host.bar_io_log.lock().clear();
 
-        // Simulate guest reading `device_feature[1]` (`0x3`) after `ACKNOWLEDGE | DRIVER`,
-        // then Motor OS writing `driver_feature_select = 0, driver_feature = 0x24`,
-        // then `driver_feature_select = 1, driver_feature = 0x1` (`VERSION_1` only):
         memory
             .handle_mmio(bar_gpa + 0x1000, Some(1), 4)
             .unwrap();
-        let VmEntry::Mmio { data: df1 } = memory.handle_mmio(bar_gpa + 0x1004, None, 4).unwrap()
+        let IoExitOutcome::Continue(VmEntry::Mmio { data: df1 }) =
+            memory.handle_mmio(bar_gpa + 0x1004, None, 4).unwrap()
         else {
             panic!();
         };

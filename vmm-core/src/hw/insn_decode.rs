@@ -18,15 +18,15 @@
 //! surface raw [`crate::host::VmExit::MmioFault`] traps via [`VcpuCommPage`].
 
 use crate::host::abi::{
-    GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RSI, GPR_RSP, SYNC_REG_GPRS,
-    SYNC_REG_RIP_RFLAGS, VcpuCommPage,
+    GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RSI, GPR_RSP, SEG_BASE_DS, SEG_BASE_ES,
+    SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SYNC_GPRS, SYNC_PC_PSTATE, VcpuCommPage,
 };
 use crate::host::{HvError, HvResult, SegReg, VmEntry};
 use crate::hw::msr::Efer;
 use crate::hw::paging::Entry as PteFlags;
 use crate::hw::reg::{Cr0, Cr4, Rflags, SegAccess};
 use crate::mem::mapped::RamBus;
-use crate::mem::{self, Memory};
+use crate::mem::{self, IoExitOutcome, Memory};
 
 const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 const MAX_REP_BATCH: u64 = 64;
@@ -39,8 +39,9 @@ enum CpuMode {
 }
 
 fn detect_cpu_mode(comm: &VcpuCommPage) -> CpuMode {
-    let lma = (comm.efer & (Efer::LMA.bits() as u64)) != 0;
-    let cs_access = SegAccess(comm.cs.access);
+    let x86 = comm.x86();
+    let lma = (x86.efer & (Efer::LMA.bits() as u64)) != 0;
+    let cs_access = SegAccess(x86.cs.access);
     if lma && cs_access.l_64bit() {
         CpuMode::Mode64
     } else if cs_access.db_size_32() {
@@ -51,19 +52,20 @@ fn detect_cpu_mode(comm: &VcpuCommPage) -> CpuMode {
 }
 
 fn eff_seg_base(comm: &VcpuCommPage, mode: CpuMode, seg: SegReg) -> u64 {
+    let x86 = comm.x86();
     match mode {
         CpuMode::Mode64 => match seg {
-            SegReg::Fs => comm.fs_base,
-            SegReg::Gs => comm.gs_base,
+            SegReg::Fs => x86.seg_bases[SEG_BASE_FS],
+            SegReg::Gs => x86.seg_bases[SEG_BASE_GS],
             _ => 0,
         },
         CpuMode::Mode16 | CpuMode::Mode32 => match seg {
-            SegReg::Cs => comm.cs.base,
-            SegReg::Ds => comm.ds_base,
-            SegReg::Es => comm.es_base,
-            SegReg::Fs => comm.fs_base,
-            SegReg::Gs => comm.gs_base,
-            SegReg::Ss => comm.ss_base,
+            SegReg::Cs => x86.cs.base,
+            SegReg::Ds => x86.seg_bases[SEG_BASE_DS],
+            SegReg::Es => x86.seg_bases[SEG_BASE_ES],
+            SegReg::Fs => x86.seg_bases[SEG_BASE_FS],
+            SegReg::Gs => x86.seg_bases[SEG_BASE_GS],
+            SegReg::Ss => x86.seg_bases[SEG_BASE_SS],
             SegReg::Tr | SegReg::Ldtr => 0,
         },
     }
@@ -72,16 +74,17 @@ fn eff_seg_base(comm: &VcpuCommPage, mode: CpuMode, seg: SegReg) -> u64 {
 /// Translate a guest linear/virtual address (`gva`) to a guest physical address (`gpa`)
 /// by walking the active x86/x86_64 guest page tables in [`RamBus`].
 pub fn gva_to_gpa(ram: &RamBus, comm: &VcpuCommPage, gva: u64) -> HvResult<u64> {
-    if (comm.cr0 & (Cr0::PG.bits() as u64)) == 0 {
+    let x86 = comm.x86();
+    if (x86.cr0 & (Cr0::PG.bits() as u64)) == 0 {
         return Ok(gva & 0xffff_ffff);
     }
 
     let present = PteFlags::P.bits() as u64;
     let page_size = PteFlags::PS.bits() as u64;
 
-    if (comm.efer & (Efer::LMA.bits() as u64)) != 0 {
-        let mut table_gpa = comm.cr3 & PTE_ADDR_MASK;
-        if (comm.cr4 & (Cr4::LA57.bits() as u64)) != 0 {
+    if (x86.efer & (Efer::LMA.bits() as u64)) != 0 {
+        let mut table_gpa = x86.cr3 & PTE_ADDR_MASK;
+        if (x86.cr4 & (Cr4::LA57.bits() as u64)) != 0 {
             let pml5_idx = (gva >> 48) & 0x1ff;
             let pml5e: u64 = ram
                 .read(table_gpa + pml5_idx * 8)
@@ -132,11 +135,11 @@ pub fn gva_to_gpa(ram: &RamBus, comm: &VcpuCommPage, gva: u64) -> HvResult<u64> 
         return Ok((pte & PTE_ADDR_MASK) | (gva & 0xfff));
     }
 
-    if (comm.cr4 & (Cr4::PAE.bits() as u64)) != 0 {
+    if (x86.cr4 & (Cr4::PAE.bits() as u64)) != 0 {
         let gva32 = gva & 0xffff_ffff;
         let pdpt_idx = (gva32 >> 30) & 0x3;
         let pdpte: u64 = ram
-            .read((comm.cr3 & 0xffff_ffe0) + pdpt_idx * 8)
+            .read((x86.cr3 & 0xffff_ffe0) + pdpt_idx * 8)
             .map_err(|_| HvError::HardwareFault)?;
         if (pdpte & present) == 0 {
             return Err(HvError::HardwareFault);
@@ -166,13 +169,13 @@ pub fn gva_to_gpa(ram: &RamBus, comm: &VcpuCommPage, gva: u64) -> HvResult<u64> 
     let gva32 = gva & 0xffff_ffff;
     let pd_idx = (gva32 >> 22) & 0x3ff;
     let pde32: u32 = ram
-        .read((comm.cr3 & 0xffff_f000) + pd_idx * 4)
+        .read((x86.cr3 & 0xffff_f000) + pd_idx * 4)
         .map_err(|_| HvError::HardwareFault)?;
     let pde = pde32 as u64;
     if (pde & present) == 0 {
         return Err(HvError::HardwareFault);
     }
-    if (comm.cr4 & (Cr4::PSE.bits() as u64)) != 0 && (pde & page_size) != 0 {
+    if (x86.cr4 & (Cr4::PSE.bits() as u64)) != 0 && (pde & page_size) != 0 {
         return Ok((pde & 0xffc0_0000) | (gva32 & 0x003f_ffff));
     }
 
@@ -218,16 +221,16 @@ fn fetch_insn_window(
     comm: &VcpuCommPage,
     mode: CpuMode,
     insn_len: u8,
-    insn_bytes: &[u8; 15],
-    buf: &mut [u8; 15],
+    insn_bytes: &[u8; 16],
+    buf: &mut [u8; 16],
 ) -> HvResult<usize> {
     if insn_len > 0 {
-        let n = (insn_len as usize).min(15);
+        let n = (insn_len as usize).min(16);
         buf[..n].copy_from_slice(&insn_bytes[..n]);
         return Ok(n);
     }
 
-    let rip_gva = eff_seg_base(comm, mode, SegReg::Cs).wrapping_add(comm.rip);
+    let rip_gva = eff_seg_base(comm, mode, SegReg::Cs).wrapping_add(comm.x86().rip);
     let first_len = (0x1000 - ((rip_gva & 0xfff) as usize)).min(15);
     let gpa0 = gva_to_gpa(ram, comm, rip_gva)?;
     ram.lock_layout()
@@ -248,47 +251,49 @@ fn fetch_insn_window(
 
 #[inline]
 fn read_gpr_sized(comm: &VcpuCommPage, reg: u8, size: u8, rex_present: bool) -> u64 {
+    let x86 = comm.x86();
     match size {
         1 => {
             if !rex_present && (4..8).contains(&reg) {
-                (comm.gprs[(reg - 4) as usize] >> 8) & 0xff
+                (x86.gprs[(reg - 4) as usize] >> 8) & 0xff
             } else {
-                comm.gprs[reg as usize] & 0xff
+                x86.gprs[reg as usize] & 0xff
             }
         }
-        2 => comm.gprs[reg as usize] & 0xffff,
-        4 => comm.gprs[reg as usize] & 0xffff_ffff,
-        8 => comm.gprs[reg as usize],
+        2 => x86.gprs[reg as usize] & 0xffff,
+        4 => x86.gprs[reg as usize] & 0xffff_ffff,
+        8 => x86.gprs[reg as usize],
         _ => 0,
     }
 }
 
 #[inline]
 fn write_gpr_sized(comm: &mut VcpuCommPage, reg: u8, size: u8, rex_present: bool, val: u64) {
+    let x86 = comm.x86_mut();
     match size {
         1 => {
             if !rex_present && (4..8).contains(&reg) {
-                let dst = &mut comm.gprs[(reg - 4) as usize];
+                let dst = &mut x86.gprs[(reg - 4) as usize];
                 *dst = (*dst & !0xff00) | ((val & 0xff) << 8);
             } else {
-                let dst = &mut comm.gprs[reg as usize];
+                let dst = &mut x86.gprs[reg as usize];
                 *dst = (*dst & !0xff) | (val & 0xff);
             }
         }
         2 => {
-            let dst = &mut comm.gprs[reg as usize];
+            let dst = &mut x86.gprs[reg as usize];
             *dst = (*dst & !0xffff) | (val & 0xffff);
         }
         4 => {
             // In 64-bit x86, 32-bit GPR writes zero-extend to 64 bits.
-            comm.gprs[reg as usize] = val & 0xffff_ffff;
+            x86.gprs[reg as usize] = val & 0xffff_ffff;
         }
         8 => {
-            comm.gprs[reg as usize] = val;
+            x86.gprs[reg as usize] = val;
         }
         _ => {}
     }
-    comm.dirty_regs |= SYNC_REG_GPRS;
+    comm.dirty_regs |= SYNC_GPRS;
 }
 
 #[inline]
@@ -312,7 +317,7 @@ fn update_logic_flags(comm: &mut VcpuCommPage, res: u64, size: u8) {
         | Rflags::OF)
         .bits() as u64;
 
-    let mut flags = (comm.rflags & !status_mask) | (Rflags::RESERVED_1.bits() as u64);
+    let mut flags = (comm.x86().rflags & !status_mask) | (Rflags::RESERVED_1.bits() as u64);
     if r == 0 {
         flags |= Rflags::ZF.bits() as u64;
     }
@@ -322,8 +327,8 @@ fn update_logic_flags(comm: &mut VcpuCommPage, res: u64, size: u8) {
     if ((r as u8).count_ones() & 1) == 0 {
         flags |= Rflags::PF.bits() as u64;
     }
-    comm.rflags = flags;
-    comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+    comm.x86_mut().rflags = flags;
+    comm.dirty_regs |= SYNC_PC_PSTATE;
 }
 
 fn update_sub_flags(comm: &mut VcpuCommPage, lhs: u64, rhs: u64, size: u8) -> u64 {
@@ -339,7 +344,7 @@ fn update_sub_flags(comm: &mut VcpuCommPage, lhs: u64, rhs: u64, size: u8) -> u6
         | Rflags::OF)
         .bits() as u64;
 
-    let mut flags = (comm.rflags & !status_mask) | (Rflags::RESERVED_1.bits() as u64);
+    let mut flags = (comm.x86().rflags & !status_mask) | (Rflags::RESERVED_1.bits() as u64);
     if a < b {
         flags |= Rflags::CF.bits() as u64;
     }
@@ -358,8 +363,8 @@ fn update_sub_flags(comm: &mut VcpuCommPage, lhs: u64, rhs: u64, size: u8) -> u6
     if ((a ^ b ^ r) & 0x10) != 0 {
         flags |= Rflags::AF.bits() as u64;
     }
-    comm.rflags = flags;
-    comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+    comm.x86_mut().rflags = flags;
+    comm.dirty_regs |= SYNC_PC_PSTATE;
     r
 }
 
@@ -376,7 +381,7 @@ fn update_add_flags(comm: &mut VcpuCommPage, lhs: u64, rhs: u64, size: u8) -> u6
         | Rflags::OF)
         .bits() as u64;
 
-    let mut flags = (comm.rflags & !status_mask) | (Rflags::RESERVED_1.bits() as u64);
+    let mut flags = (comm.x86().rflags & !status_mask) | (Rflags::RESERVED_1.bits() as u64);
     if r < a {
         flags |= Rflags::CF.bits() as u64;
     }
@@ -395,8 +400,8 @@ fn update_add_flags(comm: &mut VcpuCommPage, lhs: u64, rhs: u64, size: u8) -> u6
     if ((a ^ b ^ r) & 0x10) != 0 {
         flags |= Rflags::AF.bits() as u64;
     }
-    comm.rflags = flags;
-    comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+    comm.x86_mut().rflags = flags;
+    comm.dirty_regs |= SYNC_PC_PSTATE;
     r
 }
 
@@ -465,6 +470,7 @@ fn decode_modrm_mem(
     addr_bits: u8,
     rex: u8,
 ) -> HvResult<DecodedMemOp> {
+    let x86 = comm.x86();
     let modrm = cur.u8()?;
     let mod_bits = modrm >> 6;
     if mod_bits == 3 {
@@ -483,18 +489,18 @@ fn decode_modrm_mem(
     if addr_bits == 16 {
         let mut default_seg = SegReg::Ds;
         let base_idx: u16 = match rm_low {
-            0 => (comm.gprs[GPR_RBX] as u16).wrapping_add(comm.gprs[GPR_RSI] as u16),
-            1 => (comm.gprs[GPR_RBX] as u16).wrapping_add(comm.gprs[GPR_RDI] as u16),
+            0 => (x86.gprs[GPR_RBX] as u16).wrapping_add(x86.gprs[GPR_RSI] as u16),
+            1 => (x86.gprs[GPR_RBX] as u16).wrapping_add(x86.gprs[GPR_RDI] as u16),
             2 => {
                 default_seg = SegReg::Ss;
-                (comm.gprs[GPR_RBP] as u16).wrapping_add(comm.gprs[GPR_RSI] as u16)
+                (x86.gprs[GPR_RBP] as u16).wrapping_add(x86.gprs[GPR_RSI] as u16)
             }
             3 => {
                 default_seg = SegReg::Ss;
-                (comm.gprs[GPR_RBP] as u16).wrapping_add(comm.gprs[GPR_RDI] as u16)
+                (x86.gprs[GPR_RBP] as u16).wrapping_add(x86.gprs[GPR_RDI] as u16)
             }
-            4 => comm.gprs[GPR_RSI] as u16,
-            5 => comm.gprs[GPR_RDI] as u16,
+            4 => x86.gprs[GPR_RSI] as u16,
+            5 => x86.gprs[GPR_RDI] as u16,
             6 => {
                 if mod_bits == 0 {
                     let disp16 = cur.u16()?;
@@ -507,9 +513,9 @@ fn decode_modrm_mem(
                     });
                 }
                 default_seg = SegReg::Ss;
-                comm.gprs[GPR_RBP] as u16
+                x86.gprs[GPR_RBP] as u16
             }
-            7 => comm.gprs[GPR_RBX] as u16,
+            7 => x86.gprs[GPR_RBX] as u16,
             _ => unreachable!(),
         };
         let disp: i16 = match mod_bits {
@@ -536,7 +542,7 @@ fn decode_modrm_mem(
         let index_val = if index_reg as usize == GPR_RSP {
             0
         } else {
-            comm.gprs[index_reg as usize].wrapping_mul(scale)
+            x86.gprs[index_reg as usize].wrapping_mul(scale)
         };
 
         let base_low = sib & 7;
@@ -553,7 +559,7 @@ fn decode_modrm_mem(
                 2 => (cur.u32()? as i32) as i64,
                 _ => unreachable!(),
             };
-            (comm.gprs[base_reg as usize], disp)
+            (x86.gprs[base_reg as usize], disp)
         };
         base_val.wrapping_add(index_val).wrapping_add(disp as u64)
     } else if mod_bits == 0 && rm_low == 5 {
@@ -572,7 +578,7 @@ fn decode_modrm_mem(
             2 => (cur.u32()? as i32) as i64,
             _ => unreachable!(),
         };
-        comm.gprs[rm as usize].wrapping_add(disp as u64)
+        x86.gprs[rm as usize].wrapping_add(disp as u64)
     };
 
     Ok(DecodedMemOp {
@@ -595,6 +601,7 @@ fn finalize_mem_gva(
     let mut eff = mem_op.offset_without_rip;
     if mem_op.rip_relative {
         eff = comm
+            .x86()
             .rip
             .wrapping_add(final_insn_len as u64)
             .wrapping_add(eff);
@@ -626,7 +633,7 @@ fn resolve_mmio_gpa(
 #[inline]
 fn mmio_read_val(memory: &Memory, gpa: u64, size: u8) -> Result<u64, mem::Error> {
     match memory.handle_mmio(gpa, None, size)? {
-        VmEntry::Mmio { data } => Ok(mask_size(data, size)),
+        IoExitOutcome::Continue(VmEntry::Mmio { data }) => Ok(mask_size(data, size)),
         _ => Ok(0),
     }
 }
@@ -644,31 +651,96 @@ fn read_imm_op(cur: &mut InsnCursor<'_>, op_size: u8) -> Result<u64, mem::Error>
 
 #[inline]
 fn read_addr_reg(comm: &VcpuCommPage, reg: usize, addr_bits: u8) -> u64 {
+    let v = comm.x86().gprs[reg];
     match addr_bits {
-        16 => comm.gprs[reg] & 0xffff,
-        32 => comm.gprs[reg] & 0xffff_ffff,
-        _ => comm.gprs[reg],
+        16 => v & 0xffff,
+        32 => v & 0xffff_ffff,
+        _ => v,
     }
 }
 
 #[inline]
 fn write_addr_reg(comm: &mut VcpuCommPage, reg: usize, addr_bits: u8, val: u64) {
+    let x86 = comm.x86_mut();
     match addr_bits {
         16 => {
-            comm.gprs[reg] = (comm.gprs[reg] & !0xffff) | (val & 0xffff);
+            x86.gprs[reg] = (x86.gprs[reg] & !0xffff) | (val & 0xffff);
         }
         32 => {
-            comm.gprs[reg] = val & 0xffff_ffff;
+            x86.gprs[reg] = val & 0xffff_ffff;
         }
         _ => {
-            comm.gprs[reg] = val;
+            x86.gprs[reg] = val;
         }
     }
-    comm.dirty_regs |= SYNC_REG_GPRS;
+    comm.dirty_regs |= SYNC_GPRS;
+}
+
+/// Decode and emulate one faulting ARM64 Stage-2 MMIO instruction with valid `ESR_EL2` syndrome
+/// (`ISV == 1`, bit 24), updating `comm.arm64_mut()` and `comm.dirty_regs` in place.
+pub fn emulate_arm64_mmio_syndrome(
+    memory: &Memory,
+    comm: &mut VcpuCommPage,
+    fault_gpa: u64,
+    syndrome: u64,
+) -> Result<IoExitOutcome, mem::Error> {
+    const ESR_ISV: u64 = 1 << 24;
+    const ESR_SSE: u64 = 1 << 21;
+    const ESR_SF: u64 = 1 << 15;
+    const ESR_WNR: u64 = 1 << 6;
+
+    if (syndrome & ESR_ISV) == 0 {
+        return Err(mem::Error::Hv(HvError::Unsupported));
+    }
+    let size = 1u8 << ((syndrome >> 22) & 0x3);
+    let srt = ((syndrome >> 16) & 0x1f) as usize;
+    let is_write = (syndrome & ESR_WNR) != 0;
+
+    let outcome = if is_write {
+        let reg_val = if srt == 31 {
+            0
+        } else {
+            comm.arm64().x[srt]
+        };
+        memory.handle_mmio(fault_gpa, Some(mask_size(reg_val, size)), size)?
+    } else {
+        let raw = mmio_read_val(memory, fault_gpa, size)?;
+        if srt < 31 {
+            let sse = (syndrome & ESR_SSE) != 0;
+            let sf = (syndrome & ESR_SF) != 0;
+            let val = if sse {
+                let signed = match size {
+                    1 => ((raw as u8) as i8) as i64,
+                    2 => ((raw as u16) as i16) as i64,
+                    4 => ((raw as u32) as i32) as i64,
+                    _ => raw as i64,
+                };
+                if sf {
+                    signed as u64
+                } else {
+                    (signed as i32 as u32) as u64
+                }
+            } else if sf {
+                raw
+            } else {
+                raw & 0xffff_ffff
+            };
+            comm.arm64_mut().x[srt] = val;
+            comm.dirty_regs |= SYNC_GPRS;
+        }
+        IoExitOutcome::Continue(VmEntry::None)
+    };
+
+    if matches!(outcome, IoExitOutcome::Continue(_)) {
+        let next_pc = comm.arm64().pc.wrapping_add(4);
+        comm.arm64_mut().pc = next_pc;
+        comm.dirty_regs |= SYNC_PC_PSTATE;
+    }
+    Ok(outcome)
 }
 
 /// Decode and emulate one faulting x86/x86_64 MMIO instruction against `memory`,
-/// updating `comm.gprs`, `comm.rflags`, `comm.rip`, and `comm.dirty_regs` in place.
+/// updating `comm.x86_mut()` and `comm.dirty_regs` in place.
 #[allow(clippy::too_many_arguments)]
 pub fn emulate_mmio_fault(
     memory: &Memory,
@@ -677,11 +749,11 @@ pub fn emulate_mmio_fault(
     fault_gva: Option<u64>,
     is_write: bool,
     insn_len: u8,
-    insn_bytes: &[u8; 15],
-) -> Result<VmEntry, mem::Error> {
+    insn_bytes: &[u8; 16],
+) -> Result<IoExitOutcome, mem::Error> {
     let mode = detect_cpu_mode(comm);
     let ram = memory.ram_bus();
-    let mut fetched = [0u8; 15];
+    let mut fetched = [0u8; 16];
     let valid_len =
         fetch_insn_window(&ram, comm, mode, insn_len, insn_bytes, &mut fetched).map_err(mem::Error::Hv)?;
     let mut cur = InsnCursor::new(&fetched[..valid_len]);
@@ -806,8 +878,9 @@ pub fn emulate_mmio_fault(
             let gpa = resolve_mmio_gpa(&ram, comm, fault_gpa, fault_gva, gva)?;
             let val = read_gpr_sized(comm, mem_op.reg, sz, rex_present);
             let entry = memory.handle_mmio(gpa, Some(val), sz)?;
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
             Ok(entry)
         }
 
@@ -821,9 +894,10 @@ pub fn emulate_mmio_fault(
             let gpa = resolve_mmio_gpa(&ram, comm, fault_gpa, fault_gva, gva)?;
             let val = mmio_read_val(memory, gpa, sz)?;
             write_gpr_sized(comm, mem_op.reg, sz, rex_present, val);
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-            Ok(VmEntry::None)
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
+            Ok(IoExitOutcome::Continue(VmEntry::None))
         }
 
         // MOV r/m, imm (0xc6 /0 imm8, 0xc7 /0 imm16/32)
@@ -839,8 +913,9 @@ pub fn emulate_mmio_fault(
             let gva = finalize_mem_gva(&mem_op, comm, mode, addr_bits, seg_override, total_len);
             let gpa = resolve_mmio_gpa(&ram, comm, fault_gpa, fault_gva, gva)?;
             let entry = memory.handle_mmio(gpa, Some(mask_size(imm, sz)), sz)?;
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
             Ok(entry)
         }
 
@@ -860,13 +935,14 @@ pub fn emulate_mmio_fault(
             let entry = if opcode <= 0xa1 {
                 let val = mmio_read_val(memory, gpa, sz)?;
                 write_gpr_sized(comm, GPR_RAX as u8, sz, rex_present, val);
-                VmEntry::None
+                IoExitOutcome::Continue(VmEntry::None)
             } else {
                 let val = read_gpr_sized(comm, GPR_RAX as u8, sz, rex_present);
                 memory.handle_mmio(gpa, Some(val), sz)?
             };
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
             Ok(entry)
         }
 
@@ -880,9 +956,10 @@ pub fn emulate_mmio_fault(
             let raw32 = mmio_read_val(memory, gpa, 4)? as u32;
             let sext = ((raw32 as i32) as i64) as u64;
             write_gpr_sized(comm, mem_op.reg, op_size, rex_present, sext);
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-            Ok(VmEntry::None)
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
+            Ok(IoExitOutcome::Continue(VmEntry::None))
         }
 
         // Two-byte escape (0x0f): MOVZX (0xb6, 0xb7) & MOVSX (0xbe, 0xbf)
@@ -909,9 +986,10 @@ pub fn emulate_mmio_fault(
                         raw
                     };
                     write_gpr_sized(comm, mem_op.reg, op_size, rex_present, ext);
-                    comm.rip = comm.rip.wrapping_add(total_len as u64);
-                    comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-                    Ok(VmEntry::None)
+                    let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+                    comm.x86_mut().rip = next_rip;
+                    comm.dirty_regs |= SYNC_PC_PSTATE;
+                    Ok(IoExitOutcome::Continue(VmEntry::None))
                 }
                 _ => Err(mem::Error::Hv(HvError::Unsupported)),
             }
@@ -929,8 +1007,9 @@ pub fn emulate_mmio_fault(
             let old_reg = read_gpr_sized(comm, mem_op.reg, sz, rex_present);
             let entry = memory.handle_mmio(gpa, Some(old_reg), sz)?;
             write_gpr_sized(comm, mem_op.reg, sz, rex_present, old_mem);
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
             Ok(entry)
         }
 
@@ -956,7 +1035,7 @@ pub fn emulate_mmio_fault(
 
             let entry = if opcode == 0x84 || opcode == 0x85 {
                 update_logic_flags(comm, mem_val & reg_val, sz);
-                VmEntry::None
+                IoExitOutcome::Continue(VmEntry::None)
             } else {
                 let dir_reg_dst = (opcode & 2) != 0;
                 let (lhs, rhs) = if dir_reg_dst {
@@ -987,17 +1066,18 @@ pub fn emulate_mmio_fault(
                     _ => unreachable!(),
                 };
                 if !writeback {
-                    VmEntry::None
+                    IoExitOutcome::Continue(VmEntry::None)
                 } else if dir_reg_dst {
                     write_gpr_sized(comm, mem_op.reg, sz, rex_present, res);
-                    VmEntry::None
+                    IoExitOutcome::Continue(VmEntry::None)
                 } else {
                     memory.handle_mmio(gpa, Some(res), sz)?
                 }
             };
 
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
             Ok(entry)
         }
 
@@ -1043,13 +1123,14 @@ pub fn emulate_mmio_fault(
                 }
                 7 => {
                     let _ = update_sub_flags(comm, lhs, imm, sz);
-                    VmEntry::None
+                    IoExitOutcome::Continue(VmEntry::None)
                 }
                 _ => return Err(mem::Error::Hv(HvError::Unsupported)),
             };
 
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
             Ok(entry)
         }
 
@@ -1067,9 +1148,10 @@ pub fn emulate_mmio_fault(
             let gpa = resolve_mmio_gpa(&ram, comm, fault_gpa, fault_gva, gva)?;
             let lhs = mmio_read_val(memory, gpa, sz)?;
             update_logic_flags(comm, lhs & imm, sz);
-            comm.rip = comm.rip.wrapping_add(total_len as u64);
-            comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-            Ok(VmEntry::None)
+            let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+            comm.x86_mut().rip = next_rip;
+            comm.dirty_regs |= SYNC_PC_PSTATE;
+            Ok(IoExitOutcome::Continue(VmEntry::None))
         }
 
         // STOSB / STOSW / STOSD / STOSQ (0xaa, 0xab)
@@ -1077,7 +1159,7 @@ pub fn emulate_mmio_fault(
             let sz = if opcode == 0xaa { 1 } else { op_size };
             let total_len = cur.pos;
             let val = read_gpr_sized(comm, GPR_RAX as u8, sz, rex_present);
-            let df = (comm.rflags & (Rflags::DF.bits() as u64)) != 0;
+            let df = (comm.x86().rflags & (Rflags::DF.bits() as u64)) != 0;
             let step: i64 = if df { -(sz as i64) } else { sz as i64 };
 
             let mut count = if has_rep {
@@ -1086,9 +1168,10 @@ pub fn emulate_mmio_fault(
                 1
             };
             if has_rep && count == 0 {
-                comm.rip = comm.rip.wrapping_add(total_len as u64);
-                comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-                return Ok(VmEntry::None);
+                let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+                comm.x86_mut().rip = next_rip;
+                comm.dirty_regs |= SYNC_PC_PSTATE;
+                return Ok(IoExitOutcome::Continue(VmEntry::None));
             }
 
             let mut di = read_addr_reg(comm, GPR_RDI, addr_bits);
@@ -1096,7 +1179,7 @@ pub fn emulate_mmio_fault(
             let mut cur_gpa = resolve_mmio_gpa(&ram, comm, fault_gpa, fault_gva, first_gva)?;
             let start_page = cur_gpa & !0xfff;
             let mut iters = 0u64;
-            let mut last_entry = VmEntry::None;
+            let mut last_entry = IoExitOutcome::Continue(VmEntry::None);
 
             while count > 0 && iters < MAX_REP_BATCH {
                 if iters > 0 && ((cur_gpa & !0xfff) != start_page || ((cur_gpa + (sz as u64) - 1) & !0xfff) != start_page) {
@@ -1106,7 +1189,7 @@ pub fn emulate_mmio_fault(
                 di = di.wrapping_add(step as u64);
                 count -= 1;
                 iters += 1;
-                if matches!(last_entry, VmEntry::Shutdown | VmEntry::Reboot) || !has_rep {
+                if !matches!(last_entry, IoExitOutcome::Continue(_)) || !has_rep {
                     break;
                 }
                 cur_gpa = cur_gpa.wrapping_add(step as u64);
@@ -1117,8 +1200,9 @@ pub fn emulate_mmio_fault(
                 write_addr_reg(comm, GPR_RCX, addr_bits, count);
             }
             if !has_rep || count == 0 {
-                comm.rip = comm.rip.wrapping_add(total_len as u64);
-                comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+                let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+                comm.x86_mut().rip = next_rip;
+                comm.dirty_regs |= SYNC_PC_PSTATE;
             }
             Ok(last_entry)
         }
@@ -1127,7 +1211,7 @@ pub fn emulate_mmio_fault(
         0xa4 | 0xa5 => {
             let sz = if opcode == 0xa4 { 1 } else { op_size };
             let total_len = cur.pos;
-            let df = (comm.rflags & (Rflags::DF.bits() as u64)) != 0;
+            let df = (comm.x86().rflags & (Rflags::DF.bits() as u64)) != 0;
             let step: i64 = if df { -(sz as i64) } else { sz as i64 };
 
             let mut count = if has_rep {
@@ -1136,9 +1220,10 @@ pub fn emulate_mmio_fault(
                 1
             };
             if has_rep && count == 0 {
-                comm.rip = comm.rip.wrapping_add(total_len as u64);
-                comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
-                return Ok(VmEntry::None);
+                let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+                comm.x86_mut().rip = next_rip;
+                comm.dirty_regs |= SYNC_PC_PSTATE;
+                return Ok(IoExitOutcome::Continue(VmEntry::None));
             }
 
             let src_seg = seg_override.unwrap_or(SegReg::Ds);
@@ -1154,7 +1239,7 @@ pub fn emulate_mmio_fault(
                 resolve_mmio_gpa(&ram, comm, fault_gpa, fault_gva, fault_side_gva)?;
             let start_page = cur_mmio_gpa & !0xfff;
             let mut iters = 0u64;
-            let mut last_entry = VmEntry::None;
+            let mut last_entry = IoExitOutcome::Continue(VmEntry::None);
 
             while count > 0 && iters < MAX_REP_BATCH {
                 if iters > 0
@@ -1184,7 +1269,7 @@ pub fn emulate_mmio_fault(
                 di = di.wrapping_add(step as u64);
                 count -= 1;
                 iters += 1;
-                if matches!(last_entry, VmEntry::Shutdown | VmEntry::Reboot) || !has_rep {
+                if !matches!(last_entry, IoExitOutcome::Continue(_)) || !has_rep {
                     break;
                 }
                 cur_mmio_gpa = cur_mmio_gpa.wrapping_add(step as u64);
@@ -1196,8 +1281,9 @@ pub fn emulate_mmio_fault(
                 write_addr_reg(comm, GPR_RCX, addr_bits, count);
             }
             if !has_rep || count == 0 {
-                comm.rip = comm.rip.wrapping_add(total_len as u64);
-                comm.dirty_regs |= SYNC_REG_RIP_RFLAGS;
+                let next_rip = comm.x86().rip.wrapping_add(total_len as u64);
+                comm.x86_mut().rip = next_rip;
+                comm.dirty_regs |= SYNC_PC_PSTATE;
             }
             Ok(last_entry)
         }
@@ -1220,8 +1306,8 @@ mod tests {
     use alloc::sync::Arc;
 
     use crate::host::abi::{
-        GPR_R8, GPR_R9, GPR_RAX, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI, GPR_RSP,
-        RawSegReg, SYNC_REG_GPRS, SYNC_REG_RIP_RFLAGS, VcpuCommPage,
+        GPR_R8, GPR_R9, GPR_RAX, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI, GPR_RSP, SegRegAbi,
+        SYNC_GPRS, SYNC_PC_PSTATE, VcpuCommPage,
     };
     use crate::host::test::FakeHost;
     use crate::host::VmEntry;
@@ -1229,10 +1315,12 @@ mod tests {
     use crate::hw::paging::Entry as PteFlags;
     use crate::hw::reg::{Cr0, Cr4, Rflags};
     use crate::mem::mmio::Mmio;
-    use crate::mem::{AddrOpt, MemRegion, MemRegionType, Memory, Result as MemResult};
+    use crate::mem::{
+        AddrOpt, IoExitOutcome, MemRegion, MemRegionType, Memory, Result as MemResult,
+    };
     use crate::sync::Mutex;
 
-    use super::{emulate_mmio_fault, gva_to_gpa};
+    use super::{emulate_arm64_mmio_syndrome, emulate_mmio_fault, gva_to_gpa};
 
     const MMIO_BASE: u64 = 0x8000_0000;
 
@@ -1272,25 +1360,25 @@ mod tests {
     }
 
     fn comm_64bit() -> VcpuCommPage {
-        VcpuCommPage {
-            rip: 0xffff_ffff_8100_1000,
-            rflags: Rflags::RESERVED_1.bits() as u64,
-            cr0: (Cr0::PE | Cr0::PG).bits() as u64,
-            cr4: Cr4::PAE.bits() as u64,
-            efer: (Efer::LME | Efer::LMA).bits() as u64,
-            cs: RawSegReg {
-                base: 0,
-                limit: 0xffff_ffff,
-                access: 0xa09b, // L=1 (bit 13), P=1, S=1, code
-                selector: 0x10,
-                _pad: [0; 6],
-            },
-            ..Default::default()
-        }
+        let mut comm = VcpuCommPage::default();
+        let x86 = comm.x86_mut();
+        x86.rip = 0xffff_ffff_8100_1000;
+        x86.rflags = Rflags::RESERVED_1.bits() as u64;
+        x86.cr0 = (Cr0::PE | Cr0::PG).bits() as u64;
+        x86.cr4 = Cr4::PAE.bits() as u64;
+        x86.efer = (Efer::LME | Efer::LMA).bits() as u64;
+        x86.cs = SegRegAbi {
+            base: 0,
+            limit: 0xffff_ffff,
+            access: 0xa09b, // L=1 (bit 13), P=1, S=1, code
+            selector: 0x10,
+            _pad: [0; 6],
+        };
+        comm
     }
 
-    fn pad_insn(slice: &[u8]) -> (u8, [u8; 15]) {
-        let mut out = [0u8; 15];
+    fn pad_insn(slice: &[u8]) -> (u8, [u8; 16]) {
+        let mut out = [0u8; 16];
         out[..slice.len()].copy_from_slice(slice);
         (slice.len() as u8, out)
     }
@@ -1316,30 +1404,30 @@ mod tests {
         let mut comm = comm_64bit();
 
         // 1. `mov dword [rdi], eax` (0x89 0x07) -> write 0xdead_beef
-        comm.gprs[GPR_RDI] = MMIO_BASE + 0x10;
-        comm.gprs[GPR_RAX] = 0x1111_2222_dead_beef;
+        comm.x86_mut().gprs[GPR_RDI] = MMIO_BASE + 0x10;
+        comm.x86_mut().gprs[GPR_RAX] = 0x1111_2222_dead_beef;
         let (len, bytes) = pad_insn(&[0x89, 0x07]);
         assert_eq!(
             emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x10, None, true, len, &bytes).unwrap(),
-            VmEntry::None
+            IoExitOutcome::Continue(VmEntry::None)
         );
         assert_eq!(mmio.read(0x10, 4).unwrap(), 0xdead_beef);
-        assert_eq!(comm.rip, 0xffff_ffff_8100_1002);
+        assert_eq!(comm.x86().rip, 0xffff_ffff_8100_1002);
 
         // 2. `mov r8d, dword [rdi]` (0x44 0x8b 0x07) -> 32-bit load zero-extends upper 32 bits!
-        comm.gprs[GPR_R8] = 0xffff_ffff_0000_0000;
+        comm.x86_mut().gprs[GPR_R8] = 0xffff_ffff_0000_0000;
         comm.dirty_regs = 0;
         let (len, bytes) = pad_insn(&[0x44, 0x8b, 0x07]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x10, None, false, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_R8], 0x0000_0000_dead_beef);
+        assert_eq!(comm.x86().gprs[GPR_R8], 0x0000_0000_dead_beef);
         assert_eq!(
-            comm.dirty_regs & (SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS),
-            SYNC_REG_GPRS | SYNC_REG_RIP_RFLAGS
+            comm.dirty_regs & (SYNC_GPRS | SYNC_PC_PSTATE),
+            SYNC_GPRS | SYNC_PC_PSTATE
         );
 
         // 3. High-byte AH (`mov [rdi], ah` -> 0x88 0x27 without REX) vs SPL (`0x40 0x88 0x27` with REX)
-        comm.gprs[GPR_RAX] = 0x0000_0000_0000_5a11;
-        comm.gprs[GPR_RSP] = 0x0000_0000_0000_00c3;
+        comm.x86_mut().gprs[GPR_RAX] = 0x0000_0000_0000_5a11;
+        comm.x86_mut().gprs[GPR_RSP] = 0x0000_0000_0000_00c3;
         let (len, bytes) = pad_insn(&[0x88, 0x27]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x20, None, true, len, &bytes).unwrap();
         assert_eq!(mmio.read(0x20, 1).unwrap(), 0x5a);
@@ -1349,7 +1437,7 @@ mod tests {
         assert_eq!(mmio.read(0x21, 1).unwrap(), 0xc3);
 
         // 4. `mov qword [rdi + 0x28], -0x10` (`0x48 0xc7 0x47 0x28 0xf0 0xff 0xff 0xff`)
-        comm.gprs[GPR_RDI] = MMIO_BASE;
+        comm.x86_mut().gprs[GPR_RDI] = MMIO_BASE;
         let (len, bytes) = pad_insn(&[0x48, 0xc7, 0x47, 0x28, 0xf0, 0xff, 0xff, 0xff]);
         emulate_mmio_fault(&mem, &mut comm, 0, None, true, len, &bytes).unwrap_err(); // PG=1 w/o PT when gpa=0
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x28, None, true, len, &bytes).unwrap();
@@ -1359,10 +1447,10 @@ mod tests {
         let mut moffs_insn = [0u8; 9];
         moffs_insn[0] = 0xa1;
         moffs_insn[1..9].copy_from_slice(&(MMIO_BASE + 0x10).to_le_bytes());
-        comm.gprs[GPR_RAX] = 0x9999_0000_0000_0000;
+        comm.x86_mut().gprs[GPR_RAX] = 0x9999_0000_0000_0000;
         let (len, bytes) = pad_insn(&moffs_insn);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x10, None, false, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_RAX], 0xdead_beef);
+        assert_eq!(comm.x86().gprs[GPR_RAX], 0xdead_beef);
     }
 
     #[test]
@@ -1375,25 +1463,25 @@ mod tests {
         mmio.write(0x8, 4, 0x8000_0002).unwrap();
 
         // `movzx rax, byte [rbx]` -> `0x48 0x0f 0xb6 0x03`
-        comm.gprs[GPR_RBX] = MMIO_BASE;
+        comm.x86_mut().gprs[GPR_RBX] = MMIO_BASE;
         let (len, bytes) = pad_insn(&[0x48, 0x0f, 0xb6, 0x03]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE, None, false, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_RAX], 0x85);
+        assert_eq!(comm.x86().gprs[GPR_RAX], 0x85);
 
         // `movsx rax, byte [rbx]` -> `0x48 0x0f 0xbe 0x03`
         let (len, bytes) = pad_insn(&[0x48, 0x0f, 0xbe, 0x03]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE, None, false, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_RAX], 0xffff_ffff_ffff_ff85);
+        assert_eq!(comm.x86().gprs[GPR_RAX], 0xffff_ffff_ffff_ff85);
 
         // `movsx r9, word [rbx + 4]` -> `0x4c 0x0f 0xbf 0x4b 0x04`
         let (len, bytes) = pad_insn(&[0x4c, 0x0f, 0xbf, 0x4b, 0x04]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 4, None, false, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_R9], 0xffff_ffff_ffff_8001);
+        assert_eq!(comm.x86().gprs[GPR_R9], 0xffff_ffff_ffff_8001);
 
         // `movsxd rdx, dword [rbx + 8]` -> `0x48 0x63 0x53 0x08`
         let (len, bytes) = pad_insn(&[0x48, 0x63, 0x53, 0x08]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 8, None, false, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_RDX], 0xffff_ffff_8000_0002);
+        assert_eq!(comm.x86().gprs[GPR_RDX], 0xffff_ffff_8000_0002);
     }
 
     #[test]
@@ -1402,13 +1490,16 @@ mod tests {
         let mut comm = comm_64bit();
 
         mmio.write(0x30, 4, 0x00ff_00f0).unwrap();
-        comm.gprs[GPR_RDI] = MMIO_BASE + 0x30;
+        comm.x86_mut().gprs[GPR_RDI] = MMIO_BASE + 0x30;
 
         // `or dword [rdi], 0x0f` -> `0x83 0x0f 0x0f`
         let (len, bytes) = pad_insn(&[0x83, 0x0f, 0x0f]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x30, None, true, len, &bytes).unwrap();
         assert_eq!(mmio.read(0x30, 4).unwrap(), 0x00ff_00ff);
-        assert_eq!(comm.rflags & (Rflags::ZF | Rflags::CF | Rflags::OF).bits() as u64, 0);
+        assert_eq!(
+            comm.x86().rflags & (Rflags::ZF | Rflags::CF | Rflags::OF).bits() as u64,
+            0
+        );
 
         // `and dword [rdi], 0x0000_00ff` -> `0x81 0x27 0xff 0x00 0x00 0x00`
         let (len, bytes) = pad_insn(&[0x81, 0x27, 0xff, 0x00, 0x00, 0x00]);
@@ -1418,14 +1509,14 @@ mod tests {
         // `cmp dword [rdi], 0xff` -> `0x81 0x3f 0xff 0x00 0x00 0x00` -> sets ZF=1, CF=0
         let (len, bytes) = pad_insn(&[0x81, 0x3f, 0xff, 0x00, 0x00, 0x00]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x30, None, false, len, &bytes).unwrap();
-        assert_ne!(comm.rflags & (Rflags::ZF.bits() as u64), 0);
-        assert_eq!(comm.rflags & (Rflags::CF.bits() as u64), 0);
+        assert_ne!(comm.x86().rflags & (Rflags::ZF.bits() as u64), 0);
+        assert_eq!(comm.x86().rflags & (Rflags::CF.bits() as u64), 0);
 
         // `test byte [rdi], 0x80` -> `0xf6 0x07 0x80` -> 0xff & 0x80 = 0x80 (SF=1, ZF=0)
         let (len, bytes) = pad_insn(&[0xf6, 0x07, 0x80]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x30, None, false, len, &bytes).unwrap();
-        assert_ne!(comm.rflags & (Rflags::SF.bits() as u64), 0);
-        assert_eq!(comm.rflags & (Rflags::ZF.bits() as u64), 0);
+        assert_ne!(comm.x86().rflags & (Rflags::SF.bits() as u64), 0);
+        assert_eq!(comm.x86().rflags & (Rflags::ZF.bits() as u64), 0);
     }
 
     #[test]
@@ -1439,14 +1530,6 @@ mod tests {
         .unwrap();
         let ram = mem.ram_bus();
 
-        // Build 4-level x86_64 page tables at CR3 = 0x1000:
-        //   PML4[0] -> PDPT 0x2000
-        //   PDPT[0] -> PD   0x3000
-        //   PD[0]   -> PT   0x4000
-        //   PT[5]   -> 4 KiB RAM page at GPA 0x5000 (GVA 0x5000)
-        //   PT[6]   -> 4 KiB code page at GPA 0x6000 (GVA 0x6000)
-        //   PD[1]   -> 2 MiB PS huge page at GPA 0x0020_0000 (GVA 0x0020_0000)
-        //   PDPT[1] -> 1 GiB PS huge page at GPA 0x8000_0000 (GVA 0x4000_0000 -> MMIO_BASE!)
         let p_rw = (PteFlags::P | PteFlags::RW).bits() as u64;
         let ps = PteFlags::PS.bits() as u64;
         ram.write::<u64>(0x1000, &(0x2000 | p_rw)).unwrap();
@@ -1458,7 +1541,7 @@ mod tests {
         ram.write::<u64>(0x4000 + 6 * 8, &(0x6000 | p_rw)).unwrap();
 
         let mut comm = comm_64bit();
-        comm.cr3 = 0x1000;
+        comm.x86_mut().cr3 = 0x1000;
 
         assert_eq!(gva_to_gpa(&ram, &comm, 0x5abc).unwrap(), 0x5abc);
         assert_eq!(
@@ -1471,15 +1554,15 @@ mod tests {
         );
 
         // 1. `rep stosd` (`0xf3 0xab`): fill 4 dwords at MMIO_BASE + 0x40 with 0xa5a5_5a5a
-        comm.rip = 0x6000;
-        comm.gprs[GPR_RAX] = 0xa5a5_5a5a;
-        comm.gprs[GPR_RDI] = 0x4000_0040;
-        comm.gprs[GPR_RCX] = 4;
+        comm.x86_mut().rip = 0x6000;
+        comm.x86_mut().gprs[GPR_RAX] = 0xa5a5_5a5a;
+        comm.x86_mut().gprs[GPR_RDI] = 0x4000_0040;
+        comm.x86_mut().gprs[GPR_RCX] = 4;
         let (len, bytes) = pad_insn(&[0xf3, 0xab]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x40, None, true, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_RCX], 0);
-        assert_eq!(comm.gprs[GPR_RDI], 0x4000_0050);
-        assert_eq!(comm.rip, 0x6002);
+        assert_eq!(comm.x86().gprs[GPR_RCX], 0);
+        assert_eq!(comm.x86().gprs[GPR_RDI], 0x4000_0050);
+        assert_eq!(comm.x86().rip, 0x6002);
         for i in 0..4 {
             assert_eq!(mmio.read(0x40 + i * 4, 4).unwrap(), 0xa5a5_5a5a);
         }
@@ -1488,27 +1571,48 @@ mod tests {
         ram.lock_layout()
             .write_exact_bytes(0x5100, b"MotOS!")
             .unwrap();
-        comm.rip = 0x6010;
-        comm.gprs[GPR_RSI] = 0x5100;
-        comm.gprs[GPR_RDI] = 0x4000_0060;
-        comm.gprs[GPR_RCX] = 6;
+        comm.x86_mut().rip = 0x6010;
+        comm.x86_mut().gprs[GPR_RSI] = 0x5100;
+        comm.x86_mut().gprs[GPR_RDI] = 0x4000_0060;
+        comm.x86_mut().gprs[GPR_RCX] = 6;
         let (len, bytes) = pad_insn(&[0xf3, 0xa4]);
         emulate_mmio_fault(&mem, &mut comm, MMIO_BASE + 0x60, None, true, len, &bytes).unwrap();
-        assert_eq!(comm.gprs[GPR_RCX], 0);
-        assert_eq!(comm.rip, 0x6012);
+        assert_eq!(comm.x86().gprs[GPR_RCX], 0);
+        assert_eq!(comm.x86().rip, 0x6012);
         assert_eq!(&mmio.buf.lock()[0x60..0x66], b"MotOS!");
 
         // 3. `insn_len == 0` + RIP-relative `[rip + disp32]` + `fault_gpa == 0`:
-        // Place `mov ecx, dword [rip + 0x3fff_9ff2]` (`0x8b 0x0d 0xf2 0x9f 0xff 0x3f`) at GVA 0x6088:
-        // Next RIP = 0x608e -> 0x608e + 0x3fff_9ff2 = 0x4000_0080 -> translates via 1 GiB PDPT[1] to MMIO_BASE + 0x80!
         mmio.write(0x80, 4, 0xfeed_face).unwrap();
         ram.lock_layout()
             .write_exact_bytes(0x6088, &[0x8b, 0x0d, 0xf2, 0x9f, 0xff, 0x3f])
             .unwrap();
-        comm.rip = 0x6088;
-        comm.gprs[GPR_RCX] = 0;
-        emulate_mmio_fault(&mem, &mut comm, 0, None, false, 0, &[0u8; 15]).unwrap();
-        assert_eq!(comm.gprs[GPR_RCX], 0xfeed_face);
-        assert_eq!(comm.rip, 0x608e);
+        comm.x86_mut().rip = 0x6088;
+        comm.x86_mut().gprs[GPR_RCX] = 0;
+        emulate_mmio_fault(&mem, &mut comm, 0, None, false, 0, &[0u8; 16]).unwrap();
+        assert_eq!(comm.x86().gprs[GPR_RCX], 0xfeed_face);
+        assert_eq!(comm.x86().rip, 0x608e);
+    }
+
+    #[test]
+    fn test_arm64_mmio_syndrome_emulation() {
+        let (mem, mmio) = setup_mem_with_mmio();
+        let mut comm = VcpuCommPage::default();
+        comm.arm64_mut().pc = 0xffff_8000_1000;
+        comm.arm64_mut().x[5] = 0x8000_0099;
+
+        // 32-bit STR W5, [X0] -> ISV=1 (bit 24), SAS=2 (4B, bits 23:22), SRT=5 (bits 20:16), WnR=1 (bit 6)
+        let str_syn = (1u64 << 24) | (2u64 << 22) | (5u64 << 16) | (1u64 << 6);
+        assert_eq!(
+            emulate_arm64_mmio_syndrome(&mem, &mut comm, MMIO_BASE + 0x90, str_syn).unwrap(),
+            IoExitOutcome::Continue(VmEntry::None)
+        );
+        assert_eq!(mmio.read(0x90, 4).unwrap(), 0x8000_0099);
+        assert_eq!(comm.arm64().pc, 0xffff_8000_1004);
+
+        // LDRSW X7, [X0] -> ISV=1, SAS=2 (4B), SSE=1 (bit 21), SRT=7, SF=1 (bit 15), WnR=0
+        let ldrsw_syn = (1u64 << 24) | (2u64 << 22) | (1u64 << 21) | (7u64 << 16) | (1u64 << 15);
+        emulate_arm64_mmio_syndrome(&mem, &mut comm, MMIO_BASE + 0x90, ldrsw_syn).unwrap();
+        assert_eq!(comm.arm64().x[7], 0xffff_ffff_8000_0099);
+        assert_eq!(comm.arm64().pc, 0xffff_8000_1008);
     }
 }
