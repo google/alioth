@@ -116,6 +116,8 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
                           struct airlock_kapi_bar_desc out_bars[6],
                           struct airlock_pci_dev **out_dev);
 void airlock_kapi_pci_close(struct airlock_pci_dev *adev);
+int airlock_kapi_pci_set_iommu(struct airlock_pci_dev *adev,
+                               struct airlock_iommu_ctx *new_ctx);
 int airlock_kapi_pci_reset(struct airlock_pci_dev *adev);
 int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
                                  u8 size, u32 *out_val);

@@ -199,6 +199,10 @@ unsafe extern "C" {
         out_dev: *mut *mut AirlockPciDev,
     ) -> i32;
     pub fn airlock_kapi_pci_close(adev: *mut AirlockPciDev);
+    pub fn airlock_kapi_pci_set_iommu(
+        adev: *mut AirlockPciDev,
+        new_ctx: *mut AirlockIommuCtx,
+    ) -> i32;
     pub fn airlock_kapi_pci_reset(adev: *mut AirlockPciDev) -> i32;
     pub fn airlock_kapi_pci_read_config(
         adev: *mut AirlockPciDev,

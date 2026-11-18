@@ -4,8 +4,8 @@
 pub mod svm;
 pub mod vmx;
 
-use vmm_core::host::abi::{RawCpuid, VcpuCommPage};
-use vmm_core::host::{HvError, HvResult, RegId, RegVal};
+use vmm_core::host::abi::VcpuCommPage;
+use vmm_core::host::{HvError, HvResult, RegEntry, VcpuConfig};
 
 use crate::lapic::VcpuLapic;
 use crate::stage2::Stage2Mmu;
@@ -68,21 +68,21 @@ impl ArchVcpu {
         }
     }
 
-    pub fn configure_cpuids(&mut self, cpuids: &[RawCpuid]) -> HvResult<()> {
+    pub fn configure_vcpu(&mut self, cfg: &VcpuConfig<'_>) -> HvResult<()> {
         match self {
-            Self::Svm(v) => v.configure_cpuids(cpuids),
-            Self::Vmx(v) => v.configure_cpuids(cpuids),
+            Self::Svm(v) => v.configure_vcpu(cfg),
+            Self::Vmx(v) => v.configure_vcpu(cfg),
         }
     }
 
-    pub fn get_regs(&self, lapic: &VcpuLapic, ids: &[RegId], out: &mut [RegVal]) -> HvResult<()> {
+    pub fn get_regs(&self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
         match self {
-            Self::Svm(v) => v.get_regs(lapic, ids, out),
-            Self::Vmx(v) => v.get_regs(lapic, ids, out),
+            Self::Svm(v) => v.get_regs(lapic, regs),
+            Self::Vmx(v) => v.get_regs(lapic, regs),
         }
     }
 
-    pub fn set_regs(&mut self, lapic: &VcpuLapic, regs: &[(RegId, RegVal)]) -> HvResult<()> {
+    pub fn set_regs(&mut self, lapic: &VcpuLapic, regs: &[RegEntry]) -> HvResult<()> {
         match self {
             Self::Svm(v) => v.set_regs(lapic, regs),
             Self::Vmx(v) => v.set_regs(lapic, regs),
@@ -103,6 +103,13 @@ impl ArchVcpu {
         }
     }
 
+    pub fn complete_pio(&mut self, is_in: bool, size: u8, data: u32, insn_len: u8) {
+        match self {
+            Self::Svm(v) => v.complete_pio(is_in, size, data, insn_len),
+            Self::Vmx(v) => v.complete_pio(is_in, size, data, insn_len),
+        }
+    }
+
     pub fn complete_rdmsr(&mut self, val: u64, insn_len: u8) {
         match self {
             Self::Svm(v) => v.complete_rdmsr(val, insn_len),
@@ -110,7 +117,6 @@ impl ArchVcpu {
         }
     }
 
-    #[allow(dead_code)]
     pub fn inject_gp0(&mut self) {
         match self {
             Self::Svm(v) => v.inject_gp0(),
@@ -118,10 +124,24 @@ impl ArchVcpu {
         }
     }
 
+    pub fn inject_exception(&mut self, vector: u8, error_code: Option<u32>) {
+        match self {
+            Self::Svm(v) => v.inject_exception(vector, error_code),
+            Self::Vmx(v) => v.inject_exception(vector, error_code),
+        }
+    }
+
     pub fn sync_to_comm(&self, comm: &mut VcpuCommPage) {
         match self {
             Self::Svm(v) => v.sync_to_comm(comm),
             Self::Vmx(v) => v.sync_to_comm(comm),
+        }
+    }
+
+    pub fn flush_comm_regs(&mut self, comm: &mut VcpuCommPage) {
+        match self {
+            Self::Svm(v) => v.flush_comm_regs(comm),
+            Self::Vmx(v) => v.flush_comm_regs(comm),
         }
     }
 

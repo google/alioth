@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0
 // Intel VT-x (VMX) stub implementing the vendor-neutral arch interface.
 
-use vmm_core::host::abi::{RawCpuid, VcpuCommPage};
-use vmm_core::host::{HvError, HvResult, RegId, RegVal};
+use vmm_core::host::abi::VcpuCommPage;
+use vmm_core::host::{HvError, HvResult, RegEntry, VcpuConfig};
 
 use super::FastExit;
 use crate::lapic::VcpuLapic;
@@ -27,20 +27,15 @@ impl VmxVcpu {
         Err(HvError::Unsupported)
     }
 
-    pub fn configure_cpuids(&mut self, _cpuids: &[RawCpuid]) -> HvResult<()> {
+    pub fn configure_vcpu(&mut self, _cfg: &VcpuConfig<'_>) -> HvResult<()> {
         Err(HvError::Unsupported)
     }
 
-    pub fn get_regs(
-        &self,
-        _lapic: &VcpuLapic,
-        _ids: &[RegId],
-        _out: &mut [RegVal],
-    ) -> HvResult<()> {
+    pub fn get_regs(&self, _lapic: &VcpuLapic, _regs: &mut [RegEntry]) -> HvResult<()> {
         Err(HvError::Unsupported)
     }
 
-    pub fn set_regs(&mut self, _lapic: &VcpuLapic, _regs: &[(RegId, RegVal)]) -> HvResult<()> {
+    pub fn set_regs(&mut self, _lapic: &VcpuLapic, _regs: &[RegEntry]) -> HvResult<()> {
         Err(HvError::Unsupported)
     }
 
@@ -48,11 +43,17 @@ impl VmxVcpu {
 
     pub fn advance_rip(&mut self, _bytes: u8) {}
 
+    pub fn complete_pio(&mut self, _is_in: bool, _size: u8, _data: u32, _insn_len: u8) {}
+
     pub fn complete_rdmsr(&mut self, _val: u64, _insn_len: u8) {}
 
     pub fn inject_gp0(&mut self) {}
 
+    pub fn inject_exception(&mut self, _vector: u8, _error_code: Option<u32>) {}
+
     pub fn sync_to_comm(&self, _comm: &mut VcpuCommPage) {}
+
+    pub fn flush_comm_regs(&mut self, _comm: &mut VcpuCommPage) {}
 
     pub fn enter_guest(
         &mut self,

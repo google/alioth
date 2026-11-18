@@ -1302,6 +1302,33 @@ void airlock_kapi_pci_close(struct airlock_pci_dev *adev)
     kfree(adev);
 }
 
+int airlock_kapi_pci_set_iommu(struct airlock_pci_dev *adev,
+                               struct airlock_iommu_ctx *new_ctx)
+{
+    int ret;
+
+    if (!adev || !new_ctx || !new_ctx->domain || !adev->group)
+        return -EINVAL;
+
+    mutex_lock(&adev->lock);
+    if (adev->iommu_ctx == new_ctx) {
+        mutex_unlock(&adev->lock);
+        return 0;
+    }
+    if (adev->iommu_ctx && adev->iommu_ctx->domain)
+        iommu_detach_group(adev->iommu_ctx->domain, adev->group);
+    ret = iommu_attach_group(new_ctx->domain, adev->group);
+    if (ret) {
+        if (adev->iommu_ctx && adev->iommu_ctx->domain)
+            (void)iommu_attach_group(adev->iommu_ctx->domain, adev->group);
+        mutex_unlock(&adev->lock);
+        return ret;
+    }
+    adev->iommu_ctx = new_ctx;
+    mutex_unlock(&adev->lock);
+    return 0;
+}
+
 int airlock_kapi_pci_reset(struct airlock_pci_dev *adev)
 {
     if (!adev)

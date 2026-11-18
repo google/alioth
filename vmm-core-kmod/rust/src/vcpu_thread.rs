@@ -7,11 +7,11 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use vmm_core::host::abi::{
-    spin_lock, spin_unlock, BridgeShm, CoreToIoEntry, RawVmExit, ShmMsiEntry, VcpuCommPage,
-    CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY, IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX,
-    IO_MSG_VIRTIO_IRQ, IRQ_KIND_CONFIG, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
+    spin_lock, spin_unlock, BridgeShm, CoreToIoEntry, ShmMsiEntry, VcpuCommPage, VmEntryAbi,
+    VmExitAbi, CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY, IO_MSG_REQUEST_SHUTDOWN,
+    IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ, IRQ_KIND_CONFIG, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
 };
-use vmm_core::host::{HvError, MpState, VmAction, VmExit};
+use vmm_core::host::{HvError, MpState, VmAction, VmEntry, VmExit};
 
 use crate::arch::FastExit;
 use crate::host_impl::{LinuxCoreBridge, LinuxHvCore, VcpuSlot};
@@ -94,15 +94,16 @@ impl VcpuRunner {
                     Ok(VmExit::MmioFault { gpa, .. }) => self.hv.stage2.gpa_to_hpa(gpa, false),
                     _ => None,
                 };
+                let x86 = comm.x86();
                 kerr!(
                     "vcpu {} vmm_on_vcpu_exit error: {:?} (exit={:?} hpa={resolved_hpa:#x?} rip={:#x} cr0={:#x} cr3={:#x} efer={:#x} insn_len={})",
                     self.vcpu_id,
                     HvError::from_code(rc),
                     comm.exit.to_exit(),
-                    comm.rip,
-                    comm.cr0,
-                    comm.cr3,
-                    comm.efer,
+                    x86.rip,
+                    x86.cr0,
+                    x86.cr3,
+                    x86.efer,
                     comm.exit.insn_len,
                 );
                 self.terminate_vm();
@@ -194,11 +195,26 @@ impl VcpuRunner {
                         self.slot.arch.lock().complete_rdmsr(val, insn_len);
                     } else {
                         self.slot.arch.lock().sync_to_comm(comm);
-                        let mut raw = RawVmExit::from_exit(VmExit::MsrRead { msr });
-                        raw.insn_len = insn_len;
-                        comm.exit = raw;
+                        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+                            id: msr,
+                            write: None,
+                        });
                         if !self.call_wasm_exit(comm_offset) {
                             return;
+                        }
+                        let mut arch = self.slot.arch.lock();
+                        arch.flush_comm_regs(comm);
+                        let entry = comm.entry.to_entry();
+                        comm.entry = VmEntryAbi::default();
+                        match entry {
+                            VmEntry::SysReg { fault: true, .. } => arch.inject_gp0(),
+                            VmEntry::InjectFault { vector, error_code } => {
+                                arch.inject_exception(vector, error_code);
+                            }
+                            VmEntry::SysReg { data, fault: false } => {
+                                arch.complete_rdmsr(data, insn_len);
+                            }
+                            _ => arch.complete_rdmsr(0, insn_len),
                         }
                     }
                 }
@@ -215,11 +231,23 @@ impl VcpuRunner {
                         self.slot.arch.lock().advance_rip(insn_len);
                     } else {
                         self.slot.arch.lock().sync_to_comm(comm);
-                        let mut raw = RawVmExit::from_exit(VmExit::MsrWrite { msr, val });
-                        raw.insn_len = insn_len;
-                        comm.exit = raw;
+                        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+                            id: msr,
+                            write: Some(val),
+                        });
                         if !self.call_wasm_exit(comm_offset) {
                             return;
+                        }
+                        let mut arch = self.slot.arch.lock();
+                        arch.flush_comm_regs(comm);
+                        let entry = comm.entry.to_entry();
+                        comm.entry = VmEntryAbi::default();
+                        match entry {
+                            VmEntry::SysReg { fault: true, .. } => arch.inject_gp0(),
+                            VmEntry::InjectFault { vector, error_code } => {
+                                arch.inject_exception(vector, error_code);
+                            }
+                            _ => arch.advance_rip(insn_len),
                         }
                     }
                 }
@@ -232,7 +260,7 @@ impl VcpuRunner {
                     let matched_doorbell =
                         write.and_then(|val| self.hv.doorbells.match_pio(port, size, val as u64));
                     if let Some((dev_id, queue_idx)) = matched_doorbell {
-                        comm.exit = RawVmExit::default();
+                        comm.exit = VmExitAbi::default();
                         self.slot.arch.lock().advance_rip(insn_len);
                         let notify = CoreToIoEntry {
                             msg_type: CORE_MSG_VIRTIO_NOTIFY,
@@ -246,8 +274,25 @@ impl VcpuRunner {
                         if unsafe { BridgeShm::push_core_to_io(shm, notify) } {
                             self.hv.wake_c2i();
                         }
-                    } else if !self.call_wasm_exit(comm_offset) {
-                        return;
+                    } else {
+                        if !self.call_wasm_exit(comm_offset) {
+                            return;
+                        }
+                        let mut arch = self.slot.arch.lock();
+                        arch.flush_comm_regs(comm);
+                        let entry = comm.entry.to_entry();
+                        comm.entry = VmEntryAbi::default();
+                        match entry {
+                            VmEntry::InjectFault { vector, error_code } => {
+                                arch.inject_exception(vector, error_code);
+                            }
+                            VmEntry::Io { data } => {
+                                arch.complete_pio(write.is_none(), size, data, insn_len);
+                            }
+                            _ => {
+                                arch.complete_pio(write.is_none(), size, 0, insn_len);
+                            }
+                        }
                     }
                 }
                 FastExit::MmioFault { gpa, .. } => {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// Ring-0 PCI device passthrough, Linux IOMMU domain isolation (`virtio-iommu` / AMD-Vi),
+// Ring-0 PCI device passthrough, Linux IOMMU domain isolation (`virtio-iommu` / AMD-Vi / VT-d),
 // Stage-2 UC BAR MMIO registration, and direct hardirq MSI-X -> guest vLAPIC injection.
 
 use alloc::sync::Arc;
@@ -7,18 +7,23 @@ use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use vmm_core::host::abi::MAX_PASSTHROUGH_DEVS;
-use vmm_core::host::{HvError, HvResult, MemProt, PciBarInfo, PciBarKind, PciDevId};
+use vmm_core::host::abi::{IOMMU_DOM_NONE, MAX_PASSTHROUGH_DEVS};
+use vmm_core::host::{
+    HvError, HvResult, IommuDomainFlags, IommuDomainId, IommuProt, PciBarInfo, PciBarKind,
+    PciDevId,
+};
 
 use crate::host_impl::LinuxHvCore;
 use crate::kapi::{
     airlock_kapi_iommu_alloc_for_bdf, airlock_kapi_iommu_free, airlock_kapi_iommu_map,
     airlock_kapi_iommu_unmap, airlock_kapi_pci_bar_io, airlock_kapi_pci_close,
     airlock_kapi_pci_configure_msix, airlock_kapi_pci_open, airlock_kapi_pci_read_config,
-    airlock_kapi_pci_reset, airlock_kapi_pci_write_config, AirlockIommuCtx, AirlockKapiBarDesc,
-    AirlockPciDev, SpinLock,
+    airlock_kapi_pci_reset, airlock_kapi_pci_set_iommu, airlock_kapi_pci_write_config,
+    AirlockIommuCtx, AirlockKapiBarDesc, AirlockPciDev, SpinLock,
 };
 use crate::stage2::{Stage2IommuOps, Stage2Mmu};
+
+const MAX_IOMMU_DOMAINS: usize = 64;
 
 fn errno_to_hv(rc: i32) -> HvError {
     match rc {
@@ -48,10 +53,10 @@ impl LinuxIommuDomain {
 }
 
 impl Stage2IommuOps for LinuxIommuDomain {
-    fn map_dma(&self, gpa: u64, hpa: u64, size: u64, prot: MemProt) -> HvResult<()> {
-        let readable = prot.contains(MemProt::READ);
-        let writable = prot.contains(MemProt::WRITE);
-        let rc = unsafe { airlock_kapi_iommu_map(self.raw, gpa, hpa, size, readable, writable) };
+    fn map_dma(&self, iova: u64, hpa: u64, size: u64, prot: IommuProt) -> HvResult<()> {
+        let readable = prot.contains(IommuProt::READ);
+        let writable = prot.contains(IommuProt::WRITE);
+        let rc = unsafe { airlock_kapi_iommu_map(self.raw, iova, hpa, size, readable, writable) };
         if rc < 0 {
             Err(errno_to_hv(rc))
         } else {
@@ -59,8 +64,8 @@ impl Stage2IommuOps for LinuxIommuDomain {
         }
     }
 
-    fn unmap_dma(&self, gpa: u64, size: u64) {
-        unsafe { airlock_kapi_iommu_unmap(self.raw, gpa, size) };
+    fn unmap_dma(&self, iova: u64, size: u64) {
+        unsafe { airlock_kapi_iommu_unmap(self.raw, iova, size) };
     }
 }
 
@@ -73,10 +78,29 @@ impl Drop for LinuxIommuDomain {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RecordedMapping {
+    iova: u64,
+    size: u64,
+    gpa: u64,
+    prot: IommuProt,
+}
+
+struct IommuDomainState {
+    hw_dom: Option<Arc<LinuxIommuDomain>>,
+    mappings: Vec<RecordedMapping>,
+}
+
+struct IommuDomainSlot {
+    flags: IommuDomainFlags,
+    state: SpinLock<IommuDomainState>,
+}
+
 struct RawPciDevHandle {
     raw: *mut AirlockPciDev,
+    bdf: u16,
     // Kept alive until after `airlock_kapi_pci_close` detaches the group from `domain`.
-    _iommu: Arc<LinuxIommuDomain>,
+    iommu: SpinLock<Arc<LinuxIommuDomain>>,
 }
 
 unsafe impl Send for RawPciDevHandle {}
@@ -98,7 +122,8 @@ struct AttachedPciEntry {
 
 pub struct PciHostManager {
     self_hv: AtomicUsize,
-    iommu: SpinLock<Option<Arc<LinuxIommuDomain>>>,
+    default_stage2_iommu: SpinLock<Option<Arc<LinuxIommuDomain>>>,
+    domains: SpinLock<Vec<Option<Arc<IommuDomainSlot>>>>,
     devs: SpinLock<Vec<Option<AttachedPciEntry>>>,
 }
 
@@ -110,12 +135,15 @@ impl Default for PciHostManager {
 
 impl PciHostManager {
     pub fn new() -> Self {
-        let mut slots = Vec::with_capacity(MAX_PASSTHROUGH_DEVS);
-        slots.resize_with(MAX_PASSTHROUGH_DEVS, || None);
+        let mut dom_slots = Vec::with_capacity(MAX_IOMMU_DOMAINS);
+        dom_slots.resize_with(MAX_IOMMU_DOMAINS, || None);
+        let mut dev_slots = Vec::with_capacity(MAX_PASSTHROUGH_DEVS);
+        dev_slots.resize_with(MAX_PASSTHROUGH_DEVS, || None);
         Self {
             self_hv: AtomicUsize::new(0),
-            iommu: SpinLock::new(None),
-            devs: SpinLock::new(slots),
+            default_stage2_iommu: SpinLock::new(None),
+            domains: SpinLock::new(dom_slots),
+            devs: SpinLock::new(dev_slots),
         }
     }
 
@@ -124,14 +152,138 @@ impl PciHostManager {
             .store(hv as *const LinuxHvCore as usize, Ordering::Release);
     }
 
-    fn ensure_iommu_domain(&self, stage2: &Stage2Mmu, bdf: u16) -> HvResult<Arc<LinuxIommuDomain>> {
-        if let Some(existing) = self.iommu.lock().clone() {
+    pub fn iommu_domain_create(&self, flags: IommuDomainFlags) -> HvResult<IommuDomainId> {
+        if flags.contains(IommuDomainFlags::NESTED_STAGE1) {
+            return Err(HvError::Unsupported);
+        }
+        let mut doms = self.domains.lock();
+        let Some(id) = doms.iter().position(Option::is_none) else {
+            return Err(HvError::NoMemory);
+        };
+        doms[id] = Some(Arc::new(IommuDomainSlot {
+            flags,
+            state: SpinLock::new(IommuDomainState {
+                hw_dom: None,
+                mappings: Vec::new(),
+            }),
+        }));
+        Ok(id as IommuDomainId)
+    }
+
+    pub fn iommu_domain_free(&self, stage2: &Stage2Mmu, dom: IommuDomainId) -> HvResult<()> {
+        let idx = dom as usize;
+        if idx >= MAX_IOMMU_DOMAINS {
+            return Err(HvError::InvalidParam);
+        }
+        let slot = {
+            let mut doms = self.domains.lock();
+            doms[idx].take().ok_or(HvError::InvalidParam)?
+        };
+        if slot.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            stage2.clear_iommu_ops();
+        }
+        Ok(())
+    }
+
+    fn get_domain_slot(&self, dom: IommuDomainId) -> HvResult<Arc<IommuDomainSlot>> {
+        let doms = self.domains.lock();
+        doms.get(dom as usize)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or(HvError::InvalidParam)
+    }
+
+    fn map_runs_into_hw(
+        hw_dom: &LinuxIommuDomain,
+        iova: u64,
+        runs: &[(u64, u64)],
+        prot: IommuProt,
+    ) -> HvResult<()> {
+        let mut cur_iova = iova;
+        let mut mapped_len = 0u64;
+        for &(hpa, len) in runs {
+            if let Err(e) = hw_dom.map_dma(cur_iova, hpa, len, prot) {
+                if mapped_len > 0 {
+                    hw_dom.unmap_dma(iova, mapped_len);
+                }
+                return Err(e);
+            }
+            cur_iova += len;
+            mapped_len += len;
+        }
+        Ok(())
+    }
+
+    pub fn iommu_map(
+        &self,
+        stage2: &Stage2Mmu,
+        dom: IommuDomainId,
+        iova: u64,
+        size: u64,
+        gpa: u64,
+        prot: IommuProt,
+    ) -> HvResult<()> {
+        if size == 0 || (iova & 0xfff) != 0 || (size & 0xfff) != 0 || (gpa & 0xfff) != 0 {
+            return Err(HvError::InvalidParam);
+        }
+        let iova_end = iova.checked_add(size).ok_or(HvError::InvalidParam)?;
+        let slot = self.get_domain_slot(dom)?;
+        if slot.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            return Err(HvError::InvalidParam);
+        }
+        let runs = stage2.collect_gpa_hpa_runs(gpa, size, prot.contains(IommuProt::WRITE))?;
+
+        let mut st = slot.state.lock();
+        for existing in &st.mappings {
+            let ex_end = existing.iova + existing.size;
+            if iova < ex_end && existing.iova < iova_end {
+                return Err(HvError::InvalidParam);
+            }
+        }
+        if let Some(hw_dom) = st.hw_dom.as_ref() {
+            Self::map_runs_into_hw(hw_dom, iova, &runs, prot)?;
+        }
+        st.mappings.push(RecordedMapping {
+            iova,
+            size,
+            gpa,
+            prot,
+        });
+        Ok(())
+    }
+
+    pub fn iommu_unmap(&self, dom: IommuDomainId, iova: u64, size: u64) -> HvResult<()> {
+        if size == 0 || (iova & 0xfff) != 0 || (size & 0xfff) != 0 {
+            return Err(HvError::InvalidParam);
+        }
+        let iova_end = iova.checked_add(size).ok_or(HvError::InvalidParam)?;
+        let slot = self.get_domain_slot(dom)?;
+        if slot.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            return Err(HvError::InvalidParam);
+        }
+        let mut st = slot.state.lock();
+        st.mappings.retain(|m| {
+            let m_end = m.iova + m.size;
+            !(iova < m_end && m.iova < iova_end)
+        });
+        if let Some(hw_dom) = st.hw_dom.as_ref() {
+            hw_dom.unmap_dma(iova, size);
+        }
+        Ok(())
+    }
+
+    fn ensure_default_stage2_domain(
+        &self,
+        stage2: &Stage2Mmu,
+        bdf: u16,
+    ) -> HvResult<Arc<LinuxIommuDomain>> {
+        if let Some(existing) = self.default_stage2_iommu.lock().clone() {
             return Ok(existing);
         }
         let dom = LinuxIommuDomain::alloc_for_bdf(bdf)?;
         let ops: Arc<dyn Stage2IommuOps> = dom.clone();
         stage2.bind_iommu_and_replay(ops)?;
-        let mut guard = self.iommu.lock();
+        let mut guard = self.default_stage2_iommu.lock();
         if let Some(existing) = guard.as_ref() {
             return Ok(existing.clone());
         }
@@ -139,20 +291,78 @@ impl PciHostManager {
         Ok(dom)
     }
 
-    pub fn attach(&self, stage2: &Stage2Mmu, host_bdf: u16) -> HvResult<PciDevId> {
+    fn materialize_domain_for_bdf(
+        &self,
+        stage2: &Stage2Mmu,
+        dom_id: IommuDomainId,
+        bdf: u16,
+    ) -> HvResult<Arc<LinuxIommuDomain>> {
+        if dom_id == IOMMU_DOM_NONE {
+            return self.ensure_default_stage2_domain(stage2, bdf);
+        }
+        let slot = self.get_domain_slot(dom_id)?;
+        if let Some(hw) = slot.state.lock().hw_dom.clone() {
+            return Ok(hw);
+        }
+
+        if slot.flags.contains(IommuDomainFlags::STAGE2_SHARED) {
+            let hw = self.ensure_default_stage2_domain(stage2, bdf)?;
+            let mut st = slot.state.lock();
+            st.hw_dom = Some(hw.clone());
+            return Ok(hw);
+        }
+
+        let hw = LinuxIommuDomain::alloc_for_bdf(bdf)?;
+        let mut st = slot.state.lock();
+        if let Some(existing) = st.hw_dom.as_ref() {
+            return Ok(existing.clone());
+        }
+        let mut replayed: Vec<(u64, u64)> = Vec::with_capacity(st.mappings.len());
+        for m in &st.mappings {
+            let runs = match stage2.collect_gpa_hpa_runs(
+                m.gpa,
+                m.size,
+                m.prot.contains(IommuProt::WRITE),
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    for (riova, rsz) in replayed {
+                        hw.unmap_dma(riova, rsz);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Err(e) = Self::map_runs_into_hw(&hw, m.iova, &runs, m.prot) {
+                for (riova, rsz) in replayed {
+                    hw.unmap_dma(riova, rsz);
+                }
+                return Err(e);
+            }
+            replayed.push((m.iova, m.size));
+        }
+        st.hw_dom = Some(hw.clone());
+        Ok(hw)
+    }
+
+    pub fn attach(
+        &self,
+        stage2: &Stage2Mmu,
+        host_bdf: u16,
+        iommu_dom: IommuDomainId,
+    ) -> HvResult<PciDevId> {
         let hv_ptr = self.self_hv.load(Ordering::Acquire);
         if hv_ptr == 0 || host_bdf == 0 {
             return Err(HvError::InvalidParam);
         }
 
-        let iommu_dom = self.ensure_iommu_domain(stage2, host_bdf)?;
+        let hw_dom = self.materialize_domain_for_bdf(stage2, iommu_dom, host_bdf)?;
 
         let mut raw_bars = [AirlockKapiBarDesc::default(); 6];
         let mut raw_dev = null_mut();
         let rc = unsafe {
             airlock_kapi_pci_open(
                 host_bdf,
-                iommu_dom.raw,
+                hw_dom.raw,
                 hv_ptr,
                 raw_bars.as_mut_ptr(),
                 &mut raw_dev,
@@ -164,7 +374,8 @@ impl PciHostManager {
 
         let handle = Arc::new(RawPciDevHandle {
             raw: raw_dev,
-            _iommu: iommu_dom,
+            bdf: host_bdf,
+            iommu: SpinLock::new(hw_dom),
         });
 
         let mut bars = [PciBarInfo::default(); 6];
@@ -172,12 +383,7 @@ impl PciHostManager {
             let b = &raw_bars[i];
             match b.kind {
                 1 => {
-                    bars[i] = PciBarInfo {
-                        kind: PciBarKind::Io,
-                        prefetchable: false,
-                        size: b.size,
-                        mem_obj: None,
-                    };
+                    bars[i] = PciBarInfo::io(b.size);
                 }
                 2 | 3 => {
                     let mem_obj = if (b.phys_start & 0xfff) == 0
@@ -194,16 +400,12 @@ impl PciHostManager {
                     } else {
                         None
                     };
-                    bars[i] = PciBarInfo {
-                        kind: if b.kind == 3 {
-                            PciBarKind::Mem64
-                        } else {
-                            PciBarKind::Mem32
-                        },
-                        prefetchable: b.prefetchable != 0,
-                        size: b.size,
-                        mem_obj,
+                    let kind = if b.kind == 3 {
+                        PciBarKind::Mem64
+                    } else {
+                        PciBarKind::Mem32
                     };
+                    bars[i] = PciBarInfo::mem(kind, b.prefetchable != 0, b.size, mem_obj);
                 }
                 _ => {}
             }
@@ -219,9 +421,25 @@ impl PciHostManager {
         Ok(slot_id as PciDevId)
     }
 
+    pub fn set_iommu_domain(
+        &self,
+        stage2: &Stage2Mmu,
+        dev_id: PciDevId,
+        iommu_dom: IommuDomainId,
+    ) -> HvResult<()> {
+        let handle = self.get_handle(dev_id)?;
+        let new_hw_dom = self.materialize_domain_for_bdf(stage2, iommu_dom, handle.bdf)?;
+        let rc = unsafe { airlock_kapi_pci_set_iommu(handle.raw, new_hw_dom.raw) };
+        if rc < 0 {
+            return Err(errno_to_hv(rc));
+        }
+        *handle.iommu.lock() = new_hw_dom;
+        Ok(())
+    }
+
     fn cleanup_bar_objs(stage2: &Stage2Mmu, bars: &[PciBarInfo; 6]) {
         for b in bars {
-            if let Some(obj) = b.mem_obj {
+            if let Some(obj) = b.mem_obj_opt() {
                 stage2.unregister_pci_bar_obj(obj);
             }
         }
@@ -260,11 +478,21 @@ impl PciHostManager {
             }
         }
         stage2.clear_iommu_ops();
-        let cached_dom = self.iommu.lock().take();
+        let mut taken_doms = Vec::new();
+        {
+            let mut doms = self.domains.lock();
+            for slot in doms.iter_mut() {
+                if let Some(d) = slot.take() {
+                    taken_doms.push(d);
+                }
+            }
+        }
+        let cached_dom = self.default_stage2_iommu.lock().take();
         for entry in taken {
             Self::cleanup_bar_objs(stage2, &entry.bars);
             drop(entry);
         }
+        drop(taken_doms);
         drop(cached_dom);
     }
 
@@ -311,27 +539,35 @@ impl PciHostManager {
         Ok(entry.bars[bar_idx as usize])
     }
 
-    pub fn bar_io(
+    pub fn bar_read(&self, dev_id: PciDevId, bar_idx: u8, offset: u64, size: u8) -> HvResult<u64> {
+        let handle = self.get_handle(dev_id)?;
+        let mut out = 0u64;
+        let rc =
+            unsafe { airlock_kapi_pci_bar_io(handle.raw, bar_idx, offset, size, false, 0, &mut out) };
+        if rc < 0 {
+            Err(errno_to_hv(rc))
+        } else {
+            Ok(out)
+        }
+    }
+
+    pub fn bar_write(
         &self,
         dev_id: PciDevId,
         bar_idx: u8,
         offset: u64,
         size: u8,
-        write: Option<u64>,
-    ) -> HvResult<u64> {
+        val: u64,
+    ) -> HvResult<()> {
         let handle = self.get_handle(dev_id)?;
         let mut out = 0u64;
-        let (is_write, val) = match write {
-            Some(v) => (true, v),
-            None => (false, 0),
-        };
         let rc = unsafe {
-            airlock_kapi_pci_bar_io(handle.raw, bar_idx, offset, size, is_write, val, &mut out)
+            airlock_kapi_pci_bar_io(handle.raw, bar_idx, offset, size, true, val, &mut out)
         };
         if rc < 0 {
             Err(errno_to_hv(rc))
         } else {
-            Ok(out)
+            Ok(())
         }
     }
 

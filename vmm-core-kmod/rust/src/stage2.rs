@@ -7,7 +7,7 @@ use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use vmm_core::host::abi::{spin_lock, spin_unlock, BridgeShm, ShmGuestRamSlot, MAX_RAM_SLOTS};
-use vmm_core::host::{HvError, HvResult, MemObjId, MemProt};
+use vmm_core::host::{GpaMapFlags, HvError, HvResult, IommuProt, MemAllocFlags, MemObjId};
 
 use crate::kapi::{
     airlock_kapi_alloc_contig_pages, airlock_kapi_free_contig_pages, airlock_kapi_phys_to_virt,
@@ -34,10 +34,22 @@ const NPT_NX: u64 = 1 << 63;
 
 const NPT_DIR_FLAGS: u64 = NPT_PRESENT | NPT_WRITABLE | NPT_USER | NPT_ACCESSED;
 
-/// Optional per-VM IOMMU DMA-mapping ops wired by `pci_host.rs` when PCI passthrough is active.
+/// Optional per-VM IOMMU DMA-mapping ops wired by `pci_host.rs` when `STAGE2_SHARED` is active.
 pub trait Stage2IommuOps: Send + Sync {
-    fn map_dma(&self, gpa: u64, hpa: u64, size: u64, prot: MemProt) -> HvResult<()>;
+    fn map_dma(&self, gpa: u64, hpa: u64, size: u64, prot: IommuProt) -> HvResult<()>;
     fn unmap_dma(&self, gpa: u64, size: u64);
+}
+
+#[inline]
+fn gpa_flags_to_iommu_prot(flags: GpaMapFlags) -> IommuProt {
+    let mut p = IommuProt::CACHE;
+    if flags.contains(GpaMapFlags::READ) {
+        p |= IommuProt::READ;
+    }
+    if flags.contains(GpaMapFlags::WRITE) {
+        p |= IommuProt::WRITE;
+    }
+    p
 }
 
 #[repr(C, align(4096))]
@@ -89,7 +101,7 @@ pub struct SlotMapping {
     pub size: u64,
     pub obj: MemObjId,
     pub offset: u64,
-    pub prot: MemProt,
+    pub flags: GpaMapFlags,
     pub is_ram: bool,
     in_shm_slots: bool,
 }
@@ -238,15 +250,16 @@ impl Stage2Mmu {
             if inner.iommu_ops.is_some() {
                 return Ok(());
             }
-            let mut runs: Vec<(u64, u64, u64, MemProt)> = Vec::new();
+            let mut runs: Vec<(u64, u64, u64, IommuProt)> = Vec::new();
             for slot in inner.slots.iter().flatten() {
                 if !slot.is_ram {
                     continue;
                 }
                 let slot_runs =
                     self.collect_iommu_runs(&inner, slot.gpa, slot.size, slot.obj, slot.offset)?;
+                let prot = gpa_flags_to_iommu_prot(slot.flags);
                 for (rgpa, rhpa, rlen) in slot_runs {
-                    runs.push((rgpa, rhpa, rlen, slot.prot));
+                    runs.push((rgpa, rhpa, rlen, prot));
                 }
             }
             runs
@@ -312,7 +325,7 @@ impl Stage2Mmu {
         Ok(out)
     }
 
-    pub fn mem_alloc(&self, size: u64) -> HvResult<MemObjId> {
+    pub fn mem_alloc(&self, size: u64, flags: MemAllocFlags) -> HvResult<MemObjId> {
         if size == 0 {
             return Err(HvError::InvalidParam);
         }
@@ -324,25 +337,29 @@ impl Stage2Mmu {
             return Err(HvError::NoMemory);
         };
 
-        let total_shared = self.shared_ram.num_pages();
-        let shared_alloc = if let Some(pos) = inner
-            .free_shared
-            .iter()
-            .position(|r| r.num_pages >= num_pages)
-        {
-            let r = &mut inner.free_shared[pos];
-            let start = r.start_page;
-            if r.num_pages == num_pages {
-                inner.free_shared.remove(pos);
+        let shared_alloc = if flags.contains(MemAllocFlags::SHAREABLE) {
+            let total_shared = self.shared_ram.num_pages();
+            if let Some(pos) = inner
+                .free_shared
+                .iter()
+                .position(|r| r.num_pages >= num_pages)
+            {
+                let r = &mut inner.free_shared[pos];
+                let start = r.start_page;
+                if r.num_pages == num_pages {
+                    inner.free_shared.remove(pos);
+                } else {
+                    r.start_page += num_pages;
+                    r.num_pages -= num_pages;
+                }
+                Some((start, true))
+            } else if inner.next_shared_page + num_pages <= total_shared {
+                let start = inner.next_shared_page;
+                inner.next_shared_page += num_pages;
+                Some((start, false))
             } else {
-                r.start_page += num_pages;
-                r.num_pages -= num_pages;
+                None
             }
-            Some((start, true))
-        } else if inner.next_shared_page + num_pages <= total_shared {
-            let start = inner.next_shared_page;
-            inner.next_shared_page += num_pages;
-            Some((start, false))
         } else {
             None
         };
@@ -515,12 +532,12 @@ impl Stage2Mmu {
         size: u64,
         obj: MemObjId,
         offset: u64,
-        prot: MemProt,
+        flags: GpaMapFlags,
     ) -> HvResult<()> {
         if size == 0 || (gpa & 0xfff) != 0 || (size & 0xfff) != 0 || (offset & 0xfff) != 0 {
             return Err(HvError::InvalidParam);
         }
-        if !prot.contains(MemProt::READ) {
+        if !flags.contains(GpaMapFlags::READ) {
             return Err(HvError::Unsupported);
         }
         let gpa_end = gpa.checked_add(size).ok_or(HvError::InvalidParam)?;
@@ -529,11 +546,16 @@ impl Stage2Mmu {
         }
 
         let mut leaf_flags = NPT_PRESENT | NPT_USER | NPT_ACCESSED | NPT_DIRTY;
-        if prot.contains(MemProt::WRITE) {
+        if flags.contains(GpaMapFlags::WRITE) {
             leaf_flags |= NPT_WRITABLE;
         }
-        if !prot.contains(MemProt::EXEC) {
+        if !flags.contains(GpaMapFlags::EXEC) {
             leaf_flags |= NPT_NX;
+        }
+        if flags.contains(GpaMapFlags::MEM_DEVICE) {
+            leaf_flags |= NPT_PCD | NPT_PWT | NPT_NX;
+        } else if flags.contains(GpaMapFlags::MEM_WC) {
+            leaf_flags |= NPT_PWT | NPT_NX;
         }
 
         let mut inner = self.inner.lock();
@@ -546,7 +568,12 @@ impl Stage2Mmu {
                 return Err(HvError::InvalidParam);
             }
             let is_mmio = matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. });
-            (mem_obj.shm_offset.map(|base| base + offset), !is_mmio)
+            let export_shm = if flags.contains(GpaMapFlags::SHM_EXPORT) {
+                mem_obj.shm_offset.map(|base| base + offset)
+            } else {
+                None
+            };
+            (export_shm, !is_mmio && !flags.contains(GpaMapFlags::MEM_DEVICE))
         };
         if !is_ram {
             leaf_flags |= NPT_PCD | NPT_PWT | NPT_NX;
@@ -635,16 +662,17 @@ impl Stage2Mmu {
             size,
             obj,
             offset,
-            prot,
+            flags,
             is_ram,
             in_shm_slots,
         });
         drop(inner);
 
         if let Some((ops, runs)) = pending_iommu {
+            let iommu_prot = gpa_flags_to_iommu_prot(flags);
             let mut mapped_so_far: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
             for (rgpa, rhpa, rlen) in runs {
-                if let Err(e) = ops.map_dma(rgpa, rhpa, rlen, prot) {
+                if let Err(e) = ops.map_dma(rgpa, rhpa, rlen, iommu_prot) {
                     for (mgpa, msz) in mapped_so_far {
                         ops.unmap_dma(mgpa, msz);
                     }
@@ -744,6 +772,62 @@ impl Stage2Mmu {
             return None;
         }
         Some((e1 & ADDR_MASK) | (gpa & (PAGE_SIZE_4K - 1)))
+    }
+
+    /// Coalesces `[gpa, gpa + size)` into physically contiguous `(hpa, byte_len)` runs.
+    pub fn collect_gpa_hpa_runs(
+        &self,
+        gpa: u64,
+        size: u64,
+        require_write: bool,
+    ) -> HvResult<Vec<(u64, u64)>> {
+        if size == 0 || (gpa & 0xfff) != 0 || (size & 0xfff) != 0 {
+            return Err(HvError::InvalidParam);
+        }
+        let end = gpa.checked_add(size).ok_or(HvError::InvalidParam)?;
+        let inner = self.inner.lock();
+        let l4 = unsafe { NptTable::from_phys(inner.l4_phys) };
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut cur = gpa;
+        while cur < end {
+            let e4 = l4.entries[((cur >> 39) & 0x1ff) as usize];
+            if (e4 & NPT_PRESENT) == 0 {
+                return Err(HvError::InvalidParam);
+            }
+            let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
+            let e3 = l3.entries[((cur >> 30) & 0x1ff) as usize];
+            if (e3 & NPT_PRESENT) == 0 {
+                return Err(HvError::InvalidParam);
+            }
+            let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
+            let e2 = l2.entries[((cur >> 21) & 0x1ff) as usize];
+            if (e2 & NPT_PRESENT) == 0 {
+                return Err(HvError::InvalidParam);
+            }
+            let (hpa, step) = if (e2 & NPT_PS) != 0 {
+                if require_write && (e2 & NPT_WRITABLE) == 0 {
+                    return Err(HvError::InvalidParam);
+                }
+                let off_2m = cur & (PAGE_SIZE_2M - 1);
+                let chunk = (PAGE_SIZE_2M - off_2m).min(end - cur);
+                ((e2 & ADDR_MASK_2M) | off_2m, chunk)
+            } else {
+                let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
+                let e1 = l1.entries[((cur >> 12) & 0x1ff) as usize];
+                if (e1 & NPT_PRESENT) == 0 || (require_write && (e1 & NPT_WRITABLE) == 0) {
+                    return Err(HvError::InvalidParam);
+                }
+                (e1 & ADDR_MASK, PAGE_SIZE_4K)
+            };
+            match out.last_mut() {
+                Some((last_hpa, last_len)) if *last_hpa + *last_len == hpa => {
+                    *last_len += step;
+                }
+                _ => out.push((hpa, step)),
+            }
+            cur += step;
+        }
+        Ok(out)
     }
 
     fn try_map_npt_2m(l4_phys: u64, gpa: u64, hpa: u64, leaf_flags: u64) -> HvResult<bool> {
