@@ -10,6 +10,7 @@ OUT_DIR="$REPO_ROOT/target/airlock"
 
 KMOD_ONLY=0
 KDIR=""
+EXPLICIT_KDIR=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -17,16 +18,28 @@ while [[ $# -gt 0 ]]; do
             KMOD_ONLY=1
             shift
             ;;
-        --kdir)
+        --kdir|--KDIR)
             KDIR="$2"
+            EXPLICIT_KDIR=1
             shift 2
             ;;
+        --kdir=*|--KDIR=*)
+            KDIR="${1#*=}"
+            EXPLICIT_KDIR=1
+            shift
+            ;;
         *)
-            echo "Usage: $0 [--kmod-only] [--kdir /path/to/kbuild]" >&2
+            echo "Usage: $0 [--kmod-only] [--kdir /path/to/kernel]" >&2
             exit 2
             ;;
     esac
 done
+
+# Passing an explicit `--kdir` / `--KDIR` builds `airlock.ko` against that
+# specified kernel tree without reconfiguring it or building the L1 test kernel.
+if [[ "$EXPLICIT_KDIR" -eq 1 ]]; then
+    KMOD_ONLY=1
+fi
 
 JOBS="$(nproc)"
 mkdir -p "$OUT_DIR"
@@ -72,14 +85,41 @@ if [[ "$KMOD_ONLY" -eq 0 ]]; then
     if [[ -f "$KDIR/arch/x86/kvm/kvm-amd.ko" ]]; then
         cp -f "$KDIR/arch/x86/kvm/kvm-amd.ko" "$OUT_DIR/kvm-amd.ko"
     fi
+    if [[ -f "$KDIR/arch/x86/kvm/kvm-intel.ko" ]]; then
+        cp -f "$KDIR/arch/x86/kvm/kvm-intel.ko" "$OUT_DIR/kvm-intel.ko"
+    fi
 else
     KDIR="${KDIR:-/lib/modules/$(uname -r)/build}"
 fi
 
+if [[ ! -d "$KDIR" ]]; then
+    echo "build.sh: kernel directory '$KDIR' does not exist" >&2
+    exit 1
+fi
 KDIR="$(cd "$KDIR" && pwd)"
+
+# If the caller pointed `--kdir` at the top of a Linux source tree whose build
+# artifacts live in a standard out-of-tree subdir (or our sibling kbuild dir),
+# resolve it automatically so `--kdir /path/to/linux` works without pointing deeper.
+if [[ ! -f "$KDIR/include/config/auto.conf" && -f "$KDIR/Makefile" ]]; then
+    for sub in "$KDIR/build" "$KDIR/out" "$KDIR/kbuild"; do
+        if [[ -f "$sub/include/config/auto.conf" ]]; then
+            echo "[airlock-build] Using kernel build output at '$sub' for source tree '$KDIR'"
+            KDIR="$(cd "$sub" && pwd)"
+            break
+        fi
+    done
+    if [[ ! -f "$KDIR/include/config/auto.conf" && -d "$LINUX_SRC" ]] \
+        && [[ "$KDIR" == "$(cd "$LINUX_SRC" && pwd)" ]] \
+        && [[ -f "$DEFAULT_KBUILD_DIR/include/config/auto.conf" ]]; then
+        echo "[airlock-build] Using out-of-tree build '$DEFAULT_KBUILD_DIR' for '$KDIR'"
+        KDIR="$(cd "$DEFAULT_KBUILD_DIR" && pwd)"
+    fi
+fi
+
 AUTOCONF="$KDIR/include/config/auto.conf"
 if [[ ! -f "$AUTOCONF" ]]; then
-    echo "build.sh: '$AUTOCONF' not found; build or prepare KDIR='$KDIR' first" >&2
+    echo "build.sh: '$AUTOCONF' not found; build or prepare kernel in '$KDIR' first" >&2
     exit 1
 fi
 
@@ -211,8 +251,13 @@ if objdump -d "$KMOD_DIR/airlock_rust.blob.o" | grep -Eq '%(xmm|ymm|zmm|mm)[0-9]
     exit 1
 fi
 
+KBUILD_ARGS=()
+if has_kcfg CONFIG_CC_IS_CLANG && [[ -z "${LLVM:-}" && -z "${CC:-}" ]]; then
+    KBUILD_ARGS+=("LLVM=1")
+fi
+
 echo "[airlock-build] Linking out-of-tree airlock.ko via Kbuild ..."
-make -C "$KDIR" M="$KMOD_DIR" -j"$JOBS" modules
+make -C "$KDIR" M="$KMOD_DIR" -j"$JOBS" "${KBUILD_ARGS[@]}" modules
 
 if objdump -d "$KMOD_DIR/airlock.ko" | grep -Eq '%(xmm|ymm|zmm|mm)[0-9]'; then
     echo "ERROR: Floating-point or SIMD register found in airlock.ko!" >&2
@@ -220,10 +265,12 @@ if objdump -d "$KMOD_DIR/airlock.ko" | grep -Eq '%(xmm|ymm|zmm|mm)[0-9]'; then
 fi
 
 cp -f "$KMOD_DIR/airlock.ko" "$OUT_DIR/airlock.ko"
-gcc -static -Os -Wall -Werror "$KMOD_DIR/c/airlock_ioctl_check.c" -o "$OUT_DIR/airlock-ioctl-check"
-strip "$OUT_DIR/airlock-ioctl-check"
-if [[ ! -f "$OUT_DIR/id_ed25519" ]]; then
-    ssh-keygen -q -t ed25519 -N "" -C "airlock-linux" -f "$OUT_DIR/id_ed25519"
-    chmod 600 "$OUT_DIR/id_ed25519"
+if [[ "$KMOD_ONLY" -eq 0 ]]; then
+    gcc -static -Os -Wall -Werror "$KMOD_DIR/c/airlock_ioctl_check.c" -o "$OUT_DIR/airlock-ioctl-check"
+    strip "$OUT_DIR/airlock-ioctl-check"
+    if [[ ! -f "$OUT_DIR/id_ed25519" ]]; then
+        ssh-keygen -q -t ed25519 -N "" -C "airlock-linux" -f "$OUT_DIR/id_ed25519"
+        chmod 600 "$OUT_DIR/id_ed25519"
+    fi
 fi
 echo "[airlock-build] Ready: $OUT_DIR/airlock.ko"
