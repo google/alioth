@@ -8,7 +8,7 @@ use vmm_core::host::abi::VcpuCommPage;
 use vmm_core::host::{HvError, HvResult, RegEntry, VcpuConfig};
 
 use crate::lapic::VcpuLapic;
-use crate::stage2::Stage2Mmu;
+use crate::stage2::{Stage2Format, Stage2Mmu};
 
 /// Decoded outcome of a single guest entry (`VMRUN` / `VMLAUNCH`).
 pub enum FastExit {
@@ -50,6 +50,13 @@ impl ArchSharedTables {
             Ok(Self::Vmx(vmx::VmxSharedTables::new()?))
         } else {
             Err(HvError::Unsupported)
+        }
+    }
+
+    pub fn stage2_format(&self) -> Stage2Format {
+        match self {
+            Self::Svm(_) => Stage2Format::Npt,
+            Self::Vmx(_) => Stage2Format::Ept,
         }
     }
 }

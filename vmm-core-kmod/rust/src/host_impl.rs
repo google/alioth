@@ -78,7 +78,7 @@ impl LinuxHvCore {
         rx_wq: Arc<WaitQueue>,
     ) -> HvResult<Self> {
         let arch_tables = ArchSharedTables::new()?;
-        let stage2 = Stage2Mmu::new(shared_ram, shm_ptr)?;
+        let stage2 = Stage2Mmu::new(shared_ram, shm_ptr, arch_tables.stage2_format())?;
         let vcpu_ptrs: Box<[AtomicUsize; MAX_VM_VCPUS]> = (0..MAX_VM_VCPUS)
             .map(|_| AtomicUsize::new(0))
             .collect::<Vec<_>>()
