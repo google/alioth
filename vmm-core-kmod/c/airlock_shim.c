@@ -2101,6 +2101,27 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
         return -EINVAL;
 
     *out_val = 0;
+
+    /*
+     * Per PCIe SR-IOV 1.1 §3.4.1.1, hardware config space offsets 0x00..0x03
+     * (Vendor ID / Device ID) return 0xFFFF_FFFF on VFs. Synthesize them from
+     * Linux's pci_dev fields, matching drivers/vfio/pci/vfio_pci_config.c.
+     */
+    if (adev->pdev->is_virtfn && offset < 4) {
+        u32 id_dw = ((u32)adev->pdev->device << 16) | (u32)adev->pdev->vendor;
+
+        if ((size == 2 && (offset & 1)) || (size == 4 && (offset & 3)))
+            return -EINVAL;
+        if ((u32)offset + (u32)size > 4)
+            return -EINVAL;
+        switch (size) {
+        case 1: *out_val = (id_dw >> (offset * 8)) & 0xffU; return 0;
+        case 2: *out_val = (id_dw >> (offset * 8)) & 0xffffU; return 0;
+        case 4: *out_val = id_dw; return 0;
+        default: return -EINVAL;
+        }
+    }
+
     switch (size) {
     case 1: {
         u8 v = 0;
@@ -2257,12 +2278,16 @@ int airlock_kapi_pci_configure_msix(struct airlock_pci_dev *adev, u16 entry_idx,
 
     if (enabled) {
         if (!adev->msix_allocated) {
-            int n = pci_alloc_irq_vectors(adev->pdev, adev->msix_nvec,
+            int n = pci_alloc_irq_vectors(adev->pdev, (int)entry_idx + 1,
                                           adev->msix_nvec, PCI_IRQ_MSIX);
             if (n < 0) {
+                pr_err("BDF 0000:%02x:%02x.%u: pci_alloc_irq_vectors(%d..%d) failed (%d)\n",
+                       adev->bdf >> 8, (adev->bdf >> 3) & 0x1f, adev->bdf & 0x7,
+                       (int)entry_idx + 1, adev->msix_nvec, n);
                 mutex_unlock(&adev->lock);
                 return n;
             }
+            adev->msix_nvec = n;
             adev->msix_allocated = true;
         }
 
