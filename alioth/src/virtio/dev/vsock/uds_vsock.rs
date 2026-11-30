@@ -14,6 +14,8 @@
 
 #[path = "uds_vsock/conn.rs"]
 mod conn;
+#[path = "uds_vsock/muxer.rs"]
+mod muxer;
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
