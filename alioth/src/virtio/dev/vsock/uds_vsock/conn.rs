@@ -18,8 +18,6 @@
 //! fallible (`Result::Err`) or panicking paths, making it suitable for
 //! standalone unit testing and formal verification (e.g., Lean 4 / Aeneas).
 
-#![allow(dead_code)]
-
 use std::num::Wrapping;
 
 use crate::virtio::dev::vsock::ShutdownFlag;

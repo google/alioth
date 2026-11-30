@@ -18,8 +18,6 @@
 //! queueing, and pull-based RX scheduling without touching OS sockets, `mio`,
 //! or virtqueues. Every transition is total (no `Result::Err`, no panics).
 
-#![allow(dead_code)]
-
 use std::collections::{HashMap, VecDeque};
 use std::num::Wrapping;
 
