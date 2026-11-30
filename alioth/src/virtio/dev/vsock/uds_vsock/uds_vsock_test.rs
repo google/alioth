@@ -1031,3 +1031,344 @@ fn vsock_tx_slow_host_backpressure_test() {
 
     t.shutdown();
 }
+
+#[test]
+fn vsock_conn_request_no_rx_desc_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    // Host 1 connects with NO RX descriptors posted; device must keep it
+    // pending instead of crashing or dropping it.
+    let mut host1 = UnixStream::connect(&t.sock_path).unwrap();
+    writeln!(host1, "CONNECT 4100").unwrap();
+
+    // Host 2 connects and disconnects before any RX descriptor arrives;
+    // it must be reaped cleanly with no spurious REQUEST.
+    {
+        let mut host2 = UnixStream::connect(&t.sock_path).unwrap();
+        writeln!(host2, "CONNECT 4101").unwrap();
+    }
+
+    // Give the mio thread a moment to process both sockets before posting RX.
+    thread::sleep(Duration::from_millis(20));
+    t.assert_no_irq();
+
+    // Guest posts an RX descriptor and receives Host 1's REQUEST.
+    let rx_id = t.add_rx_desc();
+    t.notify_rx();
+    let req_hdr = t.wait_rx_hdr(rx_id);
+    assert_eq!(req_hdr.op, VsockOp::REQUEST);
+    assert_eq!(req_hdr.dst_port, 4100);
+
+    // Complete handshake and exchange data to prove Host 1 stayed alive.
+    let resp_hdr = guest_hdr(VsockOp::RESPONSE, 4100, req_hdr.src_port);
+    t.send_to_tx(&resp_hdr, &[], false);
+    let mut reader = BufReader::new(&host1);
+    let mut ack = String::new();
+    reader.read_line(&mut ack).unwrap();
+    assert_eq!(ack, format!("OK {}\n", req_hdr.src_port));
+
+    // Confirm Host 2 produced no spurious REQUEST.
+    let _rx_id2 = t.add_rx_desc();
+    t.notify_rx();
+    thread::sleep(Duration::from_millis(20));
+    t.assert_no_irq();
+
+    t.shutdown();
+}
+
+#[test]
+fn vsock_guest_request_no_rx_desc_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    const GOOD_PORT: u32 = 4200;
+    const BAD_PORT: u32 = 4201;
+    let listener_path = format!("{}_{GOOD_PORT}", t.sock_path.to_string_lossy());
+    let _listener = UnixListener::bind(&listener_path).unwrap();
+
+    // Send both a valid REQUEST and a failing REQUEST with ZERO RX descriptors.
+    let good_req = guest_hdr(VsockOp::REQUEST, 5000, GOOD_PORT);
+    t.send_to_tx(&good_req, &[], false);
+    let bad_req = guest_hdr(VsockOp::REQUEST, 5001, BAD_PORT);
+    t.send_to_tx(&bad_req, &[], false);
+    t.assert_no_irq();
+
+    // Once RX descriptors are posted, both the orphan RST and RESPONSE arrive.
+    let rx_id1 = t.add_rx_desc();
+    t.notify_rx();
+    let hdr1 = t.wait_rx_hdr(rx_id1);
+    let rx_id2 = t.add_rx_desc();
+    t.notify_rx();
+    let hdr2 = t.wait_rx_hdr(rx_id2);
+
+    assert_eq!(hdr1.op, VsockOp::RST);
+    assert_eq!(hdr1.src_port, BAD_PORT);
+    assert_eq!(hdr1.dst_port, 5001);
+
+    assert_eq!(hdr2.op, VsockOp::RESPONSE);
+    assert_eq!(hdr2.src_port, GOOD_PORT);
+    assert_eq!(hdr2.dst_port, 5000);
+
+    t.shutdown();
+}
+
+#[test]
+fn vsock_undersized_rx_desc_does_not_crash_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    // Post an undersized RX descriptor (< HDR_SIZE) followed by a normal one.
+    let bad_id = t.add_rx_desc_at(RX_ADDR, (HDR_SIZE - 1) as u32);
+    let good_addr = RX_ADDR + 128;
+    let good_id = t.add_rx_desc_at(good_addr, 256);
+
+    let mut host = UnixStream::connect(&t.sock_path).unwrap();
+    writeln!(host, "CONNECT 4300").unwrap();
+
+    let mut saw_bad = false;
+    let mut saw_good = false;
+    while !saw_bad || !saw_good {
+        let used = match t.rx_q.get_used() {
+            Some(u) => u,
+            None => {
+                t.wait_rx_irq();
+                continue;
+            }
+        };
+        if used.id == bad_id {
+            assert_eq!(used.len, 0);
+            saw_bad = true;
+        } else if used.id == good_id {
+            assert_eq!(used.len as usize, HDR_SIZE);
+            let hdr = t.read_hdr(good_addr);
+            assert_eq!(hdr.op, VsockOp::REQUEST);
+            assert_eq!(hdr.dst_port, 4300);
+            saw_good = true;
+        } else {
+            panic!("unexpected used desc id {}", used.id);
+        }
+    }
+
+    t.shutdown();
+}
+
+#[test]
+fn vsock_malformed_tx_desc_does_not_crash_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    // 1. Send a truncated TX header (< HDR_SIZE): must be ignored without crash.
+    let short_tx_id = t.tx_q.add_desc(&[(TX_ADDR, 8)], &[]);
+    t.tx.send(WakeEvent::Notify {
+        q_index: VsockVirtq::TX.raw(),
+    })
+    .unwrap();
+    t.notifier.notify().unwrap();
+    assert_eq!(
+        t.irq_rx.recv_timeout(TIMEOUT).unwrap(),
+        VsockVirtq::TX.raw()
+    );
+    assert_eq!(t.tx_q.get_used().unwrap().id, short_tx_id);
+
+    // 2. Open a valid connection, then send an RW whose `hdr.len` exceeds the
+    //    actual descriptor payload: only that connection gets RST.
+    const HOST_PORT: u32 = 4400;
+    const GUEST_PORT: u32 = 4401;
+    let listener_path = format!("{}_{HOST_PORT}", t.sock_path.to_string_lossy());
+    let listener = UnixListener::bind(&listener_path).unwrap();
+    let rx_id = t.add_rx_desc();
+    let req_hdr = guest_hdr(VsockOp::REQUEST, GUEST_PORT, HOST_PORT);
+    t.send_to_tx(&req_hdr, &[], true);
+    assert_eq!(t.take_rx_hdr(rx_id).op, VsockOp::RESPONSE);
+    let (_host_stream, _) = listener.accept().unwrap();
+
+    let rx_id = t.add_rx_desc();
+    let bad_rw = VsockHeader {
+        len: 100,
+        ..guest_hdr(VsockOp::RW, GUEST_PORT, HOST_PORT)
+    };
+    t.send_to_tx(&bad_rw, b"too short", true);
+    let rst_hdr = t.take_rx_hdr(rx_id);
+    assert_eq!(rst_hdr.op, VsockOp::RST);
+    assert_eq!(rst_hdr.src_port, HOST_PORT);
+    assert_eq!(rst_hdr.dst_port, GUEST_PORT);
+
+    // 3. Device is still alive and accepts another connection.
+    let rx_id = t.add_rx_desc();
+    let req_hdr2 = guest_hdr(VsockOp::REQUEST, GUEST_PORT + 1, HOST_PORT);
+    t.send_to_tx(&req_hdr2, &[], true);
+    assert_eq!(t.take_rx_hdr(rx_id).op, VsockOp::RESPONSE);
+
+    t.shutdown();
+}
+
+#[test]
+fn vsock_tx_pending_cap_resets_flooding_guest_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    const HOST_PORT: u32 = 4500;
+    const GUEST_PORT: u32 = 4501;
+    let listener_path = format!("{}_{HOST_PORT}", t.sock_path.to_string_lossy());
+    let listener = UnixListener::bind(&listener_path).unwrap();
+
+    let rx_id = t.add_rx_desc();
+    t.send_to_tx(
+        &guest_hdr(VsockOp::REQUEST, GUEST_PORT, HOST_PORT),
+        &[],
+        true,
+    );
+    let resp_hdr = t.take_rx_hdr(rx_id);
+    assert_eq!(resp_hdr.op, VsockOp::RESPONSE);
+    let host_buf_alloc = resp_hdr.buf_alloc as usize;
+    let (_unread_host, _) = listener.accept().unwrap();
+
+    // Post RX buffers so the device can deliver CREDIT_UPDATE and eventually RST.
+    const RX_RING_BASE: u64 = DATA_ADDR + 0x4000;
+    let rx_addrs: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| RX_RING_BASE + i * 256);
+    let mut rx_ids = rx_addrs.map(|addr| t.add_rx_desc_at(addr, 256));
+    t.notify_rx();
+
+    // Flood well past `max_tx_pending = max(2 * buf_alloc, 64 KiB)` while the
+    // host never reads. The device must reset the connection rather than OOM.
+    let chunk = [0xABu8; 4096];
+    let data_addr = TX_ADDR + HDR_SIZE as u64;
+    t.ram.write(data_addr, &chunk).unwrap();
+    let max_bytes = host_buf_alloc * 4 + 128 * 1024;
+    let mut sent = 0usize;
+    let mut got_rst = false;
+
+    while sent < max_bytes && !got_rst {
+        let hdr = VsockHeader {
+            len: chunk.len() as u32,
+            ..guest_hdr(VsockOp::RW, GUEST_PORT, HOST_PORT)
+        };
+        t.ram.write(TX_ADDR, hdr.as_bytes()).unwrap();
+        let tx_id = t.tx_q.add_desc(
+            &[(TX_ADDR, HDR_SIZE as u32), (data_addr, chunk.len() as u32)],
+            &[],
+        );
+        t.tx.send(WakeEvent::Notify {
+            q_index: VsockVirtq::TX.raw(),
+        })
+        .unwrap();
+        t.notifier.notify().unwrap();
+        let used = loop {
+            if let Some(used) = t.tx_q.get_used() {
+                break used;
+            }
+            t.irq_rx.recv_timeout(TIMEOUT).unwrap();
+        };
+        assert_eq!(used.id, tx_id);
+        while t.irq_rx.try_recv().is_ok() {}
+        sent += chunk.len();
+
+        while let Some(used) = t.rx_q.get_used() {
+            let slot = rx_ids.iter().position(|id| *id == used.id).unwrap();
+            let rx_hdr = t.read_hdr(rx_addrs[slot]);
+            if rx_hdr.op == VsockOp::RST {
+                got_rst = true;
+            }
+            rx_ids[slot] = t.add_rx_desc_at(rx_addrs[slot], 256);
+        }
+    }
+    assert!(got_rst, "expected RST after flooding past max_tx_pending");
+
+    // Device must remain healthy for new connections.
+    t.notify_rx();
+    t.send_to_tx(
+        &guest_hdr(VsockOp::REQUEST, GUEST_PORT + 1, HOST_PORT),
+        &[],
+        true,
+    );
+    let mut got_resp = false;
+    while let Some(used) = t.rx_q.get_used() {
+        let slot = rx_ids.iter().position(|id| *id == used.id).unwrap();
+        let rx_hdr = t.read_hdr(rx_addrs[slot]);
+        if rx_hdr.op == VsockOp::RESPONSE && rx_hdr.dst_port == GUEST_PORT + 1 {
+            got_resp = true;
+        }
+    }
+    assert!(got_resp, "expected subsequent connection to succeed");
+
+    t.shutdown();
+}
+
+#[test]
+fn vsock_oversized_connect_line_dropped_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    let mut bad_host = UnixStream::connect(&t.sock_path).unwrap();
+    bad_host.set_read_timeout(Some(TIMEOUT)).unwrap();
+    bad_host.write_all(&[b'A'; 200]).unwrap();
+
+    // Device must drop the oversized pending CONNECT socket cleanly.
+    let mut buf = [0u8; 16];
+    let n = bad_host.read(&mut buf).unwrap();
+    assert_eq!(n, 0, "expected oversized CONNECT socket to be closed");
+
+    // Subsequent valid host CONNECT still succeeds.
+    let rx_id = t.add_rx_desc();
+    let mut good_host = UnixStream::connect(&t.sock_path).unwrap();
+    writeln!(good_host, "CONNECT 4600").unwrap();
+    let req_hdr = t.wait_rx_hdr(rx_id);
+    assert_eq!(req_hdr.op, VsockOp::REQUEST);
+    assert_eq!(req_hdr.dst_port, 4600);
+
+    t.shutdown();
+}
+
+#[test]
+fn vsock_split_header_rx_chain_test() {
+    let ram_bus = Arc::new(fixture_ram_bus());
+    let ram = ram_bus.load();
+    let mut t = VsockTest::new(&ram_bus, &ram);
+
+    const HOST_PORT: u32 = 4700;
+    const GUEST_PORT: u32 = 4701;
+    let listener_path = format!("{}_{HOST_PORT}", t.sock_path.to_string_lossy());
+    let listener = UnixListener::bind(&listener_path).unwrap();
+
+    // Fragment the 44-byte VsockHeader across two descriptors (20 + 24 bytes)
+    // and place the payload in a third descriptor.
+    let rx_id = t.add_rx_chain(&[(RX_ADDR, 20), (RX_ADDR + 20, (HDR_SIZE - 20) as u32)]);
+    t.send_to_tx(
+        &guest_hdr(VsockOp::REQUEST, GUEST_PORT, HOST_PORT),
+        &[],
+        true,
+    );
+    let resp_hdr = t.take_rx_hdr(rx_id);
+    assert_eq!(resp_hdr.op, VsockOp::RESPONSE);
+    assert_eq!(resp_hdr.src_port, HOST_PORT);
+    assert_eq!(resp_hdr.dst_port, GUEST_PORT);
+
+    let (mut host_stream, _) = listener.accept().unwrap();
+    let data_rx_id = t.add_rx_chain(&[
+        (RX_ADDR, 20),
+        (RX_ADDR + 20, (HDR_SIZE - 20) as u32),
+        (RX_ADDR + HDR_SIZE as u64, 64),
+    ]);
+    t.notify_rx();
+    let payload = b"split-header payload";
+    host_stream.write_all(payload).unwrap();
+
+    let used = t.wait_rx_used();
+    assert_eq!(used.id, data_rx_id);
+    assert_eq!(used.len as usize, HDR_SIZE + payload.len());
+    let hdr = t.read_hdr(RX_ADDR);
+    assert_eq!(hdr.op, VsockOp::RW);
+    assert_eq!(hdr.len as usize, payload.len());
+    let mut got = vec![0u8; payload.len()];
+    t.ram.read(RX_ADDR + HDR_SIZE as u64, &mut got).unwrap();
+    assert_eq!(got, payload);
+
+    t.shutdown();
+}
