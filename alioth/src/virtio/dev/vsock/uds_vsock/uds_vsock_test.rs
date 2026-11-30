@@ -29,7 +29,7 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::{Ram, RamBus};
 use crate::sync::notifier::Notifier;
-use crate::virtio::dev::vsock::uds_vsock::{ConnState, Connection};
+use crate::virtio::dev::vsock::uds_vsock::conn::{ConnSm, PeerCredit};
 use crate::virtio::dev::vsock::{
     ShutdownFlag, UdsVsockSpec, VSOCK_CID_HOST, VsockConfig, VsockFeature, VsockHeader, VsockOp,
     VsockType, VsockVirtq,
@@ -892,12 +892,15 @@ fn vsock_unidirectional_tx_credit_update_test() {
 
 #[test]
 fn vsock_credit_wrapping_test() {
-    let (s1, s2) = UnixStream::pair().unwrap();
-    let mut conn = Connection::new(BufReader::new(s1), s2, 1024, ConnState::Established);
+    let mut conn = ConnSm::new_established(
+        1024,
+        PeerCredit {
+            buf_alloc: 64,
+            fwd_cnt: Wrapping(u32::MAX - 9),
+        },
+    );
 
     // Wrap `tx_cnt` across `u32::MAX` and verify `peer_free` arithmetic.
-    conn.peer_buf_alloc = 64;
-    conn.peer_fwd_cnt = Wrapping(u32::MAX - 9);
     conn.tx_cnt = Wrapping(10); // 20 bytes in flight across wrap boundary
     assert_eq!(conn.peer_free(), 44);
 

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "uds_vsock/uds_vsock.rs"]
 mod uds_vsock;
 #[cfg(target_os = "linux")]
 mod vhost_vsock;
