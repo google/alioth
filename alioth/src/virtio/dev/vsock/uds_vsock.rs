@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "uds_vsock/conn.rs"]
+mod conn;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::fs;
