@@ -193,6 +193,13 @@ where
         Ok(())
     }
 
+    fn is_firmware_boot(&self) -> bool {
+        self.payload
+            .read()
+            .as_ref()
+            .is_some_and(|p| p.firmware.is_some())
+    }
+
     pub fn create_ram(&self) -> Result<()> {
         let spec = &self.spec;
         let memory = &self.memory;
@@ -201,7 +208,7 @@ where
         let pages_low = self.create_ram_pages(low_mem_size, c"ram-low")?;
         let region_low = MemRegion {
             ranges: vec![MemRange::Ram(pages_low.clone())],
-            entries: if self.spec.coco.is_none() {
+            entries: if !self.is_firmware_boot() {
                 vec![
                     MemRegionEntry {
                         size: BIOS_DATA_END,
@@ -438,7 +445,7 @@ where
         memory.add_io_dev(PORT_ACPI_RESET, Arc::new(FadtReset))?;
         memory.add_io_dev(PORT_ACPI_SLEEP_CONTROL, Arc::new(FadtSleepControl))?;
         memory.add_io_dev(PORT_ACPI_TIMER, Arc::new(AcpiPmTimer::new()))?;
-        if self.spec.coco.is_none() {
+        if !self.is_firmware_boot() {
             let ram = memory.ram_bus();
             acpi_table.relocate(EBDA_START + size_of::<AcpiTableRsdp>() as u64);
             acpi_table.update_checksums();
