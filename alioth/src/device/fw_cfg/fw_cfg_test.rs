@@ -272,3 +272,29 @@ fn test_fw_cfg_dma_select() {
     assert_eq!(run_dma(&dev, &bus, dma_gpa, &read_after_select), 0);
     assert_eq!(bus.read_t::<[u8; 4]>(buf_gpa).unwrap(), *b"QEMU");
 }
+
+#[test]
+fn test_fw_cfg_dma_write_unsupported_and_skip_saturates() {
+    let bus = create_test_ram_bus();
+    let dev = Mutex::new(FwCfg::new(bus.clone(), vec![]).unwrap());
+    let dma_gpa = 0x1000;
+    let buf_gpa = 0x1100;
+
+    // Unsupported DMA WRITE sets error bit instead of panicking.
+    let write_access = FwCfgDmaAccess {
+        control: (1u32 << 4).into(), // WRITE
+        length: 4u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &write_access), 1);
+
+    // Large DMA SKIP saturates data_offset instead of overflowing.
+    dev.write(0, 2, FW_CFG_SIGNATURE as u64).unwrap();
+    let skip_access = FwCfgDmaAccess {
+        control: (1u32 << 2).into(), // SKIP
+        length: u32::MAX.into(),
+        address: 0u64.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &skip_access), 0);
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &skip_access), 0);
+}

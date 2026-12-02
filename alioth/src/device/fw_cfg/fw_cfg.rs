@@ -391,7 +391,7 @@ impl FwCfg {
     }
 
     fn dma_write(&self, _selector: u16, _len: u32, _address: u64) -> Result<()> {
-        unimplemented!()
+        Err(ErrorKind::Unsupported.into())
     }
 
     fn do_dma(&mut self) {
@@ -416,7 +416,7 @@ impl FwCfg {
         } else if control.write() {
             self.dma_write(self.selector, len, addr)
         } else if control.skip() {
-            self.data_offset += len;
+            self.data_offset = self.data_offset.saturating_add(len);
             Ok(())
         } else if control.select() {
             Ok(())
