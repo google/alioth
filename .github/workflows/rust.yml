@@ -21,7 +21,7 @@ jobs:
   # downstream jobs are skipped (and reported as successful) when nothing
   # relevant changed.
   changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pull-requests: read
@@ -48,15 +48,15 @@ jobs:
       matrix:
         target:
           - name: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-26.04
           - name: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
           - name: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-26.04
           - name: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
           - name: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-26
     runs-on: ${{ matrix.target.os }}
 
     steps:
@@ -112,7 +112,7 @@ jobs:
 
   upload_coverage:
     needs: build_test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

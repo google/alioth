@@ -20,7 +20,7 @@ jobs:
   # build.
   changes:
     if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pull-requests: read
@@ -45,9 +45,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-26.04
             arch: x86_64
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-26.04-arm
             arch: aarch64
     runs-on: ${{ matrix.os }}
     steps:
@@ -58,12 +58,8 @@ jobs:
         with:
           go-version: stable
           cache-dependency-path: "**/go.sum"
-      - name: Install LLVM and Clang
-        uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
-        with:
-          version: "20"
       - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y libelf-dev
+        run: sudo apt-get update && sudo apt-get install -y clang lld llvm libelf-dev
       - name: Build bootloader
         run: ARCH=${{ matrix.arch }} ./bootloader/build.sh
       - name: Upload artifact
