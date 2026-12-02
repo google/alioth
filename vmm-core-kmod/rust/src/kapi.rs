@@ -788,6 +788,26 @@ pub unsafe extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
     }
 }
 
+/// Clears any `WASMTIME_TASK_TLS` entry owned by the current Linux task so exiting
+/// kthreads or completed VM instantiation tasks do not leak slots across waves.
+pub fn wasmtime_tls_clear_current() {
+    let me = unsafe { airlock_kapi_current_task() };
+    if me == 0 {
+        return;
+    }
+    let start = (me >> 6) % MAX_CONCURRENT_WASM_TASKS;
+    for step in 0..MAX_CONCURRENT_WASM_TASKS {
+        let idx = (start + step) % MAX_CONCURRENT_WASM_TASKS;
+        let e = &WASMTIME_TASK_TLS[idx];
+        if e.task.load(Ordering::Acquire) == me {
+            e.slots[0].store(0, Ordering::Relaxed);
+            e.slots[1].store(0, Ordering::Relaxed);
+            e.task.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
 const RWLOCK_WRITER_BIT: usize = 1usize << (usize::BITS - 1);
 
 #[no_mangle]

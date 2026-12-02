@@ -299,6 +299,14 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
         host: Arc<H>,
         bridge: Arc<B>,
     ) -> Result<InstantiatedWasmVm<H, B>, String> {
+        struct TlsClearGuard;
+        impl Drop for TlsClearGuard {
+            fn drop(&mut self) {
+                crate::kapi::wasmtime_tls_clear_current();
+            }
+        }
+        let _tls_guard = TlsClearGuard;
+
         crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
 
         let mut config = Config::new();

@@ -326,6 +326,7 @@ impl VcpuRunner {
 pub unsafe extern "C" fn vcpu_kthread_main(opaque: *mut c_void) {
     let runner = unsafe { &*(opaque as *const VcpuRunner) };
     runner.run_loop();
+    crate::kapi::wasmtime_tls_clear_current();
 }
 
 /// Context shared between the `i2c_eventfd` waitqueue wakeup callback and `airlock-rx` kthread.
@@ -456,4 +457,5 @@ pub unsafe extern "C" fn on_i2c_eventfd_wakeup(opaque: *mut c_void) {
 pub unsafe extern "C" fn rx_kthread_main(opaque: *mut c_void) {
     let ctx = unsafe { &*(opaque as *const RxRouterCtx) };
     ctx.run_rx_kthread();
+    crate::kapi::wasmtime_tls_clear_current();
 }
