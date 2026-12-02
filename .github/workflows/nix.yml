@@ -20,7 +20,7 @@ jobs:
   # relevant changed. `workflow_dispatch` runs always build.
   changes:
     if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
       pull-requests: read
@@ -50,9 +50,9 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-latest
-          - ubuntu-24.04-arm
-          - macos-latest
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+          - macos-26
     runs-on: ${{ matrix.os }}
 
     steps:
