@@ -71,7 +71,7 @@ impl PvClockState {
                 self.wall_clock_msr.store(val, Ordering::Release);
                 let gpa = val & !0x3;
                 if (gpa & 0xfff) <= (4096 - 12) {
-                    if let Some(hpa) = stage2.gpa_to_hpa(gpa, true) {
+                    if let Some(hpa) = stage2.ensure_gpa_hpa(gpa, true) {
                         let (base_nsec, _, _, _, _) = pvclock_snapshot();
                         let base_va = unsafe { airlock_kapi_phys_to_virt(hpa & !0xfff) };
                         let wc =
@@ -94,7 +94,7 @@ impl PvClockState {
                 if (val & 1) != 0 {
                     let gpa = val & !1;
                     if (gpa & 0xfff) <= (4096 - 32) {
-                        if let Some(hpa) = stage2.gpa_to_hpa(gpa, true) {
+                        if let Some(hpa) = stage2.ensure_gpa_hpa(gpa, true) {
                             let (_, system_time, tsc_ts, tsc_mul, tsc_shift) = pvclock_snapshot();
                             let base_va = unsafe { airlock_kapi_phys_to_virt(hpa & !0xfff) };
                             let ti = unsafe {

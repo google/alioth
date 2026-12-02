@@ -295,27 +295,42 @@ impl VcpuRunner {
                         }
                     }
                 }
-                FastExit::MmioFault { gpa, .. } => {
-                    if self.slot.lapic.in_xapic_mmio_range(gpa) {
-                        match self
-                            .slot
-                            .lapic
-                            .emulate_xapic_mmio(gpa, &self.hv.stage2, comm)
-                        {
-                            Ok(ipi_action) => {
-                                self.hv.dispatch_ipi(self.vcpu_id, ipi_action);
-                            }
-                            Err(err) => {
-                                kerr!(
-                                    "vcpu {} xAPIC MMIO emulation failed at gpa={gpa:#x}: {err:?}",
-                                    self.vcpu_id
-                                );
-                                self.terminate_vm();
+                FastExit::MmioFault { gpa, is_write } => {
+                    match self.hv.stage2.handle_page_fault(gpa, is_write) {
+                        Ok(true) => {
+                            comm.exit = VmExitAbi::default();
+                        }
+                        Err(err) => {
+                            kerr!(
+                                "vcpu {} Stage-2 demand fault failed at gpa={gpa:#x}: {err:?}",
+                                self.vcpu_id
+                            );
+                            self.terminate_vm();
+                            return;
+                        }
+                        Ok(false) => {
+                            if self.slot.lapic.in_xapic_mmio_range(gpa) {
+                                match self
+                                    .slot
+                                    .lapic
+                                    .emulate_xapic_mmio(gpa, &self.hv.stage2, comm)
+                                {
+                                    Ok(ipi_action) => {
+                                        self.hv.dispatch_ipi(self.vcpu_id, ipi_action);
+                                    }
+                                    Err(err) => {
+                                        kerr!(
+                                            "vcpu {} xAPIC MMIO emulation failed at gpa={gpa:#x}: {err:?}",
+                                            self.vcpu_id
+                                        );
+                                        self.terminate_vm();
+                                        return;
+                                    }
+                                }
+                            } else if !self.call_wasm_exit(comm_offset) {
                                 return;
                             }
                         }
-                    } else if !self.call_wasm_exit(comm_offset) {
-                        return;
                     }
                 }
             }

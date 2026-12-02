@@ -113,7 +113,7 @@ impl VmInstance {
 
         let shm_mem = PinnedUserMem::pin(req.shm_uaddr, req.shm_size, true, true)?;
         let shm_ptr = shm_mem.kva() as usize;
-        let ram_mem = PinnedUserMem::pin(req.ram_uaddr, req.ram_size, true, false)?;
+        let ram_mem = PinnedUserMem::lazy(req.ram_uaddr, req.ram_size, true)?;
         let payload_mem = if req.payload_size > 0 {
             Some(PinnedUserMem::pin(
                 req.payload_uaddr,

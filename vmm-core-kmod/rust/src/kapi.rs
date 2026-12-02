@@ -265,8 +265,20 @@ unsafe extern "C" {
         out_mem: *mut *mut AirlockPinnedMem,
         out_kva: *mut *mut u8,
     ) -> i32;
+    pub fn airlock_kapi_lazy_user_mem(
+        uaddr: u64,
+        byte_len: u64,
+        writable: bool,
+        out_mem: *mut *mut AirlockPinnedMem,
+    ) -> i32;
     pub fn airlock_kapi_pinned_num_pages(mem: *const AirlockPinnedMem) -> u64;
     pub fn airlock_kapi_pinned_page_phys(mem: *const AirlockPinnedMem, page_idx: u64) -> u64;
+    pub fn airlock_kapi_fault_page_phys(mem: *mut AirlockPinnedMem, page_idx: u64) -> u64;
+    pub fn airlock_kapi_fault_range(
+        mem: *mut AirlockPinnedMem,
+        start_page: u64,
+        nr_pages: u64,
+    ) -> i32;
     pub fn airlock_kapi_copy_from_pinned(
         mem: *const AirlockPinnedMem,
         offset: u64,
@@ -490,6 +502,19 @@ impl PinnedUserMem {
         Ok(Self { raw, kva, byte_len })
     }
 
+    pub fn lazy(uaddr: u64, byte_len: u64, writable: bool) -> Result<Self, i32> {
+        let mut raw = null_mut();
+        let rc = unsafe { airlock_kapi_lazy_user_mem(uaddr, byte_len, writable, &mut raw) };
+        if rc < 0 {
+            return Err(rc);
+        }
+        Ok(Self {
+            raw,
+            kva: null_mut(),
+            byte_len,
+        })
+    }
+
     #[inline]
     pub fn kva(&self) -> *mut u8 {
         self.kva
@@ -507,8 +532,26 @@ impl PinnedUserMem {
 
     #[inline]
     pub fn page_phys(&self, page_idx: usize) -> Option<u64> {
+        self.page_phys_if_present(page_idx)
+    }
+
+    #[inline]
+    pub fn page_phys_if_present(&self, page_idx: usize) -> Option<u64> {
         let pa = unsafe { airlock_kapi_pinned_page_phys(self.raw, page_idx as u64) };
         (pa != 0).then_some(pa)
+    }
+
+    #[inline]
+    pub fn fault_page_phys(&self, page_idx: usize) -> Option<u64> {
+        let pa = unsafe { airlock_kapi_fault_page_phys(self.raw, page_idx as u64) };
+        (pa != 0).then_some(pa)
+    }
+
+    #[inline]
+    pub fn fault_range(&self, start_page: usize, nr_pages: usize) -> Result<(), i32> {
+        let rc =
+            unsafe { airlock_kapi_fault_range(self.raw, start_page as u64, nr_pages as u64) };
+        if rc < 0 { Err(rc) } else { Ok(()) }
     }
 
     pub fn copy_to_slice(&self, offset: u64, dst: &mut [u8]) -> Result<(), i32> {

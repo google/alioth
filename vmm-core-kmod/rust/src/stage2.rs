@@ -382,16 +382,38 @@ impl Stage2Mmu {
     }
 
     pub fn bind_iommu_and_replay(&self, ops: alloc::sync::Arc<dyn Stage2IommuOps>) -> HvResult<()> {
-        let replay_runs = {
+        let replay_runs = loop {
+            let fault_targets: Vec<(usize, usize)> = {
+                let inner = self.inner.lock();
+                if inner.iommu_ops.is_some() {
+                    return Ok(());
+                }
+                Self::collect_unfaulted_ram_ranges(&self.shared_ram, &inner)?
+            };
+
+            if !fault_targets.is_empty() {
+                for (s, cnt) in fault_targets {
+                    self.shared_ram
+                        .fault_range(s, cnt)
+                        .map_err(|_| HvError::NoMemory)?;
+                }
+                continue;
+            }
+
             let inner = self.inner.lock();
             if inner.iommu_ops.is_some() {
                 return Ok(());
             }
+            if !Self::collect_unfaulted_ram_ranges(&self.shared_ram, &inner)?.is_empty() {
+                continue;
+            }
+
             let mut runs: Vec<(u64, u64, u64, IommuProt)> = Vec::new();
             for slot in inner.slots.iter().flatten() {
                 if !slot.is_ram {
                     continue;
                 }
+                self.map_slot_range_in_stage2(&inner, slot, slot.gpa, slot.gpa + slot.size, false)?;
                 let slot_runs =
                     self.collect_iommu_runs(&inner, slot.gpa, slot.size, slot.obj, slot.offset)?;
                 let prot = gpa_flags_to_iommu_prot(slot.flags);
@@ -399,7 +421,7 @@ impl Stage2Mmu {
                     runs.push((rgpa, rhpa, rlen, prot));
                 }
             }
-            runs
+            break runs;
         };
 
         let mut mapped_so_far: Vec<(u64, u64)> = Vec::with_capacity(replay_runs.len());
@@ -417,7 +439,61 @@ impl Stage2Mmu {
         if inner.iommu_ops.is_none() {
             inner.iommu_ops = Some(ops);
         }
+        drop(inner);
+        self.tlb_gen.fetch_add(1, Ordering::AcqRel);
         Ok(())
+    }
+
+    fn unfaulted_shared_range(
+        shared_ram: &PinnedUserMem,
+        inner: &Stage2Inner,
+        obj: MemObjId,
+        sub_offset: u64,
+        sub_size: u64,
+    ) -> HvResult<Option<(usize, usize)>> {
+        let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        let MemObjBacking::SharedArena {
+            start_page,
+            num_pages,
+        } = mem_obj.backing
+        else {
+            return Ok(None);
+        };
+        let first = (sub_offset >> 12) as usize;
+        let cnt = (sub_size >> 12) as usize;
+        if first + cnt > num_pages {
+            return Err(HvError::InvalidParam);
+        }
+        let s = start_page + first;
+        if (s..s + cnt).any(|p| shared_ram.page_phys_if_present(p).is_none()) {
+            Ok(Some((s, cnt)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn collect_unfaulted_ram_ranges(
+        shared_ram: &PinnedUserMem,
+        inner: &Stage2Inner,
+    ) -> HvResult<Vec<(usize, usize)>> {
+        let mut targets = Vec::new();
+        for slot in inner.slots.iter().flatten() {
+            if !slot.is_ram {
+                continue;
+            }
+            if let Some(range) = Self::unfaulted_shared_range(
+                shared_ram,
+                inner,
+                slot.obj,
+                slot.offset,
+                slot.size,
+            )? {
+                targets.push(range);
+            }
+        }
+        Ok(targets)
     }
 
     pub fn clear_iommu_ops(&self) {
@@ -515,7 +591,7 @@ impl Stage2Mmu {
         if let Some((start_page, reused)) = shared_alloc {
             if reused {
                 for p in start_page..start_page + num_pages {
-                    if let Some(pa) = self.shared_ram.page_phys(p) {
+                    if let Some(pa) = self.shared_ram.page_phys_if_present(p) {
                         unsafe {
                             core::ptr::write_bytes(airlock_kapi_phys_to_virt(pa), 0, 4096);
                         }
@@ -630,12 +706,36 @@ impl Stage2Mmu {
             let page_idx = (offset >> 12) as usize;
             let page_off = (offset & 0xfff) as usize;
             let chunk = (4096 - page_off).min(dst.len());
-            let phys = self
-                .obj_page_phys(&inner, obj, page_idx)
-                .ok_or(HvError::InvalidParam)?;
-            let src_ptr = unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) as *const u8 };
-            unsafe {
-                core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), chunk);
+            match &mem_obj.backing {
+                MemObjBacking::SharedArena {
+                    start_page,
+                    num_pages,
+                } => {
+                    if page_idx >= *num_pages {
+                        return Err(HvError::InvalidParam);
+                    }
+                    if let Some(phys) = self
+                        .shared_ram
+                        .page_phys_if_present(*start_page + page_idx)
+                    {
+                        let src_ptr =
+                            unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) as *const u8 };
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), chunk);
+                        }
+                    } else {
+                        dst[..chunk].fill(0);
+                    }
+                }
+                MemObjBacking::KernelOwned { pages } => {
+                    let phys = *pages.get(page_idx).ok_or(HvError::InvalidParam)?;
+                    let src_ptr =
+                        unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) as *const u8 };
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src_ptr, dst.as_mut_ptr(), chunk);
+                    }
+                }
+                MemObjBacking::PciBarMmio { .. } => return Err(HvError::Unsupported),
             }
             offset += chunk as u64;
             dst = &mut dst[chunk..];
@@ -644,32 +744,152 @@ impl Stage2Mmu {
     }
 
     pub fn mem_write(&self, obj: MemObjId, mut offset: u64, mut src: &[u8]) -> HvResult<()> {
-        let inner = self.inner.lock();
-        let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
-            return Err(HvError::InvalidParam);
-        };
-        if matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. }) {
-            return Err(HvError::Unsupported);
+        if src.is_empty() {
+            let inner = self.inner.lock();
+            let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
+                return Err(HvError::InvalidParam);
+            };
+            if matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. }) {
+                return Err(HvError::Unsupported);
+            }
+            if offset > mem_obj.len {
+                return Err(HvError::InvalidParam);
+            }
+            return Ok(());
         }
-        let end = offset
-            .checked_add(src.len() as u64)
-            .ok_or(HvError::InvalidParam)?;
-        if end > mem_obj.len {
-            return Err(HvError::InvalidParam);
-        }
+
         while !src.is_empty() {
             let page_idx = (offset >> 12) as usize;
             let page_off = (offset & 0xfff) as usize;
             let chunk = (4096 - page_off).min(src.len());
-            let phys = self
-                .obj_page_phys(&inner, obj, page_idx)
-                .ok_or(HvError::InvalidParam)?;
-            let dst_ptr = unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) };
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, chunk);
+            let missing_shared = {
+                let inner = self.inner.lock();
+                let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
+                    return Err(HvError::InvalidParam);
+                };
+                if matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. }) {
+                    return Err(HvError::Unsupported);
+                }
+                let end = offset
+                    .checked_add(src.len() as u64)
+                    .ok_or(HvError::InvalidParam)?;
+                if end > mem_obj.len {
+                    return Err(HvError::InvalidParam);
+                }
+                match &mem_obj.backing {
+                    MemObjBacking::SharedArena {
+                        start_page,
+                        num_pages,
+                    } => {
+                        if page_idx >= *num_pages {
+                            return Err(HvError::InvalidParam);
+                        }
+                        let shared_idx = *start_page + page_idx;
+                        if let Some(phys) = self.shared_ram.page_phys_if_present(shared_idx) {
+                            let dst_ptr = unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) };
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, chunk);
+                            }
+                            None
+                        } else {
+                            Some(shared_idx)
+                        }
+                    }
+                    MemObjBacking::KernelOwned { pages } => {
+                        let phys = *pages.get(page_idx).ok_or(HvError::InvalidParam)?;
+                        let dst_ptr = unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) };
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, chunk);
+                        }
+                        None
+                    }
+                    MemObjBacking::PciBarMmio { .. } => return Err(HvError::Unsupported),
+                }
+            };
+
+            if let Some(shared_idx) = missing_shared {
+                let phys = self
+                    .shared_ram
+                    .fault_page_phys(shared_idx)
+                    .ok_or(HvError::NoMemory)?;
+                let dst_ptr = unsafe { airlock_kapi_phys_to_virt(phys).add(page_off) };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, chunk);
+                }
             }
             offset += chunk as u64;
             src = &src[chunk..];
+        }
+        Ok(())
+    }
+
+    fn map_slot_range_in_stage2(
+        &self,
+        inner: &Stage2Inner,
+        slot: &SlotMapping,
+        sub_gpa: u64,
+        sub_end: u64,
+        rollback_on_err: bool,
+    ) -> HvResult<()> {
+        let leaf_flags = self.format.leaf_flags(slot.flags, slot.is_ram);
+        let first_page_idx = ((slot.offset + (sub_gpa - slot.gpa)) >> 12) as usize;
+        let num_pages = ((sub_end - sub_gpa) >> 12) as usize;
+        let l4_phys = inner.l4_phys;
+        let fmt = self.format;
+
+        let mut i = 0usize;
+        while i < num_pages {
+            let cur_gpa = sub_gpa + ((i as u64) << 12);
+            if !rollback_on_err && Self::pte_present(fmt, l4_phys, cur_gpa) {
+                i += 1;
+                continue;
+            }
+            let Some(hpa0) = self.obj_page_phys(inner, slot.obj, first_page_idx + i) else {
+                if rollback_on_err {
+                    Self::unmap_stage2_range(fmt, l4_phys, sub_gpa, (i as u64) << 12);
+                }
+                return Err(HvError::InvalidParam);
+            };
+
+            let mut use_2m = self.allow_2m
+                && slot.is_ram
+                && (cur_gpa & (PAGE_SIZE_2M - 1)) == 0
+                && (hpa0 & (PAGE_SIZE_2M - 1)) == 0
+                && (num_pages - i) >= PTE_COUNT;
+            if use_2m {
+                for k in 1..PTE_COUNT {
+                    if self.obj_page_phys(inner, slot.obj, first_page_idx + i + k)
+                        != Some(hpa0 + ((k as u64) << 12))
+                    {
+                        use_2m = false;
+                        break;
+                    }
+                }
+            }
+
+            if use_2m {
+                match Self::try_map_stage2_2m(fmt, l4_phys, cur_gpa, hpa0, leaf_flags) {
+                    Ok(true) => {
+                        i += PTE_COUNT;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        if rollback_on_err {
+                            Self::unmap_stage2_range(fmt, l4_phys, sub_gpa, (i as u64) << 12);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+
+            if let Err(e) = Self::map_stage2_4k(fmt, l4_phys, cur_gpa, hpa0, leaf_flags) {
+                if rollback_on_err {
+                    Self::unmap_stage2_range(fmt, l4_phys, sub_gpa, (i as u64) << 12);
+                }
+                return Err(e);
+            }
+            i += 1;
         }
         Ok(())
     }
@@ -693,115 +913,110 @@ impl Stage2Mmu {
             return Err(HvError::InvalidParam);
         }
 
-        let mut inner = self.inner.lock();
-        let (shm_off, is_ram) = {
-            let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
-                return Err(HvError::InvalidParam);
-            };
-            let end = offset.checked_add(size).ok_or(HvError::InvalidParam)?;
-            if end > mem_obj.len {
-                return Err(HvError::InvalidParam);
-            }
-            let is_mmio = matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. });
-            let export_shm = if flags.contains(GpaMapFlags::SHM_EXPORT) {
-                mem_obj.shm_offset.map(|base| base + offset)
-            } else {
-                None
-            };
-            (export_shm, !is_mmio && !flags.contains(GpaMapFlags::MEM_DEVICE))
-        };
-        let leaf_flags = self.format.leaf_flags(flags, is_ram);
-
-        for existing in inner.slots.iter().flatten() {
-            let ex_end = existing.gpa + existing.size;
-            if gpa < ex_end && existing.gpa < gpa_end {
-                return Err(HvError::InvalidParam);
-            }
-        }
-        let slot_idx = inner
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(HvError::NoMemory)?;
-
-        let num_pages = (size >> 12) as usize;
-        let first_page_idx = (offset >> 12) as usize;
-        let l4_phys = inner.l4_phys;
         let fmt = self.format;
+        let (slot_idx, shm_off, pending_iommu) = loop {
+            let fault_req: Option<(usize, usize)>;
+            let done_info: Option<(usize, Option<u64>, Option<(alloc::sync::Arc<dyn Stage2IommuOps>, Vec<(u64, u64, u64)>)>)>;
+            {
+                let mut inner = self.inner.lock();
+                let (shm_off, is_ram, is_shared_arena) = {
+                    let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
+                        return Err(HvError::InvalidParam);
+                    };
+                    let end = offset.checked_add(size).ok_or(HvError::InvalidParam)?;
+                    if end > mem_obj.len {
+                        return Err(HvError::InvalidParam);
+                    }
+                    let is_mmio = matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. });
+                    let is_shared = matches!(mem_obj.backing, MemObjBacking::SharedArena { .. });
+                    let export_shm = if flags.contains(GpaMapFlags::SHM_EXPORT) {
+                        mem_obj.shm_offset.map(|base| base + offset)
+                    } else {
+                        None
+                    };
+                    (
+                        export_shm,
+                        !is_mmio && !flags.contains(GpaMapFlags::MEM_DEVICE),
+                        is_shared,
+                    )
+                };
 
-        let mut i = 0usize;
-        while i < num_pages {
-            let cur_gpa = gpa + ((i as u64) << 12);
-            let Some(hpa0) = self.obj_page_phys(&inner, obj, first_page_idx + i) else {
-                Self::unmap_stage2_range(fmt, l4_phys, gpa, (i as u64) << 12);
-                return Err(HvError::InvalidParam);
-            };
-
-            let mut use_2m = self.allow_2m
-                && is_ram
-                && (cur_gpa & (PAGE_SIZE_2M - 1)) == 0
-                && (hpa0 & (PAGE_SIZE_2M - 1)) == 0
-                && (num_pages - i) >= PTE_COUNT;
-            if use_2m {
-                for k in 1..PTE_COUNT {
-                    if self.obj_page_phys(&inner, obj, first_page_idx + i + k)
-                        != Some(hpa0 + ((k as u64) << 12))
-                    {
-                        use_2m = false;
-                        break;
+                for existing in inner.slots.iter().flatten() {
+                    let ex_end = existing.gpa + existing.size;
+                    if gpa < ex_end && existing.gpa < gpa_end {
+                        return Err(HvError::InvalidParam);
                     }
                 }
-            }
+                let slot_idx = inner
+                    .slots
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or(HvError::NoMemory)?;
 
-            if use_2m {
-                match Self::try_map_stage2_2m(fmt, l4_phys, cur_gpa, hpa0, leaf_flags) {
-                    Ok(true) => {
-                        i += PTE_COUNT;
-                        continue;
+                let iommu_attached = inner.iommu_ops.is_some();
+                let missing = if is_ram && iommu_attached && is_shared_arena {
+                    Self::unfaulted_shared_range(&self.shared_ram, &inner, obj, offset, size)?
+                } else {
+                    None
+                };
+
+                if let Some(range) = missing {
+                    fault_req = Some(range);
+                    done_info = None;
+                } else {
+                    let in_shm_slots = shm_off.is_some();
+                    let new_slot = SlotMapping {
+                        gpa,
+                        size,
+                        obj,
+                        offset,
+                        flags,
+                        is_ram,
+                        in_shm_slots,
+                    };
+                    let need_eager = !is_shared_arena || (is_ram && iommu_attached);
+                    if need_eager {
+                        self.map_slot_range_in_stage2(&inner, &new_slot, gpa, gpa_end, true)?;
                     }
-                    Ok(false) => {}
-                    Err(e) => {
-                        Self::unmap_stage2_range(fmt, l4_phys, gpa, (i as u64) << 12);
-                        return Err(e);
-                    }
-                }
-            }
-
-            if let Err(e) = Self::map_stage2_4k(fmt, l4_phys, cur_gpa, hpa0, leaf_flags) {
-                Self::unmap_stage2_range(fmt, l4_phys, gpa, (i as u64) << 12);
-                return Err(e);
-            }
-            i += 1;
-        }
-
-        let pending_iommu = if is_ram {
-            match inner.iommu_ops.clone() {
-                Some(ops) => {
-                    match self.collect_iommu_runs(&inner, gpa, size, obj, offset) {
-                        Ok(runs) => Some((ops, runs)),
-                        Err(e) => {
-                            Self::unmap_stage2_range(fmt, l4_phys, gpa, size);
-                            return Err(e);
+                    let pending_iommu = if is_ram {
+                        match inner.iommu_ops.clone() {
+                            Some(ops) => {
+                                match self.collect_iommu_runs(&inner, gpa, size, obj, offset) {
+                                    Ok(runs) => Some((ops, runs)),
+                                    Err(e) => {
+                                        if need_eager {
+                                            Self::unmap_stage2_range(
+                                                fmt,
+                                                inner.l4_phys,
+                                                gpa,
+                                                size,
+                                            );
+                                        }
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                            None => None,
                         }
-                    }
+                    } else {
+                        None
+                    };
+                    inner.slots[slot_idx] = Some(new_slot);
+                    fault_req = None;
+                    done_info = Some((slot_idx, shm_off, pending_iommu));
                 }
-                None => None,
             }
-        } else {
-            None
-        };
 
-        let in_shm_slots = shm_off.is_some();
-        inner.slots[slot_idx] = Some(SlotMapping {
-            gpa,
-            size,
-            obj,
-            offset,
-            flags,
-            is_ram,
-            in_shm_slots,
-        });
-        drop(inner);
+            if let Some((s, cnt)) = fault_req {
+                self.shared_ram
+                    .fault_range(s, cnt)
+                    .map_err(|_| HvError::NoMemory)?;
+                continue;
+            }
+            if let Some(res) = done_info {
+                break res;
+            }
+        };
 
         if let Some((ops, runs)) = pending_iommu {
             let iommu_prot = gpa_flags_to_iommu_prot(flags);
@@ -884,6 +1099,156 @@ impl Stage2Mmu {
         Ok(())
     }
 
+    fn pte_present(fmt: Stage2Format, l4_phys: u64, gpa: u64) -> bool {
+        let ps_bit = fmt.ps_bit();
+        let l4 = unsafe { NptTable::from_phys(l4_phys) };
+        let e4 = l4.entries[((gpa >> 39) & 0x1ff) as usize];
+        if !fmt.is_present(e4) {
+            return false;
+        }
+        let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
+        let e3 = l3.entries[((gpa >> 30) & 0x1ff) as usize];
+        if !fmt.is_present(e3) {
+            return false;
+        }
+        let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
+        let e2 = l2.entries[((gpa >> 21) & 0x1ff) as usize];
+        if !fmt.is_present(e2) {
+            return false;
+        }
+        if (e2 & ps_bit) != 0 {
+            return true;
+        }
+        let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
+        let e1 = l1.entries[((gpa >> 12) & 0x1ff) as usize];
+        fmt.is_present(e1)
+    }
+
+    fn pte_satisfies(fmt: Stage2Format, l4_phys: u64, gpa: u64, require_write: bool) -> bool {
+        let ps_bit = fmt.ps_bit();
+        let l4 = unsafe { NptTable::from_phys(l4_phys) };
+        let e4 = l4.entries[((gpa >> 39) & 0x1ff) as usize];
+        if !fmt.is_present(e4) {
+            return false;
+        }
+        let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
+        let e3 = l3.entries[((gpa >> 30) & 0x1ff) as usize];
+        if !fmt.is_present(e3) {
+            return false;
+        }
+        let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
+        let e2 = l2.entries[((gpa >> 21) & 0x1ff) as usize];
+        if !fmt.is_present(e2) {
+            return false;
+        }
+        if (e2 & ps_bit) != 0 {
+            return !require_write || fmt.is_writable(e2);
+        }
+        let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
+        let e1 = l1.entries[((gpa >> 12) & 0x1ff) as usize];
+        fmt.is_present(e1) && (!require_write || fmt.is_writable(e1))
+    }
+
+    /// Services a Stage-2 demand fault on `gpa`.
+    /// Returns `Ok(true)` if handled inside guest RAM/BAR slots, `Ok(false)` for MMIO/RO fault.
+    pub fn handle_page_fault(&self, gpa: u64, is_write: bool) -> HvResult<bool> {
+        let page_gpa = gpa & !0xfff;
+        let missing_shared_idx = {
+            let inner = self.inner.lock();
+            let Some(slot) = inner
+                .slots
+                .iter()
+                .flatten()
+                .find(|s| page_gpa >= s.gpa && page_gpa < s.gpa + s.size)
+                .copied()
+            else {
+                return Ok(false);
+            };
+            if is_write && !slot.flags.contains(GpaMapFlags::WRITE) {
+                return Ok(false);
+            }
+            if Self::pte_satisfies(self.format, inner.l4_phys, page_gpa, is_write) {
+                return Ok(true);
+            }
+            let page_in_obj = ((slot.offset + (page_gpa - slot.gpa)) >> 12) as usize;
+            let Some(mem_obj) = inner.objs.get(slot.obj as usize).and_then(Option::as_ref) else {
+                return Ok(false);
+            };
+            let leaf_flags = self.format.leaf_flags(slot.flags, slot.is_ram);
+            match &mem_obj.backing {
+                MemObjBacking::SharedArena {
+                    start_page,
+                    num_pages,
+                } => {
+                    if page_in_obj >= *num_pages {
+                        return Err(HvError::InvalidParam);
+                    }
+                    let shared_idx = *start_page + page_in_obj;
+                    if let Some(hpa) = self.shared_ram.page_phys_if_present(shared_idx) {
+                        Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+                        return Ok(true);
+                    }
+                    shared_idx
+                }
+                MemObjBacking::KernelOwned { pages } => {
+                    let hpa = *pages.get(page_in_obj).ok_or(HvError::InvalidParam)?;
+                    Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+                    return Ok(true);
+                }
+                MemObjBacking::PciBarMmio {
+                    phys_base,
+                    num_pages,
+                } => {
+                    if page_in_obj >= *num_pages {
+                        return Err(HvError::InvalidParam);
+                    }
+                    let hpa = *phys_base + ((page_in_obj as u64) << 12);
+                    Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+                    return Ok(true);
+                }
+            }
+        };
+
+        let _hpa = self
+            .shared_ram
+            .fault_page_phys(missing_shared_idx)
+            .ok_or(HvError::NoMemory)?;
+
+        let inner = self.inner.lock();
+        let Some(slot) = inner
+            .slots
+            .iter()
+            .flatten()
+            .find(|s| page_gpa >= s.gpa && page_gpa < s.gpa + s.size)
+            .copied()
+        else {
+            return Ok(false);
+        };
+        if is_write && !slot.flags.contains(GpaMapFlags::WRITE) {
+            return Ok(false);
+        }
+        if Self::pte_satisfies(self.format, inner.l4_phys, page_gpa, is_write) {
+            return Ok(true);
+        }
+        let page_in_obj = ((slot.offset + (page_gpa - slot.gpa)) >> 12) as usize;
+        let Some(hpa) = self.obj_page_phys(&inner, slot.obj, page_in_obj) else {
+            return Ok(false);
+        };
+        let leaf_flags = self.format.leaf_flags(slot.flags, slot.is_ram);
+        Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+        Ok(true)
+    }
+
+    pub fn ensure_gpa_hpa(&self, gpa: u64, write: bool) -> Option<u64> {
+        if let Some(hpa) = self.gpa_to_hpa(gpa, write) {
+            return Some(hpa);
+        }
+        if matches!(self.handle_page_fault(gpa, write), Ok(true)) {
+            return self.gpa_to_hpa(gpa, write);
+        }
+        None
+    }
+
     /// Translates `gpa` through Stage-2 (NPT or EPT) to a host physical address (`hpa`).
     pub fn gpa_to_hpa(&self, gpa: u64, require_write: bool) -> Option<u64> {
         let fmt = self.format;
@@ -934,49 +1299,96 @@ impl Stage2Mmu {
         let fmt = self.format;
         let ps_bit = fmt.ps_bit();
         let end = gpa.checked_add(size).ok_or(HvError::InvalidParam)?;
-        let inner = self.inner.lock();
-        let l4 = unsafe { NptTable::from_phys(inner.l4_phys) };
-        let mut out: Vec<(u64, u64)> = Vec::new();
-        let mut cur = gpa;
-        while cur < end {
-            let e4 = l4.entries[((cur >> 39) & 0x1ff) as usize];
-            if !fmt.is_present(e4) {
-                return Err(HvError::InvalidParam);
-            }
-            let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
-            let e3 = l3.entries[((cur >> 30) & 0x1ff) as usize];
-            if !fmt.is_present(e3) {
-                return Err(HvError::InvalidParam);
-            }
-            let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
-            let e2 = l2.entries[((cur >> 21) & 0x1ff) as usize];
-            if !fmt.is_present(e2) {
-                return Err(HvError::InvalidParam);
-            }
-            let (hpa, step) = if (e2 & ps_bit) != 0 {
-                if require_write && !fmt.is_writable(e2) {
-                    return Err(HvError::InvalidParam);
+
+        loop {
+            let fault_targets: Vec<(usize, usize)> = {
+                let inner = self.inner.lock();
+                let mut to_fault = Vec::new();
+                let mut segs: Vec<(SlotMapping, u64, u64)> = Vec::new();
+                let mut cur = gpa;
+                while cur < end {
+                    let Some(slot) = inner
+                        .slots
+                        .iter()
+                        .flatten()
+                        .find(|s| cur >= s.gpa && cur < s.gpa + s.size)
+                        .copied()
+                    else {
+                        return Err(HvError::InvalidParam);
+                    };
+                    if require_write && !slot.flags.contains(GpaMapFlags::WRITE) {
+                        return Err(HvError::InvalidParam);
+                    }
+                    let seg_end = end.min(slot.gpa + slot.size);
+                    if let Some(range) = Self::unfaulted_shared_range(
+                        &self.shared_ram,
+                        &inner,
+                        slot.obj,
+                        slot.offset + (cur - slot.gpa),
+                        seg_end - cur,
+                    )? {
+                        to_fault.push(range);
+                    }
+                    segs.push((slot, cur, seg_end));
+                    cur = seg_end;
                 }
-                let off_2m = cur & (PAGE_SIZE_2M - 1);
-                let chunk = (PAGE_SIZE_2M - off_2m).min(end - cur);
-                ((e2 & ADDR_MASK_2M) | off_2m, chunk)
-            } else {
-                let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
-                let e1 = l1.entries[((cur >> 12) & 0x1ff) as usize];
-                if !fmt.is_present(e1) || (require_write && !fmt.is_writable(e1)) {
-                    return Err(HvError::InvalidParam);
+
+                if to_fault.is_empty() {
+                    for (slot, seg_start, seg_end) in segs {
+                        self.map_slot_range_in_stage2(&inner, &slot, seg_start, seg_end, false)?;
+                    }
+                    let l4 = unsafe { NptTable::from_phys(inner.l4_phys) };
+                    let mut out: Vec<(u64, u64)> = Vec::new();
+                    let mut walk = gpa;
+                    while walk < end {
+                        let e4 = l4.entries[((walk >> 39) & 0x1ff) as usize];
+                        if !fmt.is_present(e4) {
+                            return Err(HvError::InvalidParam);
+                        }
+                        let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
+                        let e3 = l3.entries[((walk >> 30) & 0x1ff) as usize];
+                        if !fmt.is_present(e3) {
+                            return Err(HvError::InvalidParam);
+                        }
+                        let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
+                        let e2 = l2.entries[((walk >> 21) & 0x1ff) as usize];
+                        if !fmt.is_present(e2) {
+                            return Err(HvError::InvalidParam);
+                        }
+                        let (hpa, step) = if (e2 & ps_bit) != 0 {
+                            if require_write && !fmt.is_writable(e2) {
+                                return Err(HvError::InvalidParam);
+                            }
+                            let off_2m = walk & (PAGE_SIZE_2M - 1);
+                            let chunk = (PAGE_SIZE_2M - off_2m).min(end - walk);
+                            ((e2 & ADDR_MASK_2M) | off_2m, chunk)
+                        } else {
+                            let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
+                            let e1 = l1.entries[((walk >> 12) & 0x1ff) as usize];
+                            if !fmt.is_present(e1) || (require_write && !fmt.is_writable(e1)) {
+                                return Err(HvError::InvalidParam);
+                            }
+                            (e1 & ADDR_MASK, PAGE_SIZE_4K)
+                        };
+                        match out.last_mut() {
+                            Some((last_hpa, last_len)) if *last_hpa + *last_len == hpa => {
+                                *last_len += step;
+                            }
+                            _ => out.push((hpa, step)),
+                        }
+                        walk += step;
+                    }
+                    return Ok(out);
                 }
-                (e1 & ADDR_MASK, PAGE_SIZE_4K)
+                to_fault
             };
-            match out.last_mut() {
-                Some((last_hpa, last_len)) if *last_hpa + *last_len == hpa => {
-                    *last_len += step;
-                }
-                _ => out.push((hpa, step)),
+
+            for (s, cnt) in fault_targets {
+                self.shared_ram
+                    .fault_range(s, cnt)
+                    .map_err(|_| HvError::NoMemory)?;
             }
-            cur += step;
         }
-        Ok(out)
     }
 
     fn try_map_stage2_2m(

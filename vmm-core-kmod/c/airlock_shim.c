@@ -28,16 +28,20 @@
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
+#include <linux/mmap_lock.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pagemap.h>
 #include <linux/pci.h>
 #include <linux/percpu.h>
 #include <linux/poll.h>
 #include <linux/preempt.h>
 #include <linux/reboot.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
@@ -1420,17 +1424,24 @@ void airlock_kapi_exec_free(struct airlock_exec_buf *buf)
  * Kernel CET IBT (`MSR_IA32_S_CET`) Guard Around Cranelift `.cwasm` Calls
  * ========================================================================= */
 
+#ifdef CONFIG_X86_KERNEL_IBT
+static DEFINE_PER_CPU(u64, airlock_wasm_cet_state);
+#endif
+
 u64 airlock_kapi_wasm_call_enter(void)
 {
 #ifdef CONFIG_X86_KERNEL_IBT
     if (cpu_feature_enabled(X86_FEATURE_IBT)) {
         u64 cet = 0;
+        u64 state;
 
         preempt_disable();
         rdmsrq(MSR_IA32_S_CET, cet);
         if (cet & CET_ENDBR_EN)
             wrmsrq(MSR_IA32_S_CET, cet & ~CET_ENDBR_EN);
-        return cet | (1ULL << 63);
+        state = cet | (1ULL << 63);
+        this_cpu_write(airlock_wasm_cet_state, state);
+        return state;
     }
 #endif
     return 0;
@@ -1442,6 +1453,7 @@ void airlock_kapi_wasm_call_exit(u64 saved_cet)
     if (saved_cet & (1ULL << 63)) {
         u64 orig = saved_cet & ~(1ULL << 63);
 
+        this_cpu_write(airlock_wasm_cet_state, 0);
         if (orig & CET_ENDBR_EN)
             wrmsrq(MSR_IA32_S_CET, orig);
         preempt_enable();
@@ -1451,15 +1463,46 @@ void airlock_kapi_wasm_call_exit(u64 saved_cet)
 #endif
 }
 
+static u64 airlock_wasm_sleep_begin(void)
+{
+#ifdef CONFIG_X86_KERNEL_IBT
+    if (cpu_feature_enabled(X86_FEATURE_IBT) && !in_interrupt()) {
+        u64 saved = this_cpu_read(airlock_wasm_cet_state);
+
+        if (saved & (1ULL << 63)) {
+            airlock_kapi_wasm_call_exit(saved);
+            return saved;
+        }
+    }
+#endif
+    return 0;
+}
+
+static void airlock_wasm_sleep_end(u64 saved)
+{
+#ifdef CONFIG_X86_KERNEL_IBT
+    if (saved & (1ULL << 63))
+        (void)airlock_kapi_wasm_call_enter();
+#else
+    (void)saved;
+#endif
+}
+
 /* =========================================================================
- * Pinned User Memory (`pin_user_pages_fast`)
+ * Pinned & Lazy Demand-Paged User Memory
  * ========================================================================= */
 
 struct airlock_pinned_mem {
     struct page **pages;
     unsigned long nr_pages;
     bool writable;
+    bool lazy;
     void *kva;
+    u64 uaddr;
+    struct mutex fault_lock;
+    struct file *shmem_file;
+    pgoff_t shmem_base_pgoff;
+    struct mm_struct *mm;
 };
 
 int airlock_kapi_pin_user_mem(u64 uaddr, u64 byte_len, bool writable, bool map_kva,
@@ -1516,6 +1559,80 @@ int airlock_kapi_pin_user_mem(u64 uaddr, u64 byte_len, bool writable, bool map_k
     return 0;
 }
 
+int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
+                               struct airlock_pinned_mem **out_mem)
+{
+    struct airlock_pinned_mem *mem;
+    struct vm_area_struct *vma;
+    unsigned long nr_pages;
+    unsigned long end;
+    bool have_shmem = false;
+
+    if (!out_mem || (uaddr & ~PAGE_MASK) || !byte_len || !current->mm)
+        return -EINVAL;
+    if (byte_len > U64_MAX - (PAGE_SIZE - 1))
+        return -EINVAL;
+
+    nr_pages = PAGE_ALIGN(byte_len) >> PAGE_SHIFT;
+    if (uaddr > (u64)ULONG_MAX || (nr_pages << PAGE_SHIFT) > (u64)ULONG_MAX - (unsigned long)uaddr)
+        return -EINVAL;
+    end = (unsigned long)uaddr + (nr_pages << PAGE_SHIFT);
+
+    mem = kzalloc(sizeof(*mem), GFP_KERNEL);
+    if (!mem)
+        return -ENOMEM;
+
+    mem->pages = kvcalloc(nr_pages, sizeof(struct page *), GFP_KERNEL);
+    if (!mem->pages) {
+        kfree(mem);
+        return -ENOMEM;
+    }
+
+    mem->nr_pages = nr_pages;
+    mem->writable = writable;
+    mem->lazy = true;
+    mem->uaddr = uaddr;
+    mutex_init(&mem->fault_lock);
+
+    mmap_read_lock(current->mm);
+    vma = find_vma(current->mm, (unsigned long)uaddr);
+    if (!vma || vma->vm_start > (unsigned long)uaddr) {
+        mmap_read_unlock(current->mm);
+        mutex_destroy(&mem->fault_lock);
+        kvfree(mem->pages);
+        kfree(mem);
+        return -EFAULT;
+    }
+
+    if (vma->vm_end >= end && vma->vm_file && (vma->vm_flags & VM_SHARED) &&
+        shmem_mapping(vma->vm_file->f_mapping) &&
+        (!writable || (vma->vm_flags & VM_WRITE))) {
+        pgoff_t base_pgoff = vma->vm_pgoff +
+                             (((unsigned long)uaddr - vma->vm_start) >> PAGE_SHIFT);
+        loff_t req_end = ((loff_t)base_pgoff + (loff_t)nr_pages) << PAGE_SHIFT;
+
+        if (i_size_read(file_inode(vma->vm_file)) >= req_end) {
+            mem->shmem_file = get_file(vma->vm_file);
+            mem->shmem_base_pgoff = base_pgoff;
+            have_shmem = true;
+        }
+    }
+    mmap_read_unlock(current->mm);
+
+    if (!have_shmem) {
+        mem->mm = get_task_mm(current);
+        if (!mem->mm) {
+            mutex_destroy(&mem->fault_lock);
+            kvfree(mem->pages);
+            kfree(mem);
+            return -EINVAL;
+        }
+    }
+
+    *out_mem = mem;
+    return 0;
+}
+
 u64 airlock_kapi_pinned_num_pages(const struct airlock_pinned_mem *mem)
 {
     return mem ? (u64)mem->nr_pages : 0;
@@ -1523,9 +1640,100 @@ u64 airlock_kapi_pinned_num_pages(const struct airlock_pinned_mem *mem)
 
 u64 airlock_kapi_pinned_page_phys(const struct airlock_pinned_mem *mem, u64 page_idx)
 {
+    struct page *p;
+
     if (!mem || page_idx >= mem->nr_pages)
         return 0;
-    return page_to_phys(mem->pages[page_idx]);
+    p = smp_load_acquire(&mem->pages[page_idx]);
+    return p ? page_to_phys(p) : 0;
+}
+
+static struct page *airlock_fault_one_page_locked(struct airlock_pinned_mem *mem, u64 page_idx)
+{
+    struct page *p = mem->pages[page_idx];
+
+    if (likely(p))
+        return p;
+
+    if (mem->shmem_file) {
+        struct address_space *mapping = mem->shmem_file->f_mapping;
+
+        p = shmem_read_mapping_page_gfp(mapping,
+                                        mem->shmem_base_pgoff + page_idx,
+                                        mapping_gfp_mask(mapping));
+        if (IS_ERR(p))
+            return NULL;
+    } else {
+        int locked = 1;
+        long ret;
+
+        mmap_read_lock(mem->mm);
+        ret = pin_user_pages_remote(mem->mm,
+                                    (unsigned long)mem->uaddr + (page_idx << PAGE_SHIFT),
+                                    1,
+                                    FOLL_LONGTERM | (mem->writable ? FOLL_WRITE : 0),
+                                    &p, &locked);
+        if (locked)
+            mmap_read_unlock(mem->mm);
+        if (ret != 1)
+            return NULL;
+    }
+
+    smp_store_release(&mem->pages[page_idx], p);
+    return p;
+}
+
+u64 airlock_kapi_fault_page_phys(struct airlock_pinned_mem *mem, u64 page_idx)
+{
+    struct page *p;
+    u64 wasm_saved;
+
+    if (!mem || page_idx >= mem->nr_pages)
+        return 0;
+
+    p = smp_load_acquire(&mem->pages[page_idx]);
+    if (likely(p))
+        return page_to_phys(p);
+    if (!mem->lazy)
+        return 0;
+
+    wasm_saved = airlock_wasm_sleep_begin();
+    mutex_lock(&mem->fault_lock);
+    p = airlock_fault_one_page_locked(mem, page_idx);
+    mutex_unlock(&mem->fault_lock);
+    airlock_wasm_sleep_end(wasm_saved);
+
+    return p ? page_to_phys(p) : 0;
+}
+
+int airlock_kapi_fault_range(struct airlock_pinned_mem *mem, u64 start_page, u64 nr_pages)
+{
+    u64 i, wasm_saved;
+    int ret = 0;
+
+    if (!mem)
+        return -EINVAL;
+    if (start_page > mem->nr_pages || nr_pages > mem->nr_pages - start_page)
+        return -EINVAL;
+    if (!mem->lazy || !nr_pages)
+        return 0;
+
+    wasm_saved = airlock_wasm_sleep_begin();
+    mutex_lock(&mem->fault_lock);
+    for (i = 0; i < nr_pages; i++) {
+        u64 idx = start_page + i;
+
+        if (!smp_load_acquire(&mem->pages[idx]) &&
+            !airlock_fault_one_page_locked(mem, idx)) {
+            ret = -EFAULT;
+            break;
+        }
+        if ((i & 1023ULL) == 1023ULL)
+            cond_resched();
+    }
+    mutex_unlock(&mem->fault_lock);
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offset,
@@ -1542,10 +1750,14 @@ int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offs
 
     while (len > 0) {
         u64 pg = offset >> PAGE_SHIFT;
+        struct page *p = smp_load_acquire(&mem->pages[pg]);
         size_t pg_off = (size_t)(offset & ~PAGE_MASK);
         size_t chunk = min_t(size_t, len, PAGE_SIZE - pg_off);
-        const u8 *src = (const u8 *)page_address(mem->pages[pg]) + pg_off;
+        const u8 *src;
 
+        if (!p)
+            return -EFAULT;
+        src = (const u8 *)page_address(p) + pg_off;
         memcpy(out, src, chunk);
         out += chunk;
         offset += chunk;
@@ -1556,11 +1768,43 @@ int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offs
 
 void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem)
 {
+    unsigned long i;
+
     if (!mem)
         return;
     if (mem->kva)
         vunmap(mem->kva);
-    unpin_user_pages_dirty_lock(mem->pages, mem->nr_pages, mem->writable);
+    if (mem->lazy) {
+        if (mem->shmem_file) {
+            for (i = 0; i < mem->nr_pages; i++) {
+                struct page *p = mem->pages[i];
+
+                if (!p)
+                    continue;
+                if (mem->writable)
+                    set_page_dirty_lock(p);
+                put_page(p);
+                if ((i & 4095UL) == 4095UL)
+                    cond_resched();
+            }
+            fput(mem->shmem_file);
+        } else {
+            for (i = 0; i < mem->nr_pages; i++) {
+                struct page *p = mem->pages[i];
+
+                if (!p)
+                    continue;
+                unpin_user_pages_dirty_lock(&p, 1, mem->writable);
+                if ((i & 4095UL) == 4095UL)
+                    cond_resched();
+            }
+            if (mem->mm)
+                mmput(mem->mm);
+        }
+        mutex_destroy(&mem->fault_lock);
+    } else {
+        unpin_user_pages_dirty_lock(mem->pages, mem->nr_pages, mem->writable);
+    }
     kvfree(mem->pages);
     kfree(mem);
 }

@@ -181,12 +181,16 @@ void airlock_kapi_exec_free(struct airlock_exec_buf *buf);
 u64 airlock_kapi_wasm_call_enter(void);
 void airlock_kapi_wasm_call_exit(u64 saved_state);
 
-/* Pinned user memory (`BridgeShm`, Guest RAM, Boot Payload) */
+/* Pinned / lazy-faulted user memory (`BridgeShm`, Guest RAM, Boot Payload) */
 struct airlock_pinned_mem;
 int airlock_kapi_pin_user_mem(u64 uaddr, u64 byte_len, bool writable, bool map_kva,
                               struct airlock_pinned_mem **out_mem, void **out_kva);
+int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
+                               struct airlock_pinned_mem **out_mem);
 u64 airlock_kapi_pinned_num_pages(const struct airlock_pinned_mem *mem);
 u64 airlock_kapi_pinned_page_phys(const struct airlock_pinned_mem *mem, u64 page_idx);
+u64 airlock_kapi_fault_page_phys(struct airlock_pinned_mem *mem, u64 page_idx);
+int airlock_kapi_fault_range(struct airlock_pinned_mem *mem, u64 start_page, u64 nr_pages);
 int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offset,
                                   void *dst, size_t len);
 void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem);

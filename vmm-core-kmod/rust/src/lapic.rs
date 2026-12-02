@@ -929,7 +929,7 @@ fn translate_guest_gva(stage2: &Stage2Mmu, comm: &VcpuCommPage, gva: u64) -> HvR
         return Ok(gva & 0xffff_ffff);
     }
     let read_u64 = |gpa: u64| -> HvResult<u64> {
-        let hpa = stage2.gpa_to_hpa(gpa, false).ok_or(HvError::HardwareFault)?;
+        let hpa = stage2.ensure_gpa_hpa(gpa, false).ok_or(HvError::HardwareFault)?;
         Ok(unsafe { read_guest_phys_u64(hpa) })
     };
     if (x86.efer & (1 << 10)) != 0 {
@@ -976,7 +976,7 @@ fn fetch_guest_insn_bytes(
 ) -> HvResult<usize> {
     let first = (0x1000 - ((rip_gva & 0xfff) as usize)).min(15);
     let gpa0 = translate_guest_gva(stage2, comm, rip_gva)?;
-    let hpa0 = stage2.gpa_to_hpa(gpa0, false).ok_or(HvError::HardwareFault)?;
+    let hpa0 = stage2.ensure_gpa_hpa(gpa0, false).ok_or(HvError::HardwareFault)?;
     unsafe {
         let base0 = airlock_kapi_phys_to_virt(hpa0 & !0xfff);
         core::ptr::copy_nonoverlapping(
@@ -987,7 +987,7 @@ fn fetch_guest_insn_bytes(
     }
     if first < 15 {
         if let Ok(gpa1) = translate_guest_gva(stage2, comm, rip_gva.wrapping_add(first as u64)) {
-            if let Some(hpa1) = stage2.gpa_to_hpa(gpa1, false) {
+            if let Some(hpa1) = stage2.ensure_gpa_hpa(gpa1, false) {
                 unsafe {
                     let base1 = airlock_kapi_phys_to_virt(hpa1 & !0xfff);
                     core::ptr::copy_nonoverlapping(
