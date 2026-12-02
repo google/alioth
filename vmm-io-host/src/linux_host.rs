@@ -540,7 +540,7 @@ impl VmmHostIo for LinuxIoHost {
         boot_cfg: &IoBootConfig,
         virtio_devs: &[VirtioDeviceSpec],
     ) -> io::Result<()> {
-        let arena_size = (boot_cfg.mem_size + (64 << 20)).next_multiple_of(4096);
+        let arena_size = boot_cfg.mem_size.max(4 << 20).next_multiple_of(4096);
         if unsafe { ftruncate(self.ram_fd, arena_size as libc::off_t) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -549,7 +549,7 @@ impl VmmHostIo for LinuxIoHost {
                 null_mut(),
                 arena_size,
                 PROT_READ | PROT_WRITE,
-                MAP_SHARED | MAP_POPULATE,
+                MAP_SHARED,
                 self.ram_fd,
                 0,
             )
