@@ -250,7 +250,8 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
 if [ "$MODE" = "airlock" ]; then
-    MODE_INIT_PREP='insmod /opt/many/airlock.ko'
+    MODE_INIT_PREP='[ -w /sys/kernel/mm/transparent_hugepage/shmem_enabled ] && echo within_size > /sys/kernel/mm/transparent_hugepage/shmem_enabled || true
+insmod /opt/many/airlock.ko'
     MODE_LAUNCH_ONE='cat > "/tmp/vm${i}.toml" <<TOML
 log_file = "/tmp/vmm-l2-${i}.log"
 log_level = "warn"
@@ -453,6 +454,13 @@ done
 awk '/^(MemTotal|MemAvailable|AnonPages|Shmem|Slab|SUnreclaim|PageTables):/ {
     k = \$1; sub(":", "", k); out = out " " k "=" \$2 "kB"
 } END { print "L1_MEMINFO" out }' /proc/meminfo
+
+if [ -r /sys/module/airlock/parameters/stage2_faults_2m ]; then
+    f2m=\$(cat /sys/module/airlock/parameters/stage2_faults_2m 2>/dev/null || echo "?")
+    f4k=\$(cat /sys/module/airlock/parameters/stage2_faults_4k 2>/dev/null || echo "?")
+    shm_en=\$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null | tr -d '\n' || echo "?")
+    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k shmem_enabled=\$shm_en"
+fi
 
 echo "MANY_VMS_ALL_ALIVE mode=\$MODE count=\$NUM_VMS vcpus=\$L2_VCPUS ram=\$L2_RAM"
 
@@ -693,6 +701,7 @@ line_buf = b""
 markers = {
     "l1_ready": None,
     "l1_meminfo": None,
+    "l1_airlock_stats": None,
     "all_alive": None,
     "clean_shutdown": None,
 }
@@ -707,6 +716,7 @@ PROGRESS_PREFIXES = (
     "L1_READY ",
     "WAVE_READY ",
     "L1_MEMINFO ",
+    "L1_AIRLOCK_STATS ",
     "MANY_VMS_ALL_ALIVE ",
     "MANY_VMS_CLEAN_SHUTDOWN ",
     "L1_ABORT ",
@@ -733,6 +743,8 @@ def handle_line(raw_line):
         markers["l1_ready"] = text
     elif text.startswith("L1_MEMINFO "):
         markers["l1_meminfo"] = text
+    elif text.startswith("L1_AIRLOCK_STATS "):
+        markers["l1_airlock_stats"] = text
     elif text.startswith("MANY_VMS_ALL_ALIVE ") and t_all_alive is None:
         t_all_alive = time.monotonic()
         cpu_cum_until_alive_s = read_proc_cpu_seconds(proc.pid)
@@ -896,6 +908,8 @@ try:
     print(f"Host CHV Threads : med={mem_stats['Threads']['median']}  max={mem_stats['Threads']['max']}")
     if markers["l1_meminfo"]:
         print(f"{markers['l1_meminfo']}")
+    if markers["l1_airlock_stats"]:
+        print(f"{markers['l1_airlock_stats']}")
     print(f"Serial log       : {serial_log_path}")
     print(f"Results JSON     : {results_json_path}")
 except Exception:
