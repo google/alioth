@@ -14,12 +14,20 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::sync::Arc;
 
 use assert_matches::assert_matches;
+use libc::{PROT_READ, PROT_WRITE};
+use parking_lot::Mutex;
 use rstest::rstest;
 use tempfile::TempDir;
 
-use crate::device::fw_cfg::FwCfgContent;
+use crate::arch::layout::{PORT_FW_CFG_DMA_HI, PORT_FW_CFG_DMA_LO, PORT_FW_CFG_SELECTOR};
+use crate::device::fw_cfg::{
+    FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FwCfg, FwCfgContent, FwCfgDmaAccess, FwCfgItem,
+};
+use crate::mem::emulated::Mmio;
+use crate::mem::mapped::{ArcMemPages, RamBus};
 
 fn create_file_with_content(content: &str) -> io::Result<File> {
     let tmp_dir = TempDir::new()?;
@@ -125,4 +133,66 @@ fn test_fw_cfg_content_access_advances_offset_and_eof() {
 
     let mut eof = [0xffu8; 4];
     assert_eq!(access.read(&mut eof).unwrap(), 0);
+}
+
+fn create_test_ram_bus() -> Arc<RamBus> {
+    const PAGE_SIZE: usize = 0x1000;
+    let bus = Arc::new(RamBus::new());
+    let prot = PROT_READ | PROT_WRITE;
+    let low_mem = ArcMemPages::from_anonymous(PAGE_SIZE, Some(prot), None).unwrap();
+    let high_mem = ArcMemPages::from_anonymous(PAGE_SIZE, Some(prot), None).unwrap();
+    bus.update(|ram| ram.add(0x1000, low_mem)).unwrap();
+    bus.update(|ram| ram.add(0x2_0000_0000, high_mem)).unwrap();
+    bus
+}
+
+fn run_dma(dev: &Mutex<FwCfg>, bus: &RamBus, dma_gpa: u64, access: &FwCfgDmaAccess) -> u32 {
+    bus.write_t(dma_gpa, access).unwrap();
+    let dma_hi_off = (PORT_FW_CFG_DMA_HI - PORT_FW_CFG_SELECTOR) as u64;
+    let dma_lo_off = (PORT_FW_CFG_DMA_LO - PORT_FW_CFG_SELECTOR) as u64;
+    let hi = (dma_gpa >> 32) as u32;
+    let lo = (dma_gpa & 0xffff_ffff) as u32;
+    if hi != 0 {
+        dev.write(dma_hi_off, 4, hi.to_be() as u64).unwrap();
+    }
+    dev.write(dma_lo_off, 4, lo.to_be() as u64).unwrap();
+    let resp: FwCfgDmaAccess = bus.read_t(dma_gpa).unwrap();
+    resp.control.into()
+}
+
+#[test]
+fn test_fw_cfg_dma_read_zero_fills_past_eof() {
+    let bus = create_test_ram_bus();
+    let item = FwCfgItem {
+        name: "test/short".to_owned(),
+        content: FwCfgContent::Slice(b"hi"),
+    };
+    let dev = Mutex::new(FwCfg::new(bus.clone(), vec![item]).unwrap());
+    let dma_gpa = 0x1000;
+    let buf_gpa = 0x1100;
+
+    // Unset known item (empty slice): destination buffer must be zero-filled.
+    bus.write_t(buf_gpa, &0xdead_beef_u32).unwrap();
+    dev.write(0, 2, FW_CFG_INITRD_SIZE as u64).unwrap();
+    let access = FwCfgDmaAccess {
+        control: (1u32 << 1).into(), // READ
+        length: 4u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &access), 0);
+    assert_eq!(bus.read_t::<u32>(buf_gpa).unwrap(), 0);
+
+    // Partial read past EOF: copies item bytes and zero-fills remainder.
+    bus.write_t(buf_gpa, &[0xaa_u8; 6]).unwrap();
+    dev.write(0, 2, FW_CFG_FILE_FIRST as u64).unwrap();
+    let access = FwCfgDmaAccess {
+        control: (1u32 << 1).into(), // READ
+        length: 6u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &access), 0);
+    assert_eq!(
+        bus.read_t::<[u8; 6]>(buf_gpa).unwrap(),
+        [b'h', b'i', 0, 0, 0, 0]
+    );
 }
