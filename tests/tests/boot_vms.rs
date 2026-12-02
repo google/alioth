@@ -16,20 +16,23 @@ use std::time::Duration;
 
 use vmm_tests::{
     L0Engine, TempTestDir, VmmMode, acquire_linux_lock, acquire_motor_os_lock,
-    boot_airlock_linux_alpine, boot_airlock_linux_alpine_with_l0, boot_airlock_linux_initrd,
+    boot_airlock_linux_alpine, boot_airlock_linux_alpine_with_l0,
+    boot_airlock_linux_concurrent_passthrough_and_initrd_with_l0, boot_airlock_linux_initrd,
     boot_airlock_linux_initrd_with_l0, boot_airlock_linux_motor_os,
     boot_airlock_linux_motor_os_with_l0, boot_airlock_linux_passthrough_all_alpine,
     boot_airlock_linux_passthrough_all_alpine_with_l0,
     boot_airlock_linux_passthrough_all_motor_os,
     boot_airlock_linux_passthrough_all_motor_os_with_l0, boot_airlock_linux_passthrough_net,
     boot_airlock_linux_passthrough_net_with_l0, boot_airlock_linux_test_guest,
-    boot_airlock_linux_test_guest_with_l0, boot_and_shutdown, boot_chv_until_autonomous_exit,
-    boot_nested_full_alpine, boot_nested_full_alpine_with_l0, boot_nested_full_motor_os,
-    boot_nested_full_motor_os_with_l0, boot_nested_linux_initrd, boot_nested_linux_initrd_with_l0,
-    boot_passthrough_blk_alpine, boot_passthrough_blk_alpine_with_l0, boot_passthrough_net_alpine,
-    boot_passthrough_net_alpine_with_l0, boot_until_autonomous_exit, convert_qcow2_to_raw,
-    copy_sparse_raw, ensure_test_guest_artifacts, linux_blobs_dir, motor_os_release_dir,
-    use_network_tap,
+    boot_airlock_linux_test_guest_with_l0, boot_airlock_linux_two_concurrent_alpine_with_l0,
+    boot_airlock_linux_two_concurrent_initrd_with_l0,
+    boot_airlock_linux_two_concurrent_test_guests_with_l0, boot_and_shutdown,
+    boot_chv_until_autonomous_exit, boot_nested_full_alpine, boot_nested_full_alpine_with_l0,
+    boot_nested_full_motor_os, boot_nested_full_motor_os_with_l0, boot_nested_linux_initrd,
+    boot_nested_linux_initrd_with_l0, boot_passthrough_blk_alpine, boot_passthrough_blk_alpine_with_l0,
+    boot_passthrough_net_alpine, boot_passthrough_net_alpine_with_l0, boot_until_autonomous_exit,
+    convert_qcow2_to_raw, copy_sparse_raw, ensure_test_guest_artifacts, linux_blobs_dir,
+    motor_os_release_dir, use_network_tap,
 };
 
 fn run_linux_initrd(mode: VmmMode) {
@@ -783,4 +786,69 @@ fn boot_airlock_linux_passthrough_all_motor_os_chv_cwasm() {
 #[test]
 fn boot_airlock_linux_passthrough_all_motor_os_chv_wasm() {
     run_airlock_linux_passthrough_all_motor_os_chv(VmmMode::Wasm);
+}
+
+#[test]
+fn boot_airlock_linux_two_concurrent_test_guests_cwasm() {
+    let tmp = TempTestDir::new("airlock-two-test-guests-cwasm");
+    boot_airlock_linux_two_concurrent_test_guests_with_l0(L0Engine::Wasm(VmmMode::Cwasm), &tmp);
+}
+
+#[test]
+fn boot_airlock_linux_two_concurrent_test_guests_chv() {
+    let tmp = TempTestDir::new("airlock-two-test-guests-chv");
+    boot_airlock_linux_two_concurrent_test_guests_with_l0(L0Engine::Chv, &tmp);
+}
+
+#[test]
+fn boot_airlock_linux_two_concurrent_initrd_cwasm() {
+    let tmp = TempTestDir::new("airlock-two-initrd-cwasm");
+    boot_airlock_linux_two_concurrent_initrd_with_l0(L0Engine::Wasm(VmmMode::Cwasm), &tmp);
+}
+
+#[test]
+fn boot_airlock_linux_two_concurrent_initrd_chv() {
+    let tmp = TempTestDir::new("airlock-two-initrd-chv");
+    boot_airlock_linux_two_concurrent_initrd_with_l0(L0Engine::Chv, &tmp);
+}
+
+fn run_airlock_linux_two_concurrent_alpine(l0: L0Engine) {
+    let _lock = std::env::var_os("VMM_TEST_NO_NET")
+        .is_none()
+        .then(acquire_linux_lock);
+    let has_tap = use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh");
+    let tmp = TempTestDir::new(&format!("airlock-two-alpine-{}", l0.as_str()));
+    boot_airlock_linux_two_concurrent_alpine_with_l0(l0, &tmp, has_tap);
+}
+
+#[test]
+fn boot_airlock_linux_two_concurrent_alpine_cwasm() {
+    run_airlock_linux_two_concurrent_alpine(L0Engine::Wasm(VmmMode::Cwasm));
+}
+
+#[test]
+fn boot_airlock_linux_two_concurrent_alpine_chv() {
+    run_airlock_linux_two_concurrent_alpine(L0Engine::Chv);
+}
+
+fn run_airlock_linux_concurrent_passthrough_and_initrd(l0: L0Engine) {
+    let _lock = acquire_linux_lock();
+    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+        eprintln!(
+            "skipping boot_airlock_linux_concurrent_passthrough_and_initrd because VMM_TEST_NO_NET is set"
+        );
+        return;
+    }
+    let tmp = TempTestDir::new(&format!("airlock-pt-plus-initrd-{}", l0.as_str()));
+    boot_airlock_linux_concurrent_passthrough_and_initrd_with_l0(l0, &tmp);
+}
+
+#[test]
+fn boot_airlock_linux_concurrent_passthrough_and_initrd_cwasm() {
+    run_airlock_linux_concurrent_passthrough_and_initrd(L0Engine::Wasm(VmmMode::Cwasm));
+}
+
+#[test]
+fn boot_airlock_linux_concurrent_passthrough_and_initrd_chv() {
+    run_airlock_linux_concurrent_passthrough_and_initrd(L0Engine::Chv);
 }

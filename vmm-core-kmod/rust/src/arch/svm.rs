@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
     SegRegAbi, VcpuCommPage, VmEntryAbi, VmExitAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14,
@@ -106,6 +106,7 @@ const VMEXIT_NPF: u64 = 0x400;
 const VMEXIT_INVALID: u64 = u64::MAX;
 
 static NEXT_ASID: AtomicU32 = AtomicU32::new(1);
+static NEXT_SVM_VCPU_UID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn rdmsr_raw(msr: u32) -> u64 {
@@ -288,7 +289,7 @@ pub struct SvmSharedTables {
     _msrpm_pages: ContigPages,
     pub iopm_phys: u64,
     pub msrpm_phys: u64,
-    pub asid: u32,
+    pub nasid: u32,
 }
 
 impl SvmSharedTables {
@@ -326,16 +327,12 @@ impl SvmSharedTables {
             clear_msrpm_intercept(msrpm_slice, msr);
         }
 
-        let raw_asid = NEXT_ASID.fetch_add(1, Ordering::Relaxed);
-        let usable = (nasid - 1).max(1);
-        let asid = 1 + ((raw_asid - 1) % usable);
-
         Ok(Self {
             _iopm_pages: iopm_pages,
             _msrpm_pages: msrpm_pages,
             iopm_phys,
             msrpm_phys,
-            asid,
+            nasid,
         })
     }
 }
@@ -384,6 +381,7 @@ pub struct SvmVcpu {
     iopm_phys: u64,
     msrpm_phys: u64,
     asid: u32,
+    vcpu_uid: u64,
     gprs: [u64; 16],
     guest_efer: u64,
     guest_xcr0: u64,
@@ -401,12 +399,18 @@ impl SvmVcpu {
         let vmcb_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
 
+        let raw_asid = NEXT_ASID.fetch_add(1, Ordering::Relaxed);
+        let usable = shared.nasid.saturating_sub(1).max(1);
+        let asid = 1 + (raw_asid.wrapping_sub(1) % usable);
+        let vcpu_uid = NEXT_SVM_VCPU_UID.fetch_add(1, Ordering::Relaxed);
+
         let mut vcpu = Self {
             vmcb_page,
             fpu_page,
             iopm_phys: shared.iopm_phys,
             msrpm_phys: shared.msrpm_phys,
-            asid: shared.asid,
+            asid,
+            vcpu_uid,
             gprs: [0; 16],
             guest_efer: 0,
             guest_xcr0: 1,
@@ -963,6 +967,7 @@ impl SvmVcpu {
                 lapic.kick_flag_ptr(),
                 lapic.on_cpu_mut_ptr(),
                 &mut self.last_pcpu,
+                self.vcpu_uid,
             )
         };
         if aborted != 0 {

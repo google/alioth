@@ -7,7 +7,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::ops::{Deref, DerefMut};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const AIRLOCK_CAP_SVM: u32 = 1 << 0;
 pub const AIRLOCK_CAP_NPT: u32 = 1 << 1;
@@ -80,6 +80,7 @@ pub struct AirlockVmxState {
 
     pub eptp: u64,
     pub msr_bitmap_pa: u64,
+    pub vcpu_uid: u64,
     pub pin_ctls: u32,
     pub proc_ctls: u32,
     pub proc2_ctls: u32,
@@ -225,6 +226,7 @@ unsafe extern "C" {
         kick_flag: *const u32,
         on_cpu_slot: *mut u32,
         last_pcpu: *mut u32,
+        vcpu_uid: u64,
     ) -> i32;
 
     pub fn airlock_kapi_vmx_run_slice(
@@ -705,7 +707,7 @@ impl<T> Drop for SpinLockGuard<'_, T> {
 // Task-Indexed Wasmtime `no_std` TLS + Custom Sync Primitives
 // ============================================================================
 
-const MAX_CONCURRENT_WASM_TASKS: usize = 256;
+const MAX_CONCURRENT_WASM_TASKS: usize = 1024;
 
 struct TaskTlsEntry {
     task: AtomicUsize,
@@ -723,6 +725,7 @@ impl TaskTlsEntry {
 
 static WASMTIME_TASK_TLS: [TaskTlsEntry; MAX_CONCURRENT_WASM_TASKS] =
     [const { TaskTlsEntry::empty() }; MAX_CONCURRENT_WASM_TASKS];
+static TLS_TABLE_FULL_WARNED: AtomicBool = AtomicBool::new(false);
 
 #[no_mangle]
 pub unsafe extern "C" fn wasmtime_tls_get(slot: usize) -> *mut u8 {
@@ -777,6 +780,11 @@ pub unsafe extern "C" fn wasmtime_tls_set(slot: usize, ptr: *mut u8) {
             e.slots[slot].store(ptr as usize, Ordering::Relaxed);
             return;
         }
+    }
+    if !TLS_TABLE_FULL_WARNED.swap(true, Ordering::AcqRel) {
+        crate::kerr!(
+            "WASMTIME_TASK_TLS exhausted ({MAX_CONCURRENT_WASM_TASKS} concurrent tasks); dropping TLS entry"
+        );
     }
 }
 

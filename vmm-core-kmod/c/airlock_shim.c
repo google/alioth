@@ -102,12 +102,20 @@ void airlock_kapi_free(void *ptr)
  * CPU / SMP / Task / Time & Per-CPU SVM Save Areas
  * ========================================================================= */
 
+#define AIRLOCK_TLB_OWNER_SLOTS 64
+
+struct airlock_tlb_owners {
+    u64 owner[AIRLOCK_TLB_OWNER_SLOTS];
+};
+
 static DEFINE_PER_CPU(struct page *, airlock_hsave_page);
 static DEFINE_PER_CPU(struct page *, airlock_host_vmsave_page);
 static DEFINE_PER_CPU(struct page *, airlock_vmxon_page);
 static DEFINE_PER_CPU(u64, airlock_hsave_pa);
 static DEFINE_PER_CPU(u64, airlock_host_vmsave_pa);
 static DEFINE_PER_CPU(u64, airlock_vmxon_pa);
+static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_svm_asid_owners);
+static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_vmx_vpid_owners);
 static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
 
@@ -417,14 +425,15 @@ static __always_inline void airlock_fpu_save_guest(u8 *fpu_buf, bool has_xsave, 
     }
 }
 
-/* VMCB `control.tlb_ctl` byte lives at offset 0x05c (verified by static_assert in svm.rs). */
-#define AIRLOCK_VMCB_TLB_CTL_OFFSET 0x05c
-#define AIRLOCK_TLB_FLUSH_ASID      3
+/* VMCB `control.guest_asid` (0x058) and `control.tlb_ctl` (0x05c) (verified in svm.rs). */
+#define AIRLOCK_VMCB_GUEST_ASID_OFFSET 0x058
+#define AIRLOCK_VMCB_TLB_CTL_OFFSET    0x05c
+#define AIRLOCK_TLB_FLUSH_ASID         3
 
 int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                                u8 *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
                                const u32 *kick_flag, u32 *on_cpu_slot,
-                               u32 *last_pcpu)
+                               u32 *last_pcpu, u64 vcpu_uid)
 {
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
     u64 host_xcr0 = 0;
@@ -452,11 +461,6 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
         WRITE_ONCE(*on_cpu_slot, cpu);
         smp_mb();
 
-        if (*last_pcpu != cpu) {
-            *last_pcpu = cpu;
-            *tlb_ctl_ptr = AIRLOCK_TLB_FLUSH_ASID;
-        }
-
         if (need_resched() || signal_pending(current) || kthread_should_stop() ||
             READ_ONCE(*kick_flag) != 0) {
             aborted = 1;
@@ -465,13 +469,23 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
             u64 my_hsave = per_cpu(airlock_hsave_pa, cpu);
             u64 my_vmsave = per_cpu(airlock_host_vmsave_pa, cpu);
             bool has_rdtscp = boot_cpu_has(X86_FEATURE_RDTSCP);
+            u32 guest_asid = *(const u32 *)((const u8 *)vmcb_va + AIRLOCK_VMCB_GUEST_ASID_OFFSET);
+            u64 *asid_owner = &this_cpu_ptr(&airlock_svm_asid_owners)
+                                   ->owner[guest_asid & (AIRLOCK_TLB_OWNER_SLOTS - 1)];
 
             rdmsrq(MSR_EFER, orig_efer);
             rdmsrq(MSR_VM_HSAVE_PA, orig_hsave);
 
-            /* If KVM also holds a save area on this CPU, flush our ASID to avoid tag aliasing. */
-            if (orig_hsave != 0 && orig_hsave != my_hsave)
+            /*
+             * Flush this ASID when the vCPU migrated pCPUs, another vCPU owns
+             * the ASID slot on this pCPU, or KVM also holds an HSAVE area.
+             */
+            if (*last_pcpu != cpu || *asid_owner != vcpu_uid ||
+                (orig_hsave != 0 && orig_hsave != my_hsave)) {
                 *tlb_ctl_ptr = AIRLOCK_TLB_FLUSH_ASID;
+            }
+            *last_pcpu = cpu;
+            *asid_owner = vcpu_uid;
 
             if (!(orig_efer & EFER_SVME))
                 wrmsrq(MSR_EFER, orig_efer | EFER_SVME);
@@ -745,6 +759,25 @@ static __always_inline void airlock_invvpid_all(void)
     rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
     if (!(ept_cap & (1ULL << 42)))
         return;
+    /* `invvpid (%rcx), %rax` = 66 0f 38 81 01 */
+    asm volatile(".byte 0x66, 0x0f, 0x38, 0x81, 0x01"
+                 :: "a"(type), "c"(&desc) : "cc", "memory");
+}
+
+static __always_inline void airlock_invvpid_single(u16 vpid)
+{
+    struct {
+        u64 vpid;
+        u64 gva;
+    } desc = { (u64)vpid, 0 };
+    u64 ept_cap = 0;
+    unsigned long type = 1UL;
+
+    rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
+    if (!(ept_cap & (1ULL << 41))) {
+        airlock_invvpid_all();
+        return;
+    }
     /* `invvpid (%rcx), %rax` = 66 0f 38 81 01 */
     asm volatile(".byte 0x66, 0x0f, 0x38, 0x81, 0x01"
                  :: "a"(type), "c"(&desc) : "cc", "memory");
@@ -1065,11 +1098,22 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                 }
                 st->entry_intr_info = 0;
 
-                if (st->flush_ept) {
-                    airlock_invept(st->eptp);
-                    if (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID)
-                        airlock_invvpid_all();
-                    st->flush_ept = 0;
+                {
+                    u64 *vpid_owner = &this_cpu_ptr(&airlock_vmx_vpid_owners)
+                                           ->owner[st->vpid & (AIRLOCK_TLB_OWNER_SLOTS - 1)];
+                    bool vpid_enabled = (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID) != 0;
+
+                    if (st->flush_ept) {
+                        airlock_invept(st->eptp);
+                        if (vpid_enabled) {
+                            airlock_invvpid_all();
+                            *vpid_owner = st->vcpu_uid;
+                        }
+                        st->flush_ept = 0;
+                    } else if (vpid_enabled && (*vpid_owner != st->vcpu_uid || !did_vmxon)) {
+                        airlock_invvpid_single(st->vpid);
+                        *vpid_owner = st->vcpu_uid;
+                    }
                 }
 
                 host_cr2 = read_cr2();

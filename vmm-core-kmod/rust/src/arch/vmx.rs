@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU16, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
     SegRegAbi, VcpuCommPage, VmEntryAbi, VmExitAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14,
@@ -138,6 +138,7 @@ const EXIT_REASON_WBINVD: u32 = 54;
 const EXIT_REASON_XSETBV: u32 = 55;
 
 static NEXT_VPID: AtomicU16 = AtomicU16::new(1);
+static NEXT_VMX_VCPU_UID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 fn rdmsr_raw(msr: u32) -> u64 {
@@ -271,7 +272,6 @@ pub struct VmxSharedTables {
     _msr_bitmap: ContigPages,
     pub msr_bitmap_phys: u64,
     ctls: VmxControlConfig,
-    pub vpid: u16,
 }
 
 impl VmxSharedTables {
@@ -298,16 +298,10 @@ impl VmxSharedTables {
             clear_vmx_msr_intercept(bm_slice, msr);
         }
 
-        let mut vpid = NEXT_VPID.fetch_add(1, Ordering::Relaxed);
-        if vpid == 0 {
-            vpid = NEXT_VPID.fetch_add(1, Ordering::Relaxed).max(1);
-        }
-
         Ok(Self {
             _msr_bitmap: msr_bitmap,
             msr_bitmap_phys,
             ctls,
-            vpid,
         })
     }
 }
@@ -395,14 +389,21 @@ impl VmxVcpu {
         let vmcs_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
 
+        let mut vpid = NEXT_VPID.fetch_add(1, Ordering::Relaxed);
+        if vpid == 0 {
+            vpid = NEXT_VPID.fetch_add(1, Ordering::Relaxed).max(1);
+        }
+        let vcpu_uid = NEXT_VMX_VCPU_UID.fetch_add(1, Ordering::Relaxed);
+
         let mut st = AirlockVmxState::default();
         st.msr_bitmap_pa = shared.msr_bitmap_phys;
+        st.vcpu_uid = vcpu_uid;
         st.pin_ctls = shared.ctls.pin_ctls;
         st.proc_ctls = shared.ctls.proc_ctls;
         st.proc2_ctls = shared.ctls.proc2_ctls;
         st.exit_ctls = shared.ctls.exit_ctls;
         st.entry_ctls_base = shared.ctls.entry_ctls_base;
-        st.vpid = shared.vpid;
+        st.vpid = vpid;
 
         let mut vcpu = Self {
             vmcs_page,
@@ -433,6 +434,7 @@ impl VmxVcpu {
         self.last_tlb_gen = 0;
 
         let keep_msr_bm = self.state.msr_bitmap_pa;
+        let keep_vcpu_uid = self.state.vcpu_uid;
         let keep_pin = self.state.pin_ctls;
         let keep_proc = self.state.proc_ctls;
         let keep_proc2 = self.state.proc2_ctls;
@@ -443,6 +445,7 @@ impl VmxVcpu {
 
         self.state = AirlockVmxState::default();
         self.state.msr_bitmap_pa = keep_msr_bm;
+        self.state.vcpu_uid = keep_vcpu_uid;
         self.state.pin_ctls = keep_pin;
         self.state.proc_ctls = keep_proc;
         self.state.proc2_ctls = keep_proc2;

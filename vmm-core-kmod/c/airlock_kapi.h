@@ -60,7 +60,7 @@ void airlock_kapi_kthread_stop(struct airlock_kthread *kt);
 int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                                u8 *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
                                const u32 *kick_flag, u32 *on_cpu_slot,
-                               u32 *last_pcpu);
+                               u32 *last_pcpu, u64 vcpu_uid);
 
 /*
  * KVM-independent Intel VT-x (`VMX` + `EPT`) state & per-slice guest entry.
@@ -126,6 +126,7 @@ struct airlock_vmx_state {
 
     u64 eptp;
     u64 msr_bitmap_pa;
+    u64 vcpu_uid;
     u32 pin_ctls;
     u32 proc_ctls;
     u32 proc2_ctls;

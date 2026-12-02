@@ -6251,6 +6251,1517 @@ pub fn boot_airlock_linux_passthrough_all_motor_os_with_l0(
     );
 }
 
+#[derive(Debug, Clone)]
+struct AirlockBaseArtifacts {
+    dir: PathBuf,
+    bzimage: PathBuf,
+    airlock_ko: PathBuf,
+    ssh_key: PathBuf,
+}
+
+fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
+    static BASE: OnceLock<AirlockBaseArtifacts> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let root = repo_root();
+        let out_dir = root.join("target/airlock");
+        let kvm_present = ["irqbypass.ko", "kvm.ko", "kvm-amd.ko"]
+            .iter()
+            .all(|name| out_dir.join(name).is_file());
+        if kvm_present {
+            let full = ensure_linux_airlock_artifacts();
+            return AirlockBaseArtifacts {
+                dir: full.dir.clone(),
+                bzimage: full.bzimage.clone(),
+                airlock_ko: full.airlock_ko.clone(),
+                ssh_key: full.ssh_key.clone(),
+            };
+        }
+
+        let _ = ensure_vmm_artifacts();
+        let build_script = root.join("vmm-core-kmod/build.sh");
+        let mut cmd = Command::new(&build_script);
+        clear_host_rustup_env(&mut cmd);
+        let status = cmd
+            .status()
+            .unwrap_or_else(|e| panic!("failed to execute '{}': {e}", build_script.display()));
+        assert!(status.success(), "vmm-core-kmod/build.sh failed");
+
+        let bzimage = out_dir.join("bzImage");
+        let airlock_ko = out_dir.join("airlock.ko");
+        let ssh_key = out_dir.join("id_ed25519");
+        for artifact in [&bzimage, &airlock_ko, &ssh_key] {
+            assert!(
+                artifact.is_file(),
+                "expected Linux airlock base artifact '{}' missing",
+                artifact.display()
+            );
+        }
+        AirlockBaseArtifacts {
+            dir: out_dir,
+            bzimage,
+            airlock_ko,
+            ssh_key,
+        }
+    })
+}
+
+fn file_fingerprint(path: &Path) -> String {
+    let meta = fs::metadata(path)
+        .unwrap_or_else(|e| panic!("failed to stat '{}': {e}", path.display()));
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0u128, |d| d.as_nanos());
+    format!("{}:{}:{}", path.display(), meta.len(), mtime)
+}
+
+struct AirlockL1InitrdSpec<'a> {
+    test_name: &'a str,
+    l0: L0Engine,
+    tmp: &'a TempTestDir,
+    num_cpus: u32,
+    mem_size: &'a str,
+    bzimage: &'a Path,
+    initrd_path: &'a Path,
+    timeout: Duration,
+}
+
+fn spawn_airlock_l1_initrd(spec: &AirlockL1InitrdSpec<'_>) -> String {
+    let cmdline = "console=ttyS0 rdinit=/init";
+    match spec.l0 {
+        L0Engine::Wasm(mode) => {
+            let cfg = format!(
+                "kernel = \"{}\"\n\
+                 initramfs = \"{}\"\n\
+                 cmd_line = \"{cmdline}\"\n\
+                 num_cpus = {}\n\
+                 mem_size = \"{}\"\n\
+                 iommu = true\n\
+                 blk = []\n",
+                spec.bzimage.display(),
+                spec.initrd_path.display(),
+                spec.num_cpus,
+                spec.mem_size,
+            );
+            boot_until_autonomous_exit(spec.test_name, mode, spec.tmp, &cfg, spec.timeout)
+        }
+        L0Engine::Chv => boot_chv_until_autonomous_exit(
+            spec.test_name,
+            spec.tmp,
+            spec.num_cpus,
+            spec.mem_size,
+            spec.bzimage,
+            spec.initrd_path,
+            cmdline,
+            spec.timeout,
+        ),
+    }
+}
+
+fn build_airlock_l2_alpine_ssh_command_at(
+    guest_ip: &str,
+    key_path: &Path,
+    remote_cmd: &str,
+) -> Command {
+    let proxy = format!(
+        "ssh -F /dev/null -o ProxyCommand=none -o IdentitiesOnly=yes -o BatchMode=yes \
+         -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+         -o ConnectTimeout=10 -i {} -W %h:%p -p 22 root@192.168.8.2",
+        key_path.display()
+    );
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-F")
+        .arg("/dev/null")
+        .arg("-o")
+        .arg("IdentitiesOnly=yes")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=no")
+        .arg("-o")
+        .arg("UserKnownHostsFile=/dev/null")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg(format!("ProxyCommand={proxy}"))
+        .arg("-i")
+        .arg(key_path)
+        .arg("-p")
+        .arg("22")
+        .arg(format!("root@{guest_ip}"))
+        .arg(remote_cmd);
+    cmd
+}
+
+fn run_ssh_command_with_retry(
+    mut build_cmd: impl FnMut() -> Command,
+    timeout: Duration,
+) -> Result<String, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        match build_cmd().output() {
+            Ok(out) if out.status.success() => {
+                return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+            Ok(out) => {
+                last_err = String::from_utf8_lossy(&out.stderr).into_owned();
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+    Err(last_err)
+}
+
+/// Scenario 1: Boots initramfs-only L1 (`4` vCPU, `1024M`, `virtio-iommu`), loads `airlock.ko`
+/// (`!kvm`), and runs 4 sequential waves of 2 concurrent `test-guest` VMs (8 total VMs,
+/// 16 vCPU ASIDs allocated, wrapping past nested `nasid = 8` >2x).
+pub fn boot_airlock_linux_two_concurrent_test_guests_with_l0(l0: L0Engine, tmp: &TempTestDir) {
+    let airlock = ensure_airlock_base_artifacts();
+    let vmm_dir = ensure_vmm_artifacts();
+    let guest = ensure_test_guest_artifacts();
+    let blobs = linux_blobs_dir();
+
+    let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
+        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+    let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
+    let io_host_bin =
+        fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");
+    let io_mod_bytes = fs::read(vmm_dir.join("vmm-io.cwasm")).expect("failed to read vmm-io.cwasm");
+    let core_motor_cwasm =
+        fs::read(vmm_dir.join("vmm-core-motor.cwasm")).expect("failed to read vmm-core-motor.cwasm");
+    let kloader_bytes = fs::read(&guest.kloader).expect("failed to read test-guest kloader");
+    let l2_initrd_bytes = fs::read(&guest.initrd).expect("failed to read initrd-test-guest");
+
+    let init_script = "\
+#!/bin/sh
+set -e
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /tmp
+mount -t tmpfs tmpfs /tmp
+dmesg | grep -q virtio_iommu
+! lsmod | grep -q '^kvm'
+insmod /lib/modules/airlock.ko
+dmesg -n 4 2>/dev/null || true
+
+for w in 1 2 3 4; do
+    cat > \"/tmp/vm-w${w}-a.toml\" <<EOF
+log_file = \"/tmp/vmm-w${w}-a.log\"
+log_level = \"info\"
+pvh = \"/opt/airlock/kloader\"
+initramfs = \"/opt/airlock/initrd-test-guest\"
+cmd_line = \"test-guest-w${w}-a\"
+num_cpus = 2
+mem_size = \"128M\"
+blk = []
+EOF
+    cat > \"/tmp/vm-w${w}-b.toml\" <<EOF
+log_file = \"/tmp/vmm-w${w}-b.log\"
+log_level = \"info\"
+pvh = \"/opt/airlock/kloader\"
+initramfs = \"/opt/airlock/initrd-test-guest\"
+cmd_line = \"test-guest-w${w}-b\"
+num_cpus = 2
+mem_size = \"128M\"
+blk = []
+EOF
+    /opt/airlock/vmm-io-host-cwasm --airlock -c \"/tmp/vm-w${w}-a.toml\" < /dev/null > \"/tmp/w${w}-a.out\" 2>&1 &
+    pid_a=$!
+    /opt/airlock/vmm-io-host-cwasm --airlock -c \"/tmp/vm-w${w}-b.toml\" < /dev/null > \"/tmp/w${w}-b.out\" 2>&1 &
+    pid_b=$!
+    wait \"$pid_a\" || { echo \"W${w}_A_FAILED\"; cat \"/tmp/w${w}-a.out\" \"/tmp/vmm-w${w}-a.log\" 2>/dev/null || true; exit 1; }
+    wait \"$pid_b\" || { echo \"W${w}_B_FAILED\"; cat \"/tmp/w${w}-b.out\" \"/tmp/vmm-w${w}-b.log\" 2>/dev/null || true; exit 1; }
+
+    for tag in a b; do
+        out=\"/tmp/w${w}-${tag}.out\"
+        grep -q \"test-guest: ok\" \"$out\" || { echo \"MISSING_OK_W${w}_${tag}\"; cat \"$out\"; exit 1; }
+        grep -q \"cpus=2\" \"$out\" || { echo \"MISSING_CPUS_W${w}_${tag}\"; cat \"$out\"; exit 1; }
+        grep -q \"cmd=\\\"test-guest-w${w}-${tag}\\\"\" \"$out\" || { echo \"MISSING_CMD_W${w}_${tag}\"; cat \"$out\"; exit 1; }
+        grep -q \"vm_exit: bye.\" \"$out\" || { echo \"MISSING_BYE_W${w}_${tag}\"; cat \"$out\"; exit 1; }
+    done
+    echo \"AIRLOCK_TWO_TEST_GUEST_WAVE_${w}_OK\"
+done
+
+rmmod airlock
+dmesg | grep 'airlock:' || true
+echo \"AIRLOCK_TWO_TEST_GUESTS_ALL_OK\"
+usleep 100000
+poweroff -f
+";
+
+    let overlay_initramfs = append_cpio_overlay(
+        &base_initramfs,
+        &[
+            CpioEntry::Dir { path: "lib", mode: 0o755 },
+            CpioEntry::Dir { path: "lib/modules", mode: 0o755 },
+            CpioEntry::Dir { path: "opt", mode: 0o755 },
+            CpioEntry::Dir { path: "opt/airlock", mode: 0o755 },
+            CpioEntry::File {
+                path: "lib/modules/airlock.ko",
+                mode: 0o644,
+                data: &airlock_ko,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io-host-cwasm",
+                mode: 0o755,
+                data: &io_host_bin,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io.cwasm",
+                mode: 0o644,
+                data: &io_mod_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-core-motor.cwasm",
+                mode: 0o644,
+                data: &core_motor_cwasm,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/kloader",
+                mode: 0o644,
+                data: &kloader_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/initrd-test-guest",
+                mode: 0o644,
+                data: &l2_initrd_bytes,
+            },
+            CpioEntry::File {
+                path: "init",
+                mode: 0o755,
+                data: init_script.as_bytes(),
+            },
+        ],
+    );
+
+    let initrd_path = tmp.path().join("initramfs-airlock-two-test-guests.cpio");
+    fs::write(&initrd_path, &overlay_initramfs).expect("failed to write overlay initramfs");
+
+    let serial = spawn_airlock_l1_initrd(&AirlockL1InitrdSpec {
+        test_name: "airlock_two_concurrent_test_guests",
+        l0,
+        tmp,
+        num_cpus: 4,
+        mem_size: "1024M",
+        bzimage: &airlock.bzimage,
+        initrd_path: &initrd_path,
+        timeout: Duration::from_secs(90),
+    });
+
+    assert!(
+        !serial.contains("iommu_setup_default_domain"),
+        "[airlock_two_concurrent_test_guests (l0={})] unexpected VIOT/IOMMU default domain warning:\n{serial}",
+        l0.as_str(),
+    );
+    for expected in [
+        "AIRLOCK_TWO_TEST_GUEST_WAVE_1_OK",
+        "AIRLOCK_TWO_TEST_GUEST_WAVE_2_OK",
+        "AIRLOCK_TWO_TEST_GUEST_WAVE_3_OK",
+        "AIRLOCK_TWO_TEST_GUEST_WAVE_4_OK",
+        "AIRLOCK_TWO_TEST_GUESTS_ALL_OK",
+    ] {
+        assert!(
+            serial.contains(expected),
+            "[airlock_two_concurrent_test_guests (l0={})] missing {expected:?} in serial output:\n{serial}",
+            l0.as_str(),
+        );
+    }
+}
+
+/// Scenario 2: Boots initramfs-only L1 (`4` vCPU, `1536M`, `virtio-iommu`), loads `airlock.ko`
+/// (`!kvm`), launches two concurrent nested Linux `bzImage` + BusyBox `initramfs` VMs over
+/// FIFOs, verifies simultaneous kthread existence, runs parallel workloads inside both L2 shells,
+/// cleanly powers off both VMs, unloads `airlock.ko`, and powers off L1.
+pub fn boot_airlock_linux_two_concurrent_initrd_with_l0(l0: L0Engine, tmp: &TempTestDir) {
+    let airlock = ensure_airlock_base_artifacts();
+    let vmm_dir = ensure_vmm_artifacts();
+    let blobs = linux_blobs_dir();
+
+    let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
+        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+    let l2_bzimage = fs::read(blobs.join("bzImage")).expect("failed to read ../linux-blobs/bzImage");
+    let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
+    let io_host_bin =
+        fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");
+    let io_mod_bytes = fs::read(vmm_dir.join("vmm-io.cwasm")).expect("failed to read vmm-io.cwasm");
+    let core_motor_cwasm =
+        fs::read(vmm_dir.join("vmm-core-motor.cwasm")).expect("failed to read vmm-core-motor.cwasm");
+
+    let vm_l2_1_toml = b"log_file = \"/tmp/vmm-l2-1.log\"\n\
+log_level = \"info\"\n\
+kernel = \"/opt/airlock/bzImage\"\n\
+initramfs = \"/opt/airlock/initramfs.cpio.gz\"\n\
+cmd_line = \"console=ttyS0 rdinit=/init quiet\"\n\
+num_cpus = 2\n\
+mem_size = \"256M\"\n\
+blk = []\n";
+
+    let vm_l2_2_toml = b"log_file = \"/tmp/vmm-l2-2.log\"\n\
+log_level = \"info\"\n\
+kernel = \"/opt/airlock/bzImage\"\n\
+initramfs = \"/opt/airlock/initramfs.cpio.gz\"\n\
+cmd_line = \"console=ttyS0 rdinit=/init quiet\"\n\
+num_cpus = 2\n\
+mem_size = \"256M\"\n\
+blk = []\n";
+
+    let init_script = "\
+#!/bin/sh
+set -e
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /tmp
+mount -t tmpfs tmpfs /tmp
+dmesg | grep -q virtio_iommu
+! lsmod | grep -q '^kvm'
+insmod /lib/modules/airlock.ko
+dmesg -n 4 2>/dev/null || true
+
+mkfifo /tmp/vm1.in /tmp/vm2.in
+exec 3<>/tmp/vm1.in
+exec 4<>/tmp/vm2.in
+
+/opt/airlock/vmm-io-host-cwasm --airlock -c /opt/airlock/vm-l2-1.toml <&3 > /tmp/vm1.out 2>&1 &
+pid1=$!
+/opt/airlock/vmm-io-host-cwasm --airlock -c /opt/airlock/vm-l2-2.toml <&4 > /tmp/vm2.out 2>&1 &
+pid2=$!
+
+ready=0
+i=0
+while [ \"$i\" -lt 450 ]; do
+    if grep -q \"BusyBox initramfs booted successfully in WASM VMM!\" /tmp/vm1.out 2>/dev/null \
+        && grep -q \"BusyBox initramfs booted successfully in WASM VMM!\" /tmp/vm2.out 2>/dev/null; then
+        ready=1
+        break
+    fi
+    if ! kill -0 \"$pid1\" 2>/dev/null || ! kill -0 \"$pid2\" 2>/dev/null; then
+        echo \"EARLY_EXIT_INITRD\"
+        cat /tmp/vm1.out /tmp/vm2.out /tmp/vmm-l2-1.log /tmp/vmm-l2-2.log 2>/dev/null || true
+        exit 1
+    fi
+    usleep 100000
+    i=$((i + 1))
+done
+[ \"$ready\" -eq 1 ] || { echo \"TIMEOUT_INITRD\"; cat /tmp/vm1.out /tmp/vm2.out 2>/dev/null || true; exit 1; }
+
+kill -0 \"$pid1\"
+kill -0 \"$pid2\"
+comms=\"$(cat /proc/[0-9]*/comm 2>/dev/null || true)\"
+printf '%s\\n' \"$comms\" | grep -q '^airlock-vcpu/1-'
+printf '%s\\n' \"$comms\" | grep -q '^airlock-vcpu/2-'
+printf '%s\\n' \"$comms\" | grep -q '^airlock-rx/1$'
+printf '%s\\n' \"$comms\" | grep -q '^airlock-rx/2$'
+echo \"AIRLOCK_TWO_INITRD_OVERLAP_OK\"
+
+usleep 300000
+printf 'dd if=/dev/zero bs=1M count=8 2>/dev/null | md5sum; echo L2_CONCURRENT_VM1_OK_$(uname -s)_$(nproc); poweroff -f\\n' >&3
+printf 'dd if=/dev/zero bs=1M count=8 2>/dev/null | md5sum; echo L2_CONCURRENT_VM2_OK_$(uname -s)_$(nproc); poweroff -f\\n' >&4
+
+wait \"$pid1\" || { echo \"VM1_WAIT_FAIL\"; cat /tmp/vm1.out /tmp/vmm-l2-1.log 2>/dev/null || true; exit 1; }
+wait \"$pid2\" || { echo \"VM2_WAIT_FAIL\"; cat /tmp/vm2.out /tmp/vmm-l2-2.log 2>/dev/null || true; exit 1; }
+exec 3>&- 4>&-
+
+grep -q \"L2_CONCURRENT_VM1_OK_Linux_2\" /tmp/vm1.out || { echo \"MISSING_VM1_MARKER\"; cat /tmp/vm1.out; exit 1; }
+grep -q \"L2_CONCURRENT_VM2_OK_Linux_2\" /tmp/vm2.out || { echo \"MISSING_VM2_MARKER\"; cat /tmp/vm2.out; exit 1; }
+grep -q \"reboot: Power down\" /tmp/vm1.out || { echo \"MISSING_VM1_POWERDOWN\"; cat /tmp/vm1.out; exit 1; }
+grep -q \"reboot: Power down\" /tmp/vm2.out || { echo \"MISSING_VM2_POWERDOWN\"; cat /tmp/vm2.out; exit 1; }
+
+rmmod airlock
+dmesg | grep 'airlock:' || true
+echo \"AIRLOCK_TWO_INITRD_ALL_OK\"
+usleep 100000
+poweroff -f
+";
+
+    let overlay_initramfs = append_cpio_overlay(
+        &base_initramfs,
+        &[
+            CpioEntry::Dir { path: "lib", mode: 0o755 },
+            CpioEntry::Dir { path: "lib/modules", mode: 0o755 },
+            CpioEntry::Dir { path: "opt", mode: 0o755 },
+            CpioEntry::Dir { path: "opt/airlock", mode: 0o755 },
+            CpioEntry::File {
+                path: "lib/modules/airlock.ko",
+                mode: 0o644,
+                data: &airlock_ko,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io-host-cwasm",
+                mode: 0o755,
+                data: &io_host_bin,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io.cwasm",
+                mode: 0o644,
+                data: &io_mod_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-core-motor.cwasm",
+                mode: 0o644,
+                data: &core_motor_cwasm,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/bzImage",
+                mode: 0o644,
+                data: &l2_bzimage,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/initramfs.cpio.gz",
+                mode: 0o644,
+                data: &base_initramfs,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vm-l2-1.toml",
+                mode: 0o644,
+                data: vm_l2_1_toml,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vm-l2-2.toml",
+                mode: 0o644,
+                data: vm_l2_2_toml,
+            },
+            CpioEntry::File {
+                path: "init",
+                mode: 0o755,
+                data: init_script.as_bytes(),
+            },
+        ],
+    );
+
+    let initrd_path = tmp.path().join("initramfs-airlock-two-initrd.cpio");
+    fs::write(&initrd_path, &overlay_initramfs).expect("failed to write overlay initramfs");
+
+    let serial = spawn_airlock_l1_initrd(&AirlockL1InitrdSpec {
+        test_name: "airlock_two_concurrent_initrd",
+        l0,
+        tmp,
+        num_cpus: 4,
+        mem_size: "1536M",
+        bzimage: &airlock.bzimage,
+        initrd_path: &initrd_path,
+        timeout: Duration::from_secs(120),
+    });
+
+    assert!(
+        !serial.contains("iommu_setup_default_domain"),
+        "[airlock_two_concurrent_initrd (l0={})] unexpected VIOT/IOMMU default domain warning:\n{serial}",
+        l0.as_str(),
+    );
+    for expected in [
+        "AIRLOCK_TWO_INITRD_OVERLAP_OK",
+        "AIRLOCK_TWO_INITRD_ALL_OK",
+    ] {
+        assert!(
+            serial.contains(expected),
+            "[airlock_two_concurrent_initrd (l0={})] missing {expected:?} in serial output:\n{serial}",
+            l0.as_str(),
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AirlockTwoAlpineArtifacts {
+    pub l1_bzimage: PathBuf,
+    pub l1_template_raw: PathBuf,
+    pub ssh_key: PathBuf,
+}
+
+fn build_airlock_two_alpine_artifacts() -> AirlockTwoAlpineArtifacts {
+    let airlock = ensure_airlock_base_artifacts();
+    let vmm_dir = ensure_vmm_artifacts();
+    let blobs = linux_blobs_dir();
+
+    let ssh_key = airlock.ssh_key.clone();
+    let src_alpine = blobs.join("alpine.raw");
+    let l2_bzimage = blobs.join("bzImage");
+    let host_io_cwasm = vmm_dir.join("vmm-io-host-cwasm");
+    let io_cwasm = vmm_dir.join("vmm-io.cwasm");
+    let core_motor_cwasm = vmm_dir.join("vmm-core-motor.cwasm");
+
+    for required in [
+        &ssh_key,
+        &src_alpine,
+        &l2_bzimage,
+        &host_io_cwasm,
+        &io_cwasm,
+        &core_motor_cwasm,
+    ] {
+        assert!(
+            required.is_file(),
+            "missing required Airlock two-Alpine artifact '{}'",
+            required.display()
+        );
+    }
+
+    let l1_template_raw = airlock.dir.join("l1-airlock-two-alpine-template.raw");
+    let stamp_path = airlock.dir.join("l1-airlock-two-alpine-template.stamp");
+    let expected_stamp = [
+        "v1",
+        &file_fingerprint(&airlock.airlock_ko),
+        &file_fingerprint(&host_io_cwasm),
+        &file_fingerprint(&io_cwasm),
+        &file_fingerprint(&core_motor_cwasm),
+        &file_fingerprint(&l2_bzimage),
+        &file_fingerprint(&src_alpine),
+        &file_fingerprint(&ssh_key),
+    ]
+    .join("\n");
+
+    if l1_template_raw.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(expected_stamp.as_str())
+    {
+        return AirlockTwoAlpineArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let stage_dir = airlock.dir.join("airlock-two-alpine-stage");
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)
+        .expect("failed to create target/airlock/airlock-two-alpine-stage");
+
+    let mut l2_disks = Vec::with_capacity(2);
+    for (idx, ip) in ["192.168.5.2/24", "192.168.6.2/24"].iter().enumerate() {
+        let vm_num = idx + 1;
+        let gw = format!("192.168.{}.1", 4 + vm_num);
+        let l2_raw = stage_dir.join(format!("l2-alpine-{vm_num}.raw"));
+        let l2_stage = stage_dir.join(format!("l2-ext4-{vm_num}"));
+        let ifaces = format!(
+            "auto lo\n\
+             iface lo inet loopback\n\n\
+             auto eth0\n\
+             iface eth0 inet static\n\
+                 address {ip}\n\
+                 gateway {gw}\n"
+        );
+        stage_alpine_raw(
+            &AlpineStageSpec {
+                src_alpine_raw: &src_alpine,
+                dst_alpine_raw: &l2_raw,
+                resize_bytes: None,
+                ssh_priv_key: Some(&ssh_key),
+                allow_tcp_forwarding: false,
+                autologin_shell_script: None,
+                custom_interfaces: Some(&ifaces),
+                extra_dirs: &[],
+                extra_files: &[],
+            },
+            &l2_stage,
+        );
+        l2_disks.push(l2_raw);
+    }
+
+    let l1_shell = stage_dir.join("l1-shell.sh");
+    fs::write(
+        &l1_shell,
+        "#!/bin/sh\n\
+         export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+         echo \"AIRLOCK_L1_READY\"\n\
+         cd /opt/airlock 2>/dev/null || true\n\
+         exec /bin/sh\n",
+    )
+    .expect("failed to write l1-shell.sh");
+
+    let vm_l2_1_toml = stage_dir.join("vm-l2-1.toml");
+    fs::write(
+        &vm_l2_1_toml,
+        "log_file = \"/tmp/vmm-l2-1.log\"\n\
+         log_level = \"info\"\n\
+         kernel = \"/opt/airlock/bzImage\"\n\
+         cmd_line = \"console=ttyS0 root=/dev/vda3 rw quiet\"\n\
+         num_cpus = 2\n\
+         mem_size = \"256M\"\n\
+         blk = [\"/opt/airlock/l2-alpine-1.raw\"]\n\n\
+         [net.dev0]\n\
+         mac = \"a4:a1:c2:00:00:02\"\n\
+         mtu = 1500\n\
+         if_name = \"tap0:192.168.5.1/24\"\n",
+    )
+    .expect("failed to write vm-l2-1.toml");
+
+    let vm_l2_2_toml = stage_dir.join("vm-l2-2.toml");
+    fs::write(
+        &vm_l2_2_toml,
+        "log_file = \"/tmp/vmm-l2-2.log\"\n\
+         log_level = \"info\"\n\
+         kernel = \"/opt/airlock/bzImage\"\n\
+         cmd_line = \"console=ttyS0 root=/dev/vda3 rw quiet\"\n\
+         num_cpus = 2\n\
+         mem_size = \"256M\"\n\
+         blk = [\"/opt/airlock/l2-alpine-2.raw\"]\n\n\
+         [net.dev0]\n\
+         mac = \"a4:a1:c2:00:00:03\"\n\
+         mtu = 1500\n\
+         if_name = \"tap1:192.168.6.1/24\"\n",
+    )
+    .expect("failed to write vm-l2-2.toml");
+
+    let launch_two_sh = stage_dir.join("launch-two.sh");
+    fs::write(
+        &launch_two_sh,
+        "#!/bin/sh\n\
+         set -e\n\
+         dmesg | grep -q virtio_iommu\n\
+         ! lsmod | grep -q '^kvm'\n\
+         insmod /opt/airlock/airlock.ko\n\
+         rm -f /tmp/l2-1.pid /tmp/l2-2.pid /tmp/l2-1.rc /tmp/l2-2.rc /tmp/l2-1.serial /tmp/l2-2.serial\n\
+         ( /opt/airlock/vmm-io-host-cwasm --airlock -c /opt/airlock/vm-l2-1.toml < /dev/null > /tmp/l2-1.serial 2>&1; echo $? > /tmp/l2-1.rc.tmp && mv /tmp/l2-1.rc.tmp /tmp/l2-1.rc ) &\n\
+         pid1=$!\n\
+         ( /opt/airlock/vmm-io-host-cwasm --airlock -c /opt/airlock/vm-l2-2.toml < /dev/null > /tmp/l2-2.serial 2>&1; echo $? > /tmp/l2-2.rc.tmp && mv /tmp/l2-2.rc.tmp /tmp/l2-2.rc ) &\n\
+         pid2=$!\n\
+         echo \"$pid1\" > /tmp/l2-1.pid\n\
+         echo \"$pid2\" > /tmp/l2-2.pid\n\
+         ready=0\n\
+         i=0\n\
+         while [ \"$i\" -lt 600 ]; do\n\
+             if grep -q \"alpine-vm login:\" /tmp/l2-1.serial 2>/dev/null \\\n\
+                 && grep -q \"alpine-vm login:\" /tmp/l2-2.serial 2>/dev/null; then\n\
+                 ready=1\n\
+                 break\n\
+             fi\n\
+             if ! kill -0 \"$pid1\" 2>/dev/null || ! kill -0 \"$pid2\" 2>/dev/null; then\n\
+                 echo \"L2_ALPINE_EARLY_EXIT\"\n\
+                 cat /tmp/l2-1.serial /tmp/l2-2.serial /tmp/vmm-l2-1.log /tmp/vmm-l2-2.log 2>/dev/null || true\n\
+                 exit 1\n\
+             fi\n\
+             usleep 100000\n\
+             i=$((i + 1))\n\
+         done\n\
+         [ \"$ready\" -eq 1 ] || { echo \"L2_ALPINE_TIMEOUT\"; cat /tmp/l2-1.serial /tmp/l2-2.serial 2>/dev/null || true; exit 1; }\n\
+         kill -0 \"$pid1\"\n\
+         kill -0 \"$pid2\"\n\
+         comms=\"$(cat /proc/[0-9]*/comm 2>/dev/null || true)\"\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-vcpu/1-'\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-vcpu/2-'\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-rx/1$'\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-rx/2$'\n\
+         ping -c 2 192.168.5.2\n\
+         ping -c 2 192.168.6.2\n\
+         echo \"L1_TWO_ALPINE_READY\"\n",
+    )
+    .expect("failed to write launch-two.sh");
+
+    let l1_no_net_verify_sh = stage_dir.join("verify-two-local.sh");
+    fs::write(
+        &l1_no_net_verify_sh,
+        "#!/bin/sh\n\
+         set -e\n\
+         run_ssh() {\n\
+             ip=\"$1\"; cmd=\"$2\"; t=0\n\
+             while [ \"$t\" -lt 50 ]; do\n\
+                 if out=\"$(ssh -F /dev/null -o ProxyCommand=none -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i /opt/airlock/id_ed25519 \"root@$ip\" \"$cmd\" 2>/dev/null)\"; then\n\
+                     printf '%s\\n' \"$out\"\n\
+                     return 0\n\
+                 fi\n\
+                 usleep 400000\n\
+                 t=$((t + 1))\n\
+             done\n\
+             return 1\n\
+         }\n\
+         o1=\"$(run_ssh 192.168.5.2 'echo VM1_ISOLATED > /root/vm_id.txt && echo NPROC=$(nproc) && ip -4 addr show eth0 && ping -c 2 192.168.5.1')\"\n\
+         o2=\"$(run_ssh 192.168.6.2 'echo VM2_ISOLATED > /root/vm_id.txt && echo NPROC=$(nproc) && ip -4 addr show eth0 && ping -c 2 192.168.6.1')\"\n\
+         printf '%s\\n' \"$o1\" | grep -q 'NPROC=2'\n\
+         printf '%s\\n' \"$o1\" | grep -q '192.168.5.2'\n\
+         printf '%s\\n' \"$o1\" | grep -q 'bytes from 192.168.5.1'\n\
+         printf '%s\\n' \"$o2\" | grep -q 'NPROC=2'\n\
+         printf '%s\\n' \"$o2\" | grep -q '192.168.6.2'\n\
+         printf '%s\\n' \"$o2\" | grep -q 'bytes from 192.168.6.1'\n\
+         [ \"$(run_ssh 192.168.5.2 'cat /root/vm_id.txt')\" = \"VM1_ISOLATED\" ]\n\
+         [ \"$(run_ssh 192.168.6.2 'cat /root/vm_id.txt')\" = \"VM2_ISOLATED\" ]\n\
+         run_ssh 192.168.5.2 'poweroff' || true\n\
+         run_ssh 192.168.6.2 'poweroff' || true\n\
+         echo \"L1_LOCAL_SSH_TWO_OK\"\n",
+    )
+    .expect("failed to write verify-two-local.sh");
+
+    let finish_two_sh = stage_dir.join("finish-two.sh");
+    fs::write(
+        &finish_two_sh,
+        "#!/bin/sh\n\
+         set -e\n\
+         i=0\n\
+         while [ ! -f /tmp/l2-1.rc ] || [ ! -f /tmp/l2-2.rc ]; do\n\
+             [ \"$i\" -lt 300 ] || { echo \"L2_WAIT_EXIT_TIMEOUT\"; cat /tmp/l2-1.serial /tmp/l2-2.serial 2>/dev/null || true; exit 1; }\n\
+             usleep 100000\n\
+             i=$((i + 1))\n\
+         done\n\
+         [ \"$(cat /tmp/l2-1.rc)\" = \"0\" ] || { echo \"L2_1_BAD_RC=$(cat /tmp/l2-1.rc)\"; cat /tmp/l2-1.serial /tmp/vmm-l2-1.log; exit 1; }\n\
+         [ \"$(cat /tmp/l2-2.rc)\" = \"0\" ] || { echo \"L2_2_BAD_RC=$(cat /tmp/l2-2.rc)\"; cat /tmp/l2-2.serial /tmp/vmm-l2-2.log; exit 1; }\n\
+         grep -q \"reboot: Power down\" /tmp/l2-1.serial\n\
+         grep -q \"reboot: Power down\" /tmp/l2-2.serial\n\
+         rmmod airlock\n\
+         echo \"L1_TWO_ALPINE_CLEAN_EXIT\"\n",
+    )
+    .expect("failed to write finish-two.sh");
+
+    let l1_stage = stage_dir.join("l1-ext4");
+    stage_alpine_raw(
+        &AlpineStageSpec {
+            src_alpine_raw: &src_alpine,
+            dst_alpine_raw: &l1_template_raw,
+            resize_bytes: Some(3584 * 1024 * 1024),
+            ssh_priv_key: Some(&ssh_key),
+            allow_tcp_forwarding: true,
+            autologin_shell_script: Some("/opt/airlock/l1-shell.sh"),
+            custom_interfaces: None,
+            extra_dirs: &["/opt", "/opt/airlock"],
+            extra_files: &[
+                AlpineStageFile {
+                    src: &l1_shell,
+                    dst_in_guest: "/opt/airlock/l1-shell.sh",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &airlock.airlock_ko,
+                    dst_in_guest: "/opt/airlock/airlock.ko",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &host_io_cwasm,
+                    dst_in_guest: "/opt/airlock/vmm-io-host-cwasm",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &io_cwasm,
+                    dst_in_guest: "/opt/airlock/vmm-io.cwasm",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &core_motor_cwasm,
+                    dst_in_guest: "/opt/airlock/vmm-core-motor.cwasm",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &l2_bzimage,
+                    dst_in_guest: "/opt/airlock/bzImage",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &ssh_key,
+                    dst_in_guest: "/opt/airlock/id_ed25519",
+                    mode_octal: 0o600,
+                },
+                AlpineStageFile {
+                    src: &l2_disks[0],
+                    dst_in_guest: "/opt/airlock/l2-alpine-1.raw",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &l2_disks[1],
+                    dst_in_guest: "/opt/airlock/l2-alpine-2.raw",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &vm_l2_1_toml,
+                    dst_in_guest: "/opt/airlock/vm-l2-1.toml",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &vm_l2_2_toml,
+                    dst_in_guest: "/opt/airlock/vm-l2-2.toml",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &launch_two_sh,
+                    dst_in_guest: "/opt/airlock/launch-two.sh",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &l1_no_net_verify_sh,
+                    dst_in_guest: "/opt/airlock/verify-two-local.sh",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &finish_two_sh,
+                    dst_in_guest: "/opt/airlock/finish-two.sh",
+                    mode_octal: 0o755,
+                },
+            ],
+        },
+        &l1_stage,
+    );
+
+    fs::write(&stamp_path, &expected_stamp)
+        .expect("failed to write l1-airlock-two-alpine-template.stamp");
+    let _ = fs::remove_dir_all(&stage_dir);
+
+    AirlockTwoAlpineArtifacts {
+        l1_bzimage: airlock.bzimage.clone(),
+        l1_template_raw,
+        ssh_key,
+    }
+}
+
+pub fn ensure_airlock_two_alpine_artifacts() -> &'static AirlockTwoAlpineArtifacts {
+    static AIRLOCK_TWO_ALPINE: OnceLock<AirlockTwoAlpineArtifacts> = OnceLock::new();
+    AIRLOCK_TWO_ALPINE.get_or_init(build_airlock_two_alpine_artifacts)
+}
+
+/// Scenario 3: Boots disk-backed L1 Alpine Linux (`4` vCPU, `2048M`, `virtio-iommu`, `3584 MiB`),
+/// loads `airlock.ko` (`!kvm`), launches two full Alpine Linux VMs concurrently on `tap0:192.168.5.1/24`
+/// and `tap1:192.168.6.1/24`, verifies simultaneous `ping`, SSH, and disk/RAM isolation, shuts down
+/// both VMs cleanly, unloads `airlock.ko`, and powers off L1.
+pub fn boot_airlock_linux_two_concurrent_alpine_with_l0(
+    l0: L0Engine,
+    tmp: &TempTestDir,
+    has_host_tap: bool,
+) {
+    if matches!(l0, L0Engine::Wasm(_)) {
+        let _ = ensure_vmm_artifacts();
+    }
+    let art = ensure_airlock_two_alpine_artifacts();
+
+    let l1_disk = tmp.path().join("l1-airlock-two-alpine.raw");
+    copy_sparse_raw(&art.l1_template_raw, &l1_disk);
+
+    let key_copy = tmp.path().join("test.key");
+    fs::copy(&art.ssh_key, &key_copy).expect("failed to copy SSH test.key");
+    fs::set_permissions(&key_copy, fs::Permissions::from_mode(0o600))
+        .expect("failed to chmod 0600 test.key");
+
+    let mut sess = L0Session::spawn_linux(&L0LinuxLaunchSpec {
+        engine: l0,
+        tmp,
+        num_cpus: 4,
+        mem_size: "2048M",
+        bzimage: &art.l1_bzimage,
+        initramfs: None,
+        cmd_line: "console=ttyS0 root=/dev/vda3 rw",
+        iommu: true,
+        chv_rng: true,
+        disk_raw: Some(&l1_disk),
+        tap_if_name: has_host_tap.then_some("puff-tap"),
+    });
+    let state = Arc::clone(&sess.state);
+
+    let Some(mut cursor) = wait_for_serial_from(&state, 0, b"AIRLOCK_L1_READY", Duration::from_secs(45))
+    else {
+        sess.fail(
+            "airlock_two_concurrent_alpine",
+            "cwasm",
+            "L1 Alpine Linux did not reach AIRLOCK_L1_READY within 45s",
+        );
+    };
+
+    thread::sleep(Duration::from_millis(200));
+    sess.stdin
+        .write_all(b"/opt/airlock/launch-two.sh\n")
+        .expect("failed to send launch-two.sh to L1");
+    sess.stdin.flush().expect("failed to flush L1 stdin");
+
+    let Some(next_pos) = wait_for_serial_from(
+        &state,
+        cursor,
+        b"L1_TWO_ALPINE_READY",
+        Duration::from_secs(90),
+    ) else {
+        sess.fail(
+            "airlock_two_concurrent_alpine",
+            "cwasm",
+            "L1 failed to boot and verify both concurrent L2 Alpine VMs within 90s",
+        );
+    };
+    cursor = next_pos;
+
+    if has_host_tap {
+        let verify_vm1 =
+            "echo VM1_ISOLATED > /root/vm_id.txt && echo NPROC=$(nproc) && ip -4 addr show eth0 && ping -c 2 192.168.5.1";
+        let verify_vm2 =
+            "echo VM2_ISOLATED > /root/vm_id.txt && echo NPROC=$(nproc) && ip -4 addr show eth0 && ping -c 2 192.168.6.1";
+
+        let (res1, res2) = thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                run_ssh_command_with_retry(
+                    || build_airlock_l2_alpine_ssh_command_at("192.168.5.2", &key_copy, verify_vm1),
+                    Duration::from_secs(30),
+                )
+            });
+            let h2 = s.spawn(|| {
+                run_ssh_command_with_retry(
+                    || build_airlock_l2_alpine_ssh_command_at("192.168.6.2", &key_copy, verify_vm2),
+                    Duration::from_secs(30),
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+
+        let dump_l1_diag = |sess: &mut L0Session, cursor: usize| {
+            let _ = sess.stdin.write_all(
+                b"echo ===L1_DIAG_START===; ping -c 1 192.168.5.2; ping -c 1 192.168.6.2; ps; tail -n 30 /tmp/vmm-l2-1.log /tmp/vmm-l2-2.log 2>/dev/null; dmesg | tail -n 30; echo ===L1_DIAG_END===\n",
+            );
+            let _ = sess.stdin.flush();
+            let _ = wait_for_serial_from(&state, cursor, b"===L1_DIAG_END===", Duration::from_secs(10));
+        };
+
+        let out1 = match res1 {
+            Ok(o) => o,
+            Err(e) => {
+                dump_l1_diag(&mut sess, cursor);
+                sess.fail(
+                    "airlock_two_concurrent_alpine",
+                    "cwasm",
+                    format!("simultaneous SSH into L2 VM1 (192.168.5.2) failed: {e}"),
+                );
+            }
+        };
+        let out2 = match res2 {
+            Ok(o) => o,
+            Err(e) => {
+                dump_l1_diag(&mut sess, cursor);
+                sess.fail(
+                    "airlock_two_concurrent_alpine",
+                    "cwasm",
+                    format!("simultaneous SSH into L2 VM2 (192.168.6.2) failed: {e}"),
+                );
+            }
+        };
+        if !out1.contains("NPROC=2")
+            || !out1.contains("192.168.5.2")
+            || !out1.contains("bytes from 192.168.5.1")
+        {
+            sess.fail(
+                "airlock_two_concurrent_alpine",
+                "cwasm",
+                format!("unexpected L2 VM1 SSH output: {out1:?}"),
+            );
+        }
+        if !out2.contains("NPROC=2")
+            || !out2.contains("192.168.6.2")
+            || !out2.contains("bytes from 192.168.6.1")
+        {
+            sess.fail(
+                "airlock_two_concurrent_alpine",
+                "cwasm",
+                format!("unexpected L2 VM2 SSH output: {out2:?}"),
+            );
+        }
+
+        let (id1, id2) = thread::scope(|s| {
+            let h1 = s.spawn(|| {
+                run_ssh_command_with_retry(
+                    || {
+                        build_airlock_l2_alpine_ssh_command_at(
+                            "192.168.5.2",
+                            &key_copy,
+                            "cat /root/vm_id.txt",
+                        )
+                    },
+                    Duration::from_secs(20),
+                )
+            });
+            let h2 = s.spawn(|| {
+                run_ssh_command_with_retry(
+                    || {
+                        build_airlock_l2_alpine_ssh_command_at(
+                            "192.168.6.2",
+                            &key_copy,
+                            "cat /root/vm_id.txt",
+                        )
+                    },
+                    Duration::from_secs(20),
+                )
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        let id1_str = id1.as_ref().ok().map(|s| s.trim().to_string());
+        let id2_str = id2.as_ref().ok().map(|s| s.trim().to_string());
+        if id1_str.as_deref() != Some("VM1_ISOLATED") || id2_str.as_deref() != Some("VM2_ISOLATED") {
+            dump_l1_diag(&mut sess, cursor);
+            sess.fail(
+                "airlock_two_concurrent_alpine",
+                "cwasm",
+                format!("disk/RAM isolation marker mismatch: vm1={id1:?} vm2={id2:?}"),
+            );
+        }
+
+        thread::scope(|s| {
+            s.spawn(|| {
+                let _ = build_airlock_l2_alpine_ssh_command_at("192.168.5.2", &key_copy, "poweroff")
+                    .status();
+            });
+            s.spawn(|| {
+                let _ = build_airlock_l2_alpine_ssh_command_at("192.168.6.2", &key_copy, "poweroff")
+                    .status();
+            });
+        });
+    } else {
+        sess.stdin
+            .write_all(b"/opt/airlock/verify-two-local.sh\n")
+            .expect("failed to send verify-two-local.sh to L1");
+        sess.stdin.flush().expect("failed to flush L1 stdin");
+
+        let Some(next_pos) = wait_for_serial_from(
+            &state,
+            cursor,
+            b"L1_LOCAL_SSH_TWO_OK",
+            Duration::from_secs(60),
+        ) else {
+            sess.fail(
+                "airlock_two_concurrent_alpine",
+                "cwasm",
+                "L1 local SSH verification for both Alpine VMs failed in VMM_TEST_NO_NET mode",
+            );
+        };
+        cursor = next_pos;
+    }
+
+    sess.stdin
+        .write_all(b"/opt/airlock/finish-two.sh\n")
+        .expect("failed to send finish-two.sh to L1");
+    sess.stdin.flush().expect("failed to flush L1 stdin");
+
+    if wait_for_serial_from(
+        &state,
+        cursor,
+        b"L1_TWO_ALPINE_CLEAN_EXIT",
+        Duration::from_secs(40),
+    )
+    .is_none()
+    {
+        sess.fail(
+            "airlock_two_concurrent_alpine",
+            "cwasm",
+            "L1 failed to wait for both L2 Alpine VMs and unload airlock.ko",
+        );
+    }
+
+    sess.finish_from_l1_linux("airlock_two_concurrent_alpine", "cwasm");
+}
+
+#[derive(Debug, Clone)]
+pub struct AirlockConcurrentPtInitrdArtifacts {
+    pub l1_bzimage: PathBuf,
+    pub l1_template_raw: PathBuf,
+    pub ssh_key: PathBuf,
+}
+
+fn build_airlock_concurrent_pt_initrd_artifacts() -> AirlockConcurrentPtInitrdArtifacts {
+    let airlock = ensure_airlock_base_artifacts();
+    let vmm_dir = ensure_vmm_artifacts();
+    let blobs = linux_blobs_dir();
+
+    let ssh_key = airlock.ssh_key.clone();
+    let src_alpine = blobs.join("alpine.raw");
+    let l2_bzimage = blobs.join("bzImage");
+    let l2_initramfs = blobs.join("initramfs.cpio.gz");
+    let host_io_cwasm = vmm_dir.join("vmm-io-host-cwasm");
+    let io_cwasm = vmm_dir.join("vmm-io.cwasm");
+    let core_motor_cwasm = vmm_dir.join("vmm-core-motor.cwasm");
+
+    for required in [
+        &ssh_key,
+        &src_alpine,
+        &l2_bzimage,
+        &l2_initramfs,
+        &host_io_cwasm,
+        &io_cwasm,
+        &core_motor_cwasm,
+    ] {
+        assert!(
+            required.is_file(),
+            "missing required Airlock concurrent pt+initrd artifact '{}'",
+            required.display()
+        );
+    }
+
+    let l1_template_raw = airlock
+        .dir
+        .join("l1-airlock-concurrent-pt-initrd-template.raw");
+    let stamp_path = airlock
+        .dir
+        .join("l1-airlock-concurrent-pt-initrd-template.stamp");
+    let expected_stamp = [
+        "v1",
+        &file_fingerprint(&airlock.airlock_ko),
+        &file_fingerprint(&host_io_cwasm),
+        &file_fingerprint(&io_cwasm),
+        &file_fingerprint(&core_motor_cwasm),
+        &file_fingerprint(&l2_bzimage),
+        &file_fingerprint(&l2_initramfs),
+        &file_fingerprint(&src_alpine),
+        &file_fingerprint(&ssh_key),
+    ]
+    .join("\n");
+
+    if l1_template_raw.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(expected_stamp.as_str())
+    {
+        return AirlockConcurrentPtInitrdArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let stage_dir = airlock.dir.join("airlock-concurrent-pt-initrd-stage");
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)
+        .expect("failed to create target/airlock/airlock-concurrent-pt-initrd-stage");
+
+    let l2_alpine = stage_dir.join("l2-alpine.raw");
+    let l2_stage = stage_dir.join("l2-ext4");
+    stage_alpine_raw(
+        &AlpineStageSpec {
+            src_alpine_raw: &src_alpine,
+            dst_alpine_raw: &l2_alpine,
+            resize_bytes: None,
+            ssh_priv_key: Some(&ssh_key),
+            allow_tcp_forwarding: false,
+            autologin_shell_script: None,
+            custom_interfaces: None,
+            extra_dirs: &[],
+            extra_files: &[],
+        },
+        &l2_stage,
+    );
+
+    let l1_shell = stage_dir.join("l1-shell.sh");
+    fs::write(
+        &l1_shell,
+        "#!/bin/sh\n\
+         export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\
+         echo \"AIRLOCK_L1_READY\"\n\
+         cd /opt/airlock 2>/dev/null || true\n\
+         exec /bin/sh\n",
+    )
+    .expect("failed to write l1-shell.sh");
+
+    let vm_l2_pt_toml = stage_dir.join("vm-l2.toml");
+    fs::write(
+        &vm_l2_pt_toml,
+        "log_file = \"/tmp/vmm-l2-pt.log\"\n\
+         log_level = \"info\"\n\
+         kernel = \"/opt/airlock/bzImage\"\n\
+         cmd_line = \"console=ttyS0 root=/dev/vda3 rw quiet\"\n\
+         num_cpus = 2\n\
+         mem_size = \"256M\"\n\
+         pci = [\"00:03.0\"]\n\
+         blk = [\"/opt/airlock/l2-alpine.raw\"]\n",
+    )
+    .expect("failed to write vm-l2.toml");
+
+    let vm_l2_initrd_toml = stage_dir.join("vm-l2-initrd.toml");
+    fs::write(
+        &vm_l2_initrd_toml,
+        "log_file = \"/tmp/vmm-l2-initrd.log\"\n\
+         log_level = \"info\"\n\
+         kernel = \"/opt/airlock/bzImage\"\n\
+         initramfs = \"/opt/airlock/initramfs.cpio.gz\"\n\
+         cmd_line = \"console=ttyS0 rdinit=/init quiet\"\n\
+         num_cpus = 2\n\
+         mem_size = \"256M\"\n\
+         blk = []\n",
+    )
+    .expect("failed to write vm-l2-initrd.toml");
+
+    let launch_pt_initrd_sh = stage_dir.join("launch-pt-initrd.sh");
+    fs::write(
+        &launch_pt_initrd_sh,
+        "#!/bin/sh\n\
+         set -e\n\
+         dmesg | grep -q virtio_iommu\n\
+         ! lsmod | grep -q '^kvm'\n\
+         if [ -e /sys/bus/pci/devices/0000:00:03.0/driver ] && ! readlink /sys/bus/pci/devices/0000:00:03.0/driver | grep -q pci-stub; then\n\
+             echo 0000:00:03.0 > /sys/bus/pci/devices/0000:00:03.0/driver/unbind\n\
+         fi\n\
+         ! ip link show eth0 >/dev/null 2>&1\n\
+         insmod /opt/airlock/airlock.ko\n\
+         rm -f /tmp/vm2.in /tmp/vm1.rc /tmp/vm2.rc /tmp/vm1.out /tmp/vm2.out\n\
+         mkfifo /tmp/vm2.in\n\
+         exec 4<>/tmp/vm2.in\n\
+         ( /opt/airlock/vmm-io-host-cwasm --airlock -c /opt/airlock/vm-l2.toml < /dev/null > /tmp/vm1.out 2>&1; echo $? > /tmp/vm1.rc.tmp && mv /tmp/vm1.rc.tmp /tmp/vm1.rc ) &\n\
+         pid1=$!\n\
+         ( /opt/airlock/vmm-io-host-cwasm --airlock -c /opt/airlock/vm-l2-initrd.toml <&4 > /tmp/vm2.out 2>&1; echo $? > /tmp/vm2.rc.tmp && mv /tmp/vm2.rc.tmp /tmp/vm2.rc ) &\n\
+         pid2=$!\n\
+         ready=0\n\
+         i=0\n\
+         while [ \"$i\" -lt 600 ]; do\n\
+             if grep -q \"alpine-vm login:\" /tmp/vm1.out 2>/dev/null \\\n\
+                 && grep -q \"BusyBox initramfs booted successfully in WASM VMM!\" /tmp/vm2.out 2>/dev/null; then\n\
+                 ready=1\n\
+                 break\n\
+             fi\n\
+             if ! kill -0 \"$pid1\" 2>/dev/null || ! kill -0 \"$pid2\" 2>/dev/null; then\n\
+                 echo \"PT_INITRD_EARLY_EXIT\"\n\
+                 cat /tmp/vm1.out /tmp/vm2.out /tmp/vmm-l2-pt.log /tmp/vmm-l2-initrd.log 2>/dev/null || true\n\
+                 exit 1\n\
+             fi\n\
+             usleep 100000\n\
+             i=$((i + 1))\n\
+         done\n\
+         [ \"$ready\" -eq 1 ] || { echo \"PT_INITRD_TIMEOUT\"; cat /tmp/vm1.out /tmp/vm2.out 2>/dev/null || true; exit 1; }\n\
+         kill -0 \"$pid1\"\n\
+         kill -0 \"$pid2\"\n\
+         comms=\"$(cat /proc/[0-9]*/comm 2>/dev/null || true)\"\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-vcpu/1-'\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-vcpu/2-'\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-rx/1$'\n\
+         printf '%s\\n' \"$comms\" | grep -q '^airlock-rx/2$'\n\
+         echo \"AIRLOCK_PT_PLUS_INITRD_OVERLAP_OK\"\n\
+         usleep 300000\n\
+         printf 'dd if=/dev/zero bs=1M count=8 2>/dev/null | md5sum; echo L2_INITRD_CONCURRENT_OK_$(uname -s)_$(nproc)\\n' >&4\n\
+         j=0\n\
+         while ! grep -q \"L2_INITRD_CONCURRENT_OK_Linux_2\" /tmp/vm2.out 2>/dev/null; do\n\
+             [ \"$j\" -lt 200 ] || { echo \"INITRD_CMD_TIMEOUT\"; cat /tmp/vm2.out 2>/dev/null || true; exit 1; }\n\
+             usleep 100000\n\
+             j=$((j + 1))\n\
+         done\n\
+         echo \"L1_INITRD_WORKLOAD_OK\"\n",
+    )
+    .expect("failed to write launch-pt-initrd.sh");
+
+    let finish_pt_initrd_sh = stage_dir.join("finish-pt-initrd.sh");
+    fs::write(
+        &finish_pt_initrd_sh,
+        "#!/bin/sh\n\
+         set -e\n\
+         printf 'poweroff -f\\n' > /tmp/vm2.in\n\
+         i=0\n\
+         while [ ! -f /tmp/vm1.rc ] || [ ! -f /tmp/vm2.rc ]; do\n\
+             [ \"$i\" -lt 300 ] || { echo \"PT_INITRD_EXIT_TIMEOUT\"; cat /tmp/vm1.out /tmp/vm2.out 2>/dev/null || true; exit 1; }\n\
+             usleep 100000\n\
+             i=$((i + 1))\n\
+         done\n\
+         [ \"$(cat /tmp/vm1.rc)\" = \"0\" ] || { echo \"VM1_BAD_RC=$(cat /tmp/vm1.rc)\"; cat /tmp/vm1.out /tmp/vmm-l2-pt.log; exit 1; }\n\
+         [ \"$(cat /tmp/vm2.rc)\" = \"0\" ] || { echo \"VM2_BAD_RC=$(cat /tmp/vm2.rc)\"; cat /tmp/vm2.out /tmp/vmm-l2-initrd.log; exit 1; }\n\
+         grep -q \"reboot: Power down\" /tmp/vm1.out\n\
+         grep -q \"reboot: Power down\" /tmp/vm2.out\n\
+         dmesg | grep -q 'airlock: attached passthrough PCI 0000:00:03.0'\n\
+         rmmod airlock\n\
+         echo \"L1_RMMOD_AFTER_PT_INITRD_OK\"\n",
+    )
+    .expect("failed to write finish-pt-initrd.sh");
+
+    let l1_stage = stage_dir.join("l1-ext4");
+    stage_alpine_raw(
+        &AlpineStageSpec {
+            src_alpine_raw: &src_alpine,
+            dst_alpine_raw: &l1_template_raw,
+            resize_bytes: Some(2560 * 1024 * 1024),
+            ssh_priv_key: None,
+            allow_tcp_forwarding: false,
+            autologin_shell_script: Some("/opt/airlock/l1-shell.sh"),
+            custom_interfaces: Some("auto lo\niface lo inet loopback\n"),
+            extra_dirs: &["/opt", "/opt/airlock"],
+            extra_files: &[
+                AlpineStageFile {
+                    src: &l1_shell,
+                    dst_in_guest: "/opt/airlock/l1-shell.sh",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &airlock.airlock_ko,
+                    dst_in_guest: "/opt/airlock/airlock.ko",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &host_io_cwasm,
+                    dst_in_guest: "/opt/airlock/vmm-io-host-cwasm",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &io_cwasm,
+                    dst_in_guest: "/opt/airlock/vmm-io.cwasm",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &core_motor_cwasm,
+                    dst_in_guest: "/opt/airlock/vmm-core-motor.cwasm",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &l2_bzimage,
+                    dst_in_guest: "/opt/airlock/bzImage",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &l2_initramfs,
+                    dst_in_guest: "/opt/airlock/initramfs.cpio.gz",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &l2_alpine,
+                    dst_in_guest: "/opt/airlock/l2-alpine.raw",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &vm_l2_pt_toml,
+                    dst_in_guest: "/opt/airlock/vm-l2.toml",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &vm_l2_initrd_toml,
+                    dst_in_guest: "/opt/airlock/vm-l2-initrd.toml",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &launch_pt_initrd_sh,
+                    dst_in_guest: "/opt/airlock/launch-pt-initrd.sh",
+                    mode_octal: 0o755,
+                },
+                AlpineStageFile {
+                    src: &finish_pt_initrd_sh,
+                    dst_in_guest: "/opt/airlock/finish-pt-initrd.sh",
+                    mode_octal: 0o755,
+                },
+            ],
+        },
+        &l1_stage,
+    );
+
+    fs::write(&stamp_path, &expected_stamp)
+        .expect("failed to write l1-airlock-concurrent-pt-initrd-template.stamp");
+    let _ = fs::remove_dir_all(&stage_dir);
+
+    AirlockConcurrentPtInitrdArtifacts {
+        l1_bzimage: airlock.bzimage.clone(),
+        l1_template_raw,
+        ssh_key,
+    }
+}
+
+pub fn ensure_airlock_concurrent_pt_initrd_artifacts()
+-> &'static AirlockConcurrentPtInitrdArtifacts {
+    static AIRLOCK_PT_INITRD: OnceLock<AirlockConcurrentPtInitrdArtifacts> = OnceLock::new();
+    AIRLOCK_PT_INITRD.get_or_init(build_airlock_concurrent_pt_initrd_artifacts)
+}
+
+/// Scenario 4: Boots disk-backed L1 Alpine Linux (`4` vCPU, `1536M`, `virtio-iommu`,
+/// `pci-stub.ids=1af4:1041`), loads `airlock.ko` (`!kvm`), and runs VM 1 (Alpine with
+/// passed-through `00:03.0` `virtio-net` over MSI-X + IOMMU) concurrently with VM 2 (emulated
+/// Linux `bzImage` + `initramfs`), verifying simultaneous direct L0 -> VM1 SSH and VM2 shell
+/// execution, clean shutdowns, `rmmod airlock`, and L1 -> L0 ACPI S5 shutdown.
+pub fn boot_airlock_linux_concurrent_passthrough_and_initrd_with_l0(
+    l0: L0Engine,
+    tmp: &TempTestDir,
+) {
+    if matches!(l0, L0Engine::Wasm(_)) {
+        let _ = ensure_vmm_artifacts();
+    }
+    let art = ensure_airlock_concurrent_pt_initrd_artifacts();
+
+    let l1_disk = tmp.path().join("l1-airlock-pt-initrd.raw");
+    copy_sparse_raw(&art.l1_template_raw, &l1_disk);
+
+    let key_copy = tmp.path().join("test.key");
+    fs::copy(&art.ssh_key, &key_copy).expect("failed to copy SSH test.key");
+    fs::set_permissions(&key_copy, fs::Permissions::from_mode(0o600))
+        .expect("failed to chmod 0600 test.key");
+
+    let mut sess = L0Session::spawn_linux(&L0LinuxLaunchSpec {
+        engine: l0,
+        tmp,
+        num_cpus: 4,
+        mem_size: "1536M",
+        bzimage: &art.l1_bzimage,
+        initramfs: None,
+        cmd_line: "console=ttyS0 root=/dev/vda3 rw pci-stub.ids=1af4:1041",
+        iommu: true,
+        chv_rng: true,
+        disk_raw: Some(&l1_disk),
+        tap_if_name: Some("puff-tap"),
+    });
+    let state = Arc::clone(&sess.state);
+
+    let Some(mut cursor) = wait_for_serial_from(&state, 0, b"AIRLOCK_L1_READY", Duration::from_secs(45))
+    else {
+        sess.fail(
+            "airlock_concurrent_pt_initrd",
+            "cwasm",
+            "L1 Alpine Linux did not reach AIRLOCK_L1_READY within 45s",
+        );
+    };
+
+    thread::sleep(Duration::from_millis(200));
+    sess.stdin
+        .write_all(b"/opt/airlock/launch-pt-initrd.sh\n")
+        .expect("failed to send launch-pt-initrd.sh to L1");
+    sess.stdin.flush().expect("failed to flush L1 stdin");
+
+    let Some(next_pos) = wait_for_serial_from(
+        &state,
+        cursor,
+        b"AIRLOCK_PT_PLUS_INITRD_OVERLAP_OK",
+        Duration::from_secs(90),
+    ) else {
+        sess.fail(
+            "airlock_concurrent_pt_initrd",
+            "cwasm",
+            "L1 failed to bring up both passthrough VM1 and initrd VM2 concurrently within 90s",
+        );
+    };
+    cursor = next_pos;
+
+    let verify_pt =
+        "ping -c 2 192.168.8.1 && test -b /dev/vda3 && echo L2_PT_CONCURRENT_OK_$(uname -s)_$(nproc)";
+    let ssh_out = match run_ssh_command_with_retry(
+        || build_direct_alpine_ssh_command(&key_copy, verify_pt),
+        Duration::from_secs(30),
+    ) {
+        Ok(o) => o,
+        Err(e) => sess.fail(
+            "airlock_concurrent_pt_initrd",
+            "cwasm",
+            format!("direct L0 -> VM1 SSH (root@192.168.8.2:22) failed: {e}"),
+        ),
+    };
+    if !ssh_out.contains("bytes from 192.168.8.1") || !ssh_out.contains("L2_PT_CONCURRENT_OK_Linux_2")
+    {
+        sess.fail(
+            "airlock_concurrent_pt_initrd",
+            "cwasm",
+            format!("unexpected direct VM1 SSH output: {ssh_out:?}"),
+        );
+    }
+
+    let Some(next_pos) = wait_for_serial_from(
+        &state,
+        cursor,
+        b"L1_INITRD_WORKLOAD_OK",
+        Duration::from_secs(30),
+    ) else {
+        sess.fail(
+            "airlock_concurrent_pt_initrd",
+            "cwasm",
+            "concurrent VM2 initrd did not complete L2_INITRD_CONCURRENT_OK_Linux_2 within 30s",
+        );
+    };
+    cursor = next_pos;
+
+    let _ = build_direct_alpine_ssh_command(&key_copy, "poweroff").status();
+
+    sess.stdin
+        .write_all(b"/opt/airlock/finish-pt-initrd.sh\n")
+        .expect("failed to send finish-pt-initrd.sh to L1");
+    sess.stdin.flush().expect("failed to flush L1 stdin");
+
+    if wait_for_serial_from(
+        &state,
+        cursor,
+        b"L1_RMMOD_AFTER_PT_INITRD_OK",
+        Duration::from_secs(40),
+    )
+    .is_none()
+    {
+        sess.fail(
+            "airlock_concurrent_pt_initrd",
+            "cwasm",
+            "L1 shell did not cleanly shut down both VMs and unload airlock.ko",
+        );
+    }
+
+    sess.finish_from_l1_linux("airlock_concurrent_pt_initrd", "cwasm");
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
