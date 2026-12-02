@@ -396,6 +396,7 @@ impl FwCfg {
 
     fn do_dma(&mut self) {
         let dma_address = self.dma_address;
+        self.dma_address = 0;
         let dma_access: FwCfgDmaAccess = match self.memory.read_t(dma_address) {
             Ok(access) => access,
             Err(e) => {
