@@ -37,7 +37,7 @@ use kapi::{
 use vcpu_thread::{
     on_i2c_eventfd_wakeup, rx_kthread_main, vcpu_kthread_main, RxRouterCtx, VcpuRunner,
 };
-use wasm_runtime::{CwasmCodeBacking, LinuxWasmRuntime};
+use wasm_runtime::{CachedCwasm, LinuxWasmRuntime};
 
 const MIN_RAM_BYTES: u64 = 4 << 20;
 const MAX_RAM_BYTES: u64 = 64 << 30;
@@ -125,11 +125,13 @@ impl VmInstance {
             None
         };
 
-        let cwasm_backing = CwasmCodeBacking::from_user(req.cwasm_uaddr, req.cwasm_size as usize)
-            .map_err(|e| {
-            kerr!("failed loading .cwasm: {e}");
-            -22
-        })?;
+        let cached_cwasm =
+            CachedCwasm::get_or_load_from_user(req.cwasm_uaddr, req.cwasm_size as usize).map_err(
+                |e| {
+                    kerr!("failed loading .cwasm: {e}");
+                    -22
+                },
+            )?;
 
         let rx_wq = Arc::new(WaitQueue::new()?);
         let c2i_efd = EventfdBinding::bind(req.c2i_eventfd, None, null_mut())?;
@@ -143,7 +145,7 @@ impl VmInstance {
         let bridge = Arc::new(LinuxCoreBridge::new(shm_mem, payload_mem, hv.clone()));
 
         let (wasm, vcpu_workers) =
-            LinuxWasmRuntime::instantiate(cwasm_backing, hv.clone(), bridge.clone()).map_err(
+            LinuxWasmRuntime::instantiate(cached_cwasm, hv.clone(), bridge.clone()).map_err(
                 |e| {
                     kerr!("LinuxWasmRuntime::instantiate failed: {e}");
                     -22
@@ -309,6 +311,7 @@ pub unsafe extern "C" fn airlock_rust_init() -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn airlock_rust_exit() {
     DETECTED_CAPS.store(0, Ordering::Release);
+    wasm_runtime::clear_cwasm_cache();
 }
 
 #[no_mangle]

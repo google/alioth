@@ -170,9 +170,16 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
 
 /* Executable `.cwasm` W^X code backing (`vmap` + `lookup_address` PAGE_KERNEL_ROX) */
 struct airlock_exec_buf;
+int airlock_kapi_copy_from_user(void *dst, u64 uaddr, size_t len);
+void airlock_kapi_cwasm_cache_lock(void);
+void airlock_kapi_cwasm_cache_unlock(void);
+void airlock_kapi_inc_cwasm_cache(bool hit);
 int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
                                       struct airlock_exec_buf **out_buf,
                                       void **out_ro_ptr);
+int airlock_kapi_exec_alloc_from_kernel(const void *src, size_t byte_len,
+                                        struct airlock_exec_buf **out_buf,
+                                        void **out_ro_ptr);
 int airlock_kapi_exec_set_rx(struct airlock_exec_buf *buf, size_t offset,
                              size_t len, bool executable);
 void airlock_kapi_exec_free(struct airlock_exec_buf *buf);

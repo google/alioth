@@ -1310,14 +1310,19 @@ static void airlock_flush_tlb_range_cpu(void *info)
         asm volatile("invlpg (%0)" :: "r"(addr) : "memory");
 }
 
-int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
-                                      struct airlock_exec_buf **out_buf,
-                                      void **out_ro_ptr)
+static int airlock_exec_alloc_common(const void *ksrc,
+                                     const void __user *usrc,
+                                     size_t byte_len,
+                                     struct airlock_exec_buf **out_buf,
+                                     void **out_ro_ptr)
 {
     struct airlock_exec_buf *buf;
     unsigned int nr_pages, i;
     size_t rem;
+    int err = -EFAULT;
 
+    if (!out_buf || !out_ro_ptr || (!ksrc && !usrc))
+        return -EINVAL;
     if (!byte_len || byte_len > (16UL << 20))
         return -EINVAL;
 
@@ -1337,21 +1342,32 @@ int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
     rem = byte_len;
     for (i = 0; i < nr_pages; i++) {
         size_t chunk = min_t(size_t, rem, PAGE_SIZE);
+        void *kpage;
 
         buf->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        if (!buf->pages[i])
+        if (!buf->pages[i]) {
+            err = -ENOMEM;
             goto err_free;
-        if (chunk && copy_from_user(page_address(buf->pages[i]),
-                                    (const u8 __user *)uptr + ((size_t)i << PAGE_SHIFT),
-                                    chunk)) {
-            goto err_free;
+        }
+        if (chunk) {
+            kpage = page_address(buf->pages[i]);
+            if (ksrc) {
+                memcpy(kpage, (const u8 *)ksrc + ((size_t)i << PAGE_SHIFT), chunk);
+            } else if (copy_from_user(kpage,
+                                      (const u8 __user *)usrc + ((size_t)i << PAGE_SHIFT),
+                                      chunk)) {
+                err = -EFAULT;
+                goto err_free;
+            }
         }
         rem -= chunk;
     }
 
     buf->vaddr = vmap(buf->pages, nr_pages, VM_MAP, PAGE_KERNEL_RO);
-    if (!buf->vaddr)
+    if (!buf->vaddr) {
+        err = -ENOMEM;
         goto err_free;
+    }
 
     *out_buf = buf;
     *out_ro_ptr = buf->vaddr;
@@ -1364,7 +1380,44 @@ err_free:
     }
     kvfree(buf->pages);
     kfree(buf);
-    return -EFAULT;
+    return err;
+}
+
+int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
+                                      struct airlock_exec_buf **out_buf,
+                                      void **out_ro_ptr)
+{
+    return airlock_exec_alloc_common(NULL, uptr, byte_len, out_buf, out_ro_ptr);
+}
+
+int airlock_kapi_exec_alloc_from_kernel(const void *src, size_t byte_len,
+                                        struct airlock_exec_buf **out_buf,
+                                        void **out_ro_ptr)
+{
+    return airlock_exec_alloc_common(src, NULL, byte_len, out_buf, out_ro_ptr);
+}
+
+int airlock_kapi_copy_from_user(void *dst, u64 uaddr, size_t len)
+{
+    if (!len)
+        return 0;
+    if (!dst || !uaddr)
+        return -EINVAL;
+    if (copy_from_user(dst, (const void __user *)(uintptr_t)uaddr, len))
+        return -EFAULT;
+    return 0;
+}
+
+static DEFINE_MUTEX(airlock_cwasm_cache_mutex);
+
+void airlock_kapi_cwasm_cache_lock(void)
+{
+    mutex_lock(&airlock_cwasm_cache_mutex);
+}
+
+void airlock_kapi_cwasm_cache_unlock(void)
+{
+    mutex_unlock(&airlock_cwasm_cache_mutex);
 }
 
 int airlock_kapi_exec_set_rx(struct airlock_exec_buf *buf, size_t offset,
@@ -1498,6 +1551,8 @@ static void airlock_wasm_sleep_end(u64 saved)
 
 static atomic64_t airlock_stage2_faults_2m = ATOMIC64_INIT(0);
 static atomic64_t airlock_stage2_faults_4k = ATOMIC64_INIT(0);
+static atomic64_t airlock_cwasm_cache_hits = ATOMIC64_INIT(0);
+static atomic64_t airlock_cwasm_cache_misses = ATOMIC64_INIT(0);
 
 static int airlock_atomic64_param_get(char *buf, const struct kernel_param *kp)
 {
@@ -1518,12 +1573,28 @@ module_param_cb(stage2_faults_4k, &airlock_atomic64_param_ops,
                 &airlock_stage2_faults_4k, 0444);
 MODULE_PARM_DESC(stage2_faults_4k, "Number of 4 KiB Stage-2 demand faults handled");
 
+module_param_cb(cwasm_cache_hits, &airlock_atomic64_param_ops,
+                &airlock_cwasm_cache_hits, 0444);
+MODULE_PARM_DESC(cwasm_cache_hits, "Number of .cwasm cache hits");
+
+module_param_cb(cwasm_cache_misses, &airlock_atomic64_param_ops,
+                &airlock_cwasm_cache_misses, 0444);
+MODULE_PARM_DESC(cwasm_cache_misses, "Number of .cwasm cache misses");
+
 void airlock_kapi_inc_stage2_fault(bool is_2m)
 {
     if (is_2m)
         atomic64_inc(&airlock_stage2_faults_2m);
     else
         atomic64_inc(&airlock_stage2_faults_4k);
+}
+
+void airlock_kapi_inc_cwasm_cache(bool hit)
+{
+    if (hit)
+        atomic64_inc(&airlock_cwasm_cache_hits);
+    else
+        atomic64_inc(&airlock_cwasm_cache_misses);
 }
 
 struct airlock_pinned_mem {

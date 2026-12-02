@@ -240,8 +240,18 @@ unsafe extern "C" {
         vmcs_initialized: *mut u8,
     ) -> i32;
 
+    pub fn airlock_kapi_copy_from_user(dst: *mut c_void, uaddr: u64, len: usize) -> i32;
+    pub fn airlock_kapi_cwasm_cache_lock();
+    pub fn airlock_kapi_cwasm_cache_unlock();
+    pub fn airlock_kapi_inc_cwasm_cache(hit: bool);
     pub fn airlock_kapi_exec_alloc_from_user(
         uptr: *const u8,
+        byte_len: usize,
+        out_buf: *mut *mut AirlockExecBuf,
+        out_ro_ptr: *mut *mut u8,
+    ) -> i32;
+    pub fn airlock_kapi_exec_alloc_from_kernel(
+        src: *const u8,
         byte_len: usize,
         out_buf: *mut *mut AirlockExecBuf,
         out_ro_ptr: *mut *mut u8,
@@ -378,6 +388,36 @@ pub fn log_err_str(s: &str) {
 pub fn inc_stage2_fault(is_2m: bool) {
     unsafe {
         airlock_kapi_inc_stage2_fault(is_2m);
+    }
+}
+
+#[inline]
+pub fn copy_from_user(dst: &mut [u8], uaddr: u64) -> Result<(), i32> {
+    let rc = unsafe { airlock_kapi_copy_from_user(dst.as_mut_ptr() as *mut c_void, uaddr, dst.len()) };
+    if rc < 0 { Err(rc) } else { Ok(()) }
+}
+
+#[inline]
+pub fn inc_cwasm_cache(hit: bool) {
+    unsafe {
+        airlock_kapi_inc_cwasm_cache(hit);
+    }
+}
+
+pub struct CwasmCacheGuard;
+
+impl CwasmCacheGuard {
+    #[inline]
+    pub fn lock() -> Self {
+        unsafe { airlock_kapi_cwasm_cache_lock() };
+        Self
+    }
+}
+
+impl Drop for CwasmCacheGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { airlock_kapi_cwasm_cache_unlock() };
     }
 }
 

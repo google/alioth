@@ -9,9 +9,11 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::mem::{align_of, size_of};
 use core::ptr::{null_mut, NonNull};
 
+use sha2::{Digest, Sha256};
 use vmm_core::host::abi::{VcpuCommPage, VmmInitDesc, VMM_CORE_ABI_VERSION};
 use vmm_core::host::{HvError, VmmCoreBridge, VmmHostCore};
 use wasmtime::{
@@ -23,8 +25,9 @@ use crate::host_impl::{
     register_bridge_imports, register_core_imports, CoreBridgeWasmCtx, CoreHvWasmCtx,
 };
 use crate::kapi::{
-    airlock_kapi_exec_alloc_from_user, airlock_kapi_exec_free, airlock_kapi_exec_set_rx,
-    AirlockExecBuf, SpinLock, WasmCallGuard, PAGE_SIZE_4K,
+    airlock_kapi_exec_alloc_from_kernel, airlock_kapi_exec_alloc_from_user,
+    airlock_kapi_exec_free, airlock_kapi_exec_set_rx, copy_from_user, inc_cwasm_cache,
+    AirlockExecBuf, CwasmCacheGuard, SpinLock, WasmCallGuard, PAGE_SIZE_4K,
 };
 
 // ============================================================================
@@ -159,6 +162,24 @@ unsafe impl Send for CwasmCodeBacking {}
 unsafe impl Sync for CwasmCodeBacking {}
 
 impl CwasmCodeBacking {
+    fn from_alloc_result(
+        rc: i32,
+        raw: *mut AirlockExecBuf,
+        ro_ptr: *mut u8,
+        byte_len: usize,
+        op_name: &str,
+    ) -> Result<Self, String> {
+        if rc < 0 || raw.is_null() || ro_ptr.is_null() {
+            return Err(format!("{op_name} failed: {rc}"));
+        }
+        Ok(Self {
+            raw,
+            ro_ptr,
+            byte_len,
+        })
+    }
+
+    #[allow(dead_code)]
     pub fn from_user(uaddr: u64, byte_len: usize) -> Result<Self, String> {
         if byte_len == 0 {
             return Err("empty .cwasm image".into());
@@ -173,14 +194,36 @@ impl CwasmCodeBacking {
                 &mut ro_ptr,
             )
         };
-        if rc < 0 || raw.is_null() || ro_ptr.is_null() {
-            return Err(format!("airlock_kapi_exec_alloc_from_user failed: {rc}"));
-        }
-        Ok(Self {
+        Self::from_alloc_result(
+            rc,
             raw,
             ro_ptr,
             byte_len,
-        })
+            "airlock_kapi_exec_alloc_from_user",
+        )
+    }
+
+    pub fn from_kernel_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.is_empty() {
+            return Err("empty .cwasm image".into());
+        }
+        let mut raw = null_mut();
+        let mut ro_ptr = null_mut();
+        let rc = unsafe {
+            airlock_kapi_exec_alloc_from_kernel(
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut raw,
+                &mut ro_ptr,
+            )
+        };
+        Self::from_alloc_result(
+            rc,
+            raw,
+            ro_ptr,
+            bytes.len(),
+            "airlock_kapi_exec_alloc_from_kernel",
+        )
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -202,6 +245,153 @@ impl Drop for CwasmCodeBacking {
     }
 }
 
+const MAX_CACHED_CWASM: usize = 8;
+const MAX_CWASM_BYTES: usize = 16 << 20;
+
+struct TlsClearGuard;
+
+impl Drop for TlsClearGuard {
+    fn drop(&mut self) {
+        crate::kapi::wasmtime_tls_clear_current();
+    }
+}
+
+/// Cached, validated, `.text`-published `.cwasm` image + Wasmtime `Engine` / `Module`.
+/// Field drop order is load-bearing: `module` drops first (calling `unpublish_executable`
+/// while `engine`'s `LinuxCodeMemory` is valid), then `engine`, then `_code_backing` (`vunmap`).
+pub struct CachedCwasm {
+    sha256: [u8; 32],
+    byte_len: usize,
+    pub memory_ty: MemoryType,
+    pub module: Module,
+    pub engine: Engine,
+    _code_backing: CwasmCodeBacking,
+}
+
+struct CwasmCacheSlot(UnsafeCell<Vec<Arc<CachedCwasm>>>);
+
+// Safety: `CWASM_CACHE` is accessed strictly while holding `CwasmCacheGuard` (`airlock_cwasm_cache_mutex`).
+unsafe impl Sync for CwasmCacheSlot {}
+
+static CWASM_CACHE: CwasmCacheSlot = CwasmCacheSlot(UnsafeCell::new(Vec::new()));
+
+impl CachedCwasm {
+    pub fn get_or_load_from_user(uaddr: u64, byte_len: usize) -> Result<Arc<Self>, String> {
+        if byte_len == 0 || byte_len > MAX_CWASM_BYTES {
+            return Err(format!("invalid .cwasm size {byte_len:#x}"));
+        }
+
+        let mut staging = Vec::new();
+        staging
+            .try_reserve_exact(byte_len)
+            .map_err(|_| format!("failed reserving {byte_len} bytes for .cwasm staging"))?;
+        staging.resize(byte_len, 0);
+        copy_from_user(&mut staging, uaddr)
+            .map_err(|rc| format!("copy_from_user(.cwasm) failed: {rc}"))?;
+
+        let digest: [u8; 32] = Sha256::digest(&staging).into();
+
+        let _tls_guard = TlsClearGuard;
+        let _guard = CwasmCacheGuard::lock();
+        let cache = unsafe { &mut *CWASM_CACHE.0.get() };
+
+        if let Some(pos) = cache.iter().position(|e| {
+            e.sha256 == digest
+                && e.byte_len == byte_len
+                && e._code_backing.as_slice() == staging.as_slice()
+        }) {
+            let hit = if pos + 1 < cache.len() {
+                let entry = cache.remove(pos);
+                let cloned = Arc::clone(&entry);
+                cache.push(entry);
+                cloned
+            } else {
+                Arc::clone(&cache[pos])
+            };
+            drop(_guard);
+            drop(staging);
+            inc_cwasm_cache(true);
+            return Ok(hit);
+        }
+
+        let code_backing = CwasmCodeBacking::from_kernel_bytes(&staging)?;
+        drop(staging);
+
+        crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
+
+        let mut config = Config::new();
+        config.wasm_threads(true);
+        config.shared_memory(true);
+        config.wasm_simd(false);
+        config.wasm_relaxed_simd(false);
+        config.signals_based_traps(false);
+        config.memory_init_cow(false);
+        config.memory_guard_size(0);
+        config.memory_reservation(0);
+        config.memory_reservation_for_growth(8 << 20);
+        config.with_host_memory(Arc::new(LinuxMemoryCreator {
+            growth_headroom: 8 << 20,
+        }));
+        config.with_custom_code_memory(Some(Arc::new(LinuxCodeMemory {
+            raw_buf: code_backing.raw,
+            base_va: code_backing.ro_ptr as usize,
+        })));
+        unsafe {
+            config.x86_float_abi_ok(true);
+            config.detect_host_feature(detect_x86_host_feature);
+        }
+
+        let engine = Engine::new(&config).map_err(|e| format!("Engine::new failed: {e}"))?;
+        let module = unsafe { Module::deserialize_raw(&engine, code_backing.non_null_slice()) }
+            .map_err(|e| format!("Module::deserialize_raw failed: {e}"))?;
+
+        let mut found_mem_ty = None;
+        for imp in module.imports() {
+            if imp.module() == "env" && imp.name() == "memory" {
+                if let ExternType::Memory(ty) = imp.ty() {
+                    found_mem_ty = Some(ty);
+                    break;
+                }
+            }
+        }
+        let memory_ty = match found_mem_ty {
+            Some(ty) => ty,
+            None => MemoryType::shared(17, 16384)
+                .map_err(|e| format!("MemoryType::shared failed: {e}"))?,
+        };
+
+        let entry = Arc::new(Self {
+            sha256: digest,
+            byte_len,
+            memory_ty,
+            module,
+            engine,
+            _code_backing: code_backing,
+        });
+
+        let evicted = if cache.len() >= MAX_CACHED_CWASM {
+            Some(cache.remove(0))
+        } else {
+            None
+        };
+        cache.push(Arc::clone(&entry));
+        drop(_guard);
+        drop(evicted);
+        inc_cwasm_cache(false);
+        Ok(entry)
+    }
+}
+
+pub fn clear_cwasm_cache() {
+    let _tls_guard = TlsClearGuard;
+    let drained = {
+        let _guard = CwasmCacheGuard::lock();
+        let cache = unsafe { &mut *CWASM_CACHE.0.get() };
+        core::mem::take(cache)
+    };
+    drop(drained);
+}
+
 pub struct LinuxWasmState<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
     pub hv: CoreHvWasmCtx<H>,
     pub bridge: CoreBridgeWasmCtx<B>,
@@ -220,15 +410,13 @@ pub struct RxWasmWorker<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
     pub on_bridge_rx: TypedFunc<(), i32>,
 }
 
-/// Shared Wasmtime engine, module, linear memory, and bridge-RX worker for one VM.
-/// Field order is load-bearing: `_code_backing` drops LAST after `module` unpublishes `.text`.
+/// Per-VM Wasmtime linear memory and bridge-RX worker, holding an `Arc` to [`CachedCwasm`].
+/// Field drop order is load-bearing: `rx_worker` (`Store` + `Instance`) drops BEFORE `cached`.
 pub struct LinuxWasmRuntime<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
     pub rx_worker: SpinLock<RxWasmWorker<H, B>>,
     pub shared_memory: SharedMemory,
     pub num_cpus: u32,
-    pub module: Module,
-    pub engine: Engine,
-    _code_backing: CwasmCodeBacking,
+    pub cached: Arc<CachedCwasm>,
 }
 
 fn bind_worker_stack<T>(
@@ -295,71 +483,26 @@ pub type InstantiatedWasmVm<H, B> = (Arc<LinuxWasmRuntime<H, B>>, Vec<VcpuWasmWo
 
 impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> {
     pub fn instantiate(
-        code_backing: CwasmCodeBacking,
+        cached: Arc<CachedCwasm>,
         host: Arc<H>,
         bridge: Arc<B>,
     ) -> Result<InstantiatedWasmVm<H, B>, String> {
-        struct TlsClearGuard;
-        impl Drop for TlsClearGuard {
-            fn drop(&mut self) {
-                crate::kapi::wasmtime_tls_clear_current();
-            }
-        }
         let _tls_guard = TlsClearGuard;
+        let engine = &cached.engine;
+        let module = &cached.module;
 
-        crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
-
-        let mut config = Config::new();
-        config.wasm_threads(true);
-        config.shared_memory(true);
-        config.wasm_simd(false);
-        config.wasm_relaxed_simd(false);
-        config.signals_based_traps(false);
-        config.memory_init_cow(false);
-        config.memory_guard_size(0);
-        config.memory_reservation(0);
-        config.memory_reservation_for_growth(8 << 20);
-        config.with_host_memory(Arc::new(LinuxMemoryCreator {
-            growth_headroom: 8 << 20,
-        }));
-        config.with_custom_code_memory(Some(Arc::new(LinuxCodeMemory {
-            raw_buf: code_backing.raw,
-            base_va: code_backing.ro_ptr as usize,
-        })));
-        unsafe {
-            config.x86_float_abi_ok(true);
-            config.detect_host_feature(detect_x86_host_feature);
-        }
-
-        let engine = Engine::new(&config).map_err(|e| format!("Engine::new failed: {e}"))?;
-        let module = unsafe { Module::deserialize_raw(&engine, code_backing.non_null_slice()) }
-            .map_err(|e| format!("Module::deserialize_raw failed: {e}"))?;
-
-        let memory_ty = match module.imports().find_map(|imp| {
-            if imp.module() == "env" && imp.name() == "memory" {
-                if let ExternType::Memory(ty) = imp.ty() {
-                    return Some(ty);
-                }
-            }
-            None
-        }) {
-            Some(ty) => ty,
-            None => MemoryType::shared(17, 16384)
-                .map_err(|e| format!("MemoryType::shared failed: {e}"))?,
-        };
-
-        let shared_memory = SharedMemory::new(&engine, memory_ty)
+        let shared_memory = SharedMemory::new(engine, cached.memory_ty.clone())
             .map_err(|e| format!("SharedMemory::new failed: {e}"))?;
 
         let mut init_store = Store::new(
-            &engine,
+            engine,
             LinuxWasmState {
                 hv: CoreHvWasmCtx::new(host.clone(), shared_memory.clone()),
                 bridge: CoreBridgeWasmCtx::new(bridge.clone(), shared_memory.clone()),
             },
         );
 
-        let mut linker = Linker::<LinuxWasmState<H, B>>::new(&engine);
+        let mut linker = Linker::<LinuxWasmState<H, B>>::new(engine);
         linker
             .define(&init_store, "env", "memory", shared_memory.clone())
             .map_err(|e| format!("linker.define memory failed: {e}"))?;
@@ -371,7 +514,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
         let init_instance = {
             let _ibt = WasmCallGuard::enter();
             linker
-                .instantiate(&mut init_store, &module)
+                .instantiate(&mut init_store, module)
                 .map_err(|e| format!("init instantiate failed: {e}"))?
         };
         let vmm_init = init_instance
@@ -471,7 +614,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
         for vcpu_id in 0..num_cpus {
             let stack_top = (stacks_base + ((vcpu_id as usize) + 1) * stack_size) as u32;
             let mut store = Store::new(
-                &engine,
+                engine,
                 LinuxWasmState {
                     hv: CoreHvWasmCtx::new(host.clone(), shared_memory.clone()),
                     bridge: CoreBridgeWasmCtx::new(bridge.clone(), shared_memory.clone()),
@@ -480,7 +623,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             let instance = {
                 let _ibt = WasmCallGuard::enter();
                 linker
-                    .instantiate(&mut store, &module)
+                    .instantiate(&mut store, module)
                     .map_err(|e| format!("vcpu {vcpu_id} instantiate failed: {e}"))?
             };
             bind_worker_stack(&mut store, &instance, stack_top)?;
@@ -498,7 +641,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
 
         let rx_stack_top = (stacks_base + ((num_cpus as usize) + 1) * stack_size) as u32;
         let mut rx_store = Store::new(
-            &engine,
+            engine,
             LinuxWasmState {
                 hv: CoreHvWasmCtx::new(host, shared_memory.clone()),
                 bridge: CoreBridgeWasmCtx::new(bridge, shared_memory.clone()),
@@ -507,7 +650,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
         let rx_instance = {
             let _ibt = WasmCallGuard::enter();
             linker
-                .instantiate(&mut rx_store, &module)
+                .instantiate(&mut rx_store, module)
                 .map_err(|e| format!("rx instantiate failed: {e}"))?
         };
         bind_worker_stack(&mut rx_store, &rx_instance, rx_stack_top)?;
@@ -525,9 +668,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             }),
             shared_memory,
             num_cpus,
-            module,
-            engine,
-            _code_backing: code_backing,
+            cached,
         });
 
         Ok((rt, vcpu_workers))
