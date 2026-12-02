@@ -94,7 +94,7 @@ fn snp_adjust_cpuids(cpuids: &mut HashMap<CpuidIn, CpuidResult>) {
         index: None,
     };
     if let Some(out) = cpuids.get_mut(&in_) {
-        out.eax &= !CpuidExt21EAx::NO_SMM_CTL_MSR.bits();
+        out.eax &= !(CpuidExt21EAx::NO_SMM_CTL_MSR | CpuidExt21EAx::CPUID_USER_DIS).bits();
     }
 
     for index in 0..=4 {

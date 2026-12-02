@@ -71,5 +71,6 @@ bitfield! {
 bitflags! {
     pub struct CpuidExt21EAx(u32) {
         NO_SMM_CTL_MSR = 1 << 9;
+        CPUID_USER_DIS = 1 << 17;
     }
 }
