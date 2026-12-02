@@ -6,7 +6,7 @@ KMOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$KMOD_DIR/.." && pwd)"
 LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/../linux-stable}"
 DEFAULT_KBUILD_DIR="$REPO_ROOT/target/linux-kbuild"
-OUT_DIR="$REPO_ROOT/target/airlock"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/target/airlock}"
 
 KMOD_ONLY=0
 KDIR=""
