@@ -274,11 +274,19 @@ unsafe extern "C" {
     pub fn airlock_kapi_pinned_num_pages(mem: *const AirlockPinnedMem) -> u64;
     pub fn airlock_kapi_pinned_page_phys(mem: *const AirlockPinnedMem, page_idx: u64) -> u64;
     pub fn airlock_kapi_fault_page_phys(mem: *mut AirlockPinnedMem, page_idx: u64) -> u64;
+    pub fn airlock_kapi_fault_page_or_2m_phys(
+        mem: *mut AirlockPinnedMem,
+        page_idx: usize,
+        allow_2m: bool,
+        out_phys: *mut u64,
+        out_is_2m: *mut bool,
+    ) -> i32;
     pub fn airlock_kapi_fault_range(
         mem: *mut AirlockPinnedMem,
         start_page: u64,
         nr_pages: u64,
     ) -> i32;
+    pub fn airlock_kapi_inc_stage2_fault(is_2m: bool);
     pub fn airlock_kapi_copy_from_pinned(
         mem: *const AirlockPinnedMem,
         offset: u64,
@@ -363,6 +371,13 @@ pub fn log_info_str(s: &str) {
 pub fn log_err_str(s: &str) {
     unsafe {
         airlock_kapi_log_err(s.as_ptr(), s.len());
+    }
+}
+
+#[inline]
+pub fn inc_stage2_fault(is_2m: bool) {
+    unsafe {
+        airlock_kapi_inc_stage2_fault(is_2m);
     }
 }
 
@@ -545,6 +560,30 @@ impl PinnedUserMem {
     pub fn fault_page_phys(&self, page_idx: usize) -> Option<u64> {
         let pa = unsafe { airlock_kapi_fault_page_phys(self.raw, page_idx as u64) };
         (pa != 0).then_some(pa)
+    }
+
+    #[inline]
+    pub fn fault_page_or_2m_phys(
+        &self,
+        page_idx: usize,
+        allow_2m: bool,
+    ) -> Result<(u64, bool), i32> {
+        let mut phys = 0u64;
+        let mut is_2m = false;
+        let rc = unsafe {
+            airlock_kapi_fault_page_or_2m_phys(
+                self.raw,
+                page_idx,
+                allow_2m,
+                &mut phys,
+                &mut is_2m,
+            )
+        };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok((phys, is_2m))
+        }
     }
 
     #[inline]

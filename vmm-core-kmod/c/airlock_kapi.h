@@ -190,7 +190,13 @@ int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
 u64 airlock_kapi_pinned_num_pages(const struct airlock_pinned_mem *mem);
 u64 airlock_kapi_pinned_page_phys(const struct airlock_pinned_mem *mem, u64 page_idx);
 u64 airlock_kapi_fault_page_phys(struct airlock_pinned_mem *mem, u64 page_idx);
+int airlock_kapi_fault_page_or_2m_phys(struct airlock_pinned_mem *mem,
+                                       unsigned long page_idx,
+                                       bool allow_2m,
+                                       u64 *out_phys,
+                                       bool *out_is_2m);
 int airlock_kapi_fault_range(struct airlock_pinned_mem *mem, u64 start_page, u64 nr_pages);
+void airlock_kapi_inc_stage2_fault(bool is_2m);
 int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offset,
                                   void *dst, size_t len);
 void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem);

@@ -239,6 +239,12 @@ fn host_cr4_la57() -> bool {
     (cr4 & (1 << 12)) != 0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Map2mResult {
+    Mapped { changed_existing: bool },
+    BlockedBy4k,
+}
+
 pub struct Stage2Mmu {
     format: Stage2Format,
     allow_2m: bool,
@@ -869,11 +875,11 @@ impl Stage2Mmu {
 
             if use_2m {
                 match Self::try_map_stage2_2m(fmt, l4_phys, cur_gpa, hpa0, leaf_flags) {
-                    Ok(true) => {
+                    Ok(Map2mResult::Mapped { .. }) => {
                         i += PTE_COUNT;
                         continue;
                     }
-                    Ok(false) => {}
+                    Ok(Map2mResult::BlockedBy4k) => {}
                     Err(e) => {
                         if rollback_on_err {
                             Self::unmap_stage2_range(fmt, l4_phys, sub_gpa, (i as u64) << 12);
@@ -1149,11 +1155,36 @@ impl Stage2Mmu {
         fmt.is_present(e1) && (!require_write || fmt.is_writable(e1))
     }
 
+    fn shared_2m_eligible(&self, slot: &SlotMapping, mem_obj: &MemObj, gpa_2m: u64) -> bool {
+        if !self.allow_2m
+            || !slot.is_ram
+            || gpa_2m < slot.gpa
+            || gpa_2m.saturating_add(PAGE_SIZE_2M) > slot.gpa.saturating_add(slot.size)
+        {
+            return false;
+        }
+        let MemObjBacking::SharedArena {
+            start_page,
+            num_pages,
+        } = mem_obj.backing
+        else {
+            return false;
+        };
+        let off_2m = slot.offset + (gpa_2m - slot.gpa);
+        if (off_2m & (PAGE_SIZE_2M - 1)) != 0 {
+            return false;
+        }
+        let obj_page_2m = (off_2m >> 12) as usize;
+        let shared_base = start_page + obj_page_2m;
+        (shared_base & (PTE_COUNT - 1)) == 0 && obj_page_2m + PTE_COUNT <= num_pages
+    }
+
     /// Services a Stage-2 demand fault on `gpa`.
     /// Returns `Ok(true)` if handled inside guest RAM/BAR slots, `Ok(false)` for MMIO/RO fault.
     pub fn handle_page_fault(&self, gpa: u64, is_write: bool) -> HvResult<bool> {
         let page_gpa = gpa & !0xfff;
-        let missing_shared_idx = {
+        let gpa_2m = page_gpa & !(PAGE_SIZE_2M - 1);
+        let (faulted_shared_idx, can_try_2m) = {
             let inner = self.inner.lock();
             let Some(slot) = inner
                 .slots
@@ -1184,15 +1215,13 @@ impl Stage2Mmu {
                         return Err(HvError::InvalidParam);
                     }
                     let shared_idx = *start_page + page_in_obj;
-                    if let Some(hpa) = self.shared_ram.page_phys_if_present(shared_idx) {
-                        Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
-                        return Ok(true);
-                    }
-                    shared_idx
+                    let can_try_2m = self.shared_2m_eligible(&slot, mem_obj, gpa_2m);
+                    (shared_idx, can_try_2m)
                 }
                 MemObjBacking::KernelOwned { pages } => {
                     let hpa = *pages.get(page_in_obj).ok_or(HvError::InvalidParam)?;
                     Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+                    crate::kapi::inc_stage2_fault(false);
                     return Ok(true);
                 }
                 MemObjBacking::PciBarMmio {
@@ -1204,15 +1233,16 @@ impl Stage2Mmu {
                     }
                     let hpa = *phys_base + ((page_in_obj as u64) << 12);
                     Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+                    crate::kapi::inc_stage2_fault(false);
                     return Ok(true);
                 }
             }
         };
 
-        let _hpa = self
+        let (hpa, is_2m) = self
             .shared_ram
-            .fault_page_phys(missing_shared_idx)
-            .ok_or(HvError::NoMemory)?;
+            .fault_page_or_2m_phys(faulted_shared_idx, can_try_2m)
+            .map_err(|_| HvError::NoMemory)?;
 
         let inner = self.inner.lock();
         let Some(slot) = inner
@@ -1231,11 +1261,61 @@ impl Stage2Mmu {
             return Ok(true);
         }
         let page_in_obj = ((slot.offset + (page_gpa - slot.gpa)) >> 12) as usize;
-        let Some(hpa) = self.obj_page_phys(&inner, slot.obj, page_in_obj) else {
+        let Some(mem_obj) = inner.objs.get(slot.obj as usize).and_then(Option::as_ref) else {
             return Ok(false);
         };
         let leaf_flags = self.format.leaf_flags(slot.flags, slot.is_ram);
-        Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa, leaf_flags)?;
+
+        if is_2m && self.shared_2m_eligible(&slot, mem_obj, gpa_2m) {
+            if let MemObjBacking::SharedArena { start_page, .. } = mem_obj.backing {
+                if start_page + page_in_obj == faulted_shared_idx {
+                    match Self::try_map_stage2_2m(
+                        self.format,
+                        inner.l4_phys,
+                        gpa_2m,
+                        hpa,
+                        leaf_flags,
+                    )? {
+                        Map2mResult::Mapped { changed_existing } => {
+                            if changed_existing {
+                                self.tlb_gen.fetch_add(1, Ordering::AcqRel);
+                            }
+                            crate::kapi::inc_stage2_fault(true);
+                            return Ok(true);
+                        }
+                        Map2mResult::BlockedBy4k => {
+                            let hpa_4k = hpa + (page_gpa - gpa_2m);
+                            Self::map_stage2_4k(
+                                self.format,
+                                inner.l4_phys,
+                                page_gpa,
+                                hpa_4k,
+                                leaf_flags,
+                            )?;
+                            crate::kapi::inc_stage2_fault(false);
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(hpa_4k) = (match &mem_obj.backing {
+            MemObjBacking::SharedArena { start_page, .. }
+                if start_page + page_in_obj == faulted_shared_idx =>
+            {
+                Some(if is_2m {
+                    hpa + (page_gpa - gpa_2m)
+                } else {
+                    hpa
+                })
+            }
+            _ => self.obj_page_phys(&inner, slot.obj, page_in_obj),
+        }) else {
+            return Ok(false);
+        };
+        Self::map_stage2_4k(self.format, inner.l4_phys, page_gpa, hpa_4k, leaf_flags)?;
+        crate::kapi::inc_stage2_fault(false);
         Ok(true)
     }
 
@@ -1397,7 +1477,7 @@ impl Stage2Mmu {
         gpa: u64,
         hpa: u64,
         leaf_flags: u64,
-    ) -> HvResult<bool> {
+    ) -> HvResult<Map2mResult> {
         let dir_flags = fmt.dir_flags();
         let ps_bit = fmt.ps_bit();
         let i4 = ((gpa >> 39) & 0x1ff) as usize;
@@ -1423,11 +1503,26 @@ impl Stage2Mmu {
         };
 
         let l2 = unsafe { NptTable::from_phys_mut(l2_phys) };
-        if fmt.is_present(l2.entries[i2]) && (l2.entries[i2] & ps_bit) == 0 {
-            return Ok(false);
+        let cur = l2.entries[i2];
+        let desired = (hpa & ADDR_MASK_2M) | leaf_flags | ps_bit;
+        if fmt.is_present(cur) {
+            if (cur & ps_bit) == 0 {
+                return Ok(Map2mResult::BlockedBy4k);
+            }
+            if cur == desired {
+                return Ok(Map2mResult::Mapped {
+                    changed_existing: false,
+                });
+            }
+            l2.entries[i2] = desired;
+            return Ok(Map2mResult::Mapped {
+                changed_existing: true,
+            });
         }
-        l2.entries[i2] = (hpa & ADDR_MASK_2M) | leaf_flags | ps_bit;
-        Ok(true)
+        l2.entries[i2] = desired;
+        Ok(Map2mResult::Mapped {
+            changed_existing: false,
+        })
     }
 
     fn map_stage2_4k(
