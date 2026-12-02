@@ -1553,6 +1553,7 @@ static atomic64_t airlock_stage2_faults_2m = ATOMIC64_INIT(0);
 static atomic64_t airlock_stage2_faults_4k = ATOMIC64_INIT(0);
 static atomic64_t airlock_cwasm_cache_hits = ATOMIC64_INIT(0);
 static atomic64_t airlock_cwasm_cache_misses = ATOMIC64_INIT(0);
+static atomic64_t airlock_linmem_committed_pages = ATOMIC64_INIT(0);
 
 static int airlock_atomic64_param_get(char *buf, const struct kernel_param *kp)
 {
@@ -1563,6 +1564,18 @@ static int airlock_atomic64_param_get(char *buf, const struct kernel_param *kp)
 
 static const struct kernel_param_ops airlock_atomic64_param_ops = {
     .get = airlock_atomic64_param_get,
+};
+
+static int airlock_linmem_kib_param_get(char *buf, const struct kernel_param *kp)
+{
+    (void)kp;
+    return sprintf(buf, "%lld\n",
+                   (long long)(atomic64_read(&airlock_linmem_committed_pages) *
+                               (long long)(PAGE_SIZE / 1024)));
+}
+
+static const struct kernel_param_ops airlock_linmem_kib_param_ops = {
+    .get = airlock_linmem_kib_param_get,
 };
 
 module_param_cb(stage2_faults_2m, &airlock_atomic64_param_ops,
@@ -1581,6 +1594,10 @@ module_param_cb(cwasm_cache_misses, &airlock_atomic64_param_ops,
                 &airlock_cwasm_cache_misses, 0444);
 MODULE_PARM_DESC(cwasm_cache_misses, "Number of .cwasm cache misses");
 
+module_param_cb(linmem_committed_kib, &airlock_linmem_kib_param_ops, NULL, 0444);
+MODULE_PARM_DESC(linmem_committed_kib,
+                 "Committed physical KiB across active Wasm linear memories");
+
 void airlock_kapi_inc_stage2_fault(bool is_2m)
 {
     if (is_2m)
@@ -1595,6 +1612,212 @@ void airlock_kapi_inc_cwasm_cache(bool hit)
         atomic64_inc(&airlock_cwasm_cache_hits);
     else
         atomic64_inc(&airlock_cwasm_cache_misses);
+}
+
+/* =========================================================================
+ * Grow-on-Demand Wasm Linear Memory (`vmap` VA Reservation + `ZERO_PAGE`)
+ * ========================================================================= */
+
+struct airlock_linmem {
+    struct page **pages;
+    void *vaddr;
+    unsigned int cap_pages;
+    unsigned int committed_pages;
+};
+
+static int airlock_linmem_map_rw_range(struct airlock_linmem *mem,
+                                       unsigned int start_page,
+                                       unsigned int end_page)
+{
+    unsigned int i, j;
+
+    for (i = start_page; i < end_page; i++) {
+        unsigned long va = (unsigned long)mem->vaddr + ((unsigned long)i << PAGE_SHIFT);
+        unsigned int level = 0;
+        pte_t *ptep = lookup_address(va, &level);
+
+        if (!ptep || level != PG_LEVEL_4K) {
+            struct page *zero = ZERO_PAGE(0);
+            struct airlock_tlb_range rollback_range = {
+                .start = (unsigned long)mem->vaddr + ((unsigned long)start_page << PAGE_SHIFT),
+                .end = va,
+            };
+
+            for (j = start_page; j < i; j++) {
+                unsigned long rva = (unsigned long)mem->vaddr + ((unsigned long)j << PAGE_SHIFT);
+                unsigned int rlevel = 0;
+                pte_t *rptep = lookup_address(rva, &rlevel);
+
+                if (rptep && rlevel == PG_LEVEL_4K)
+                    set_pte_atomic(rptep, pfn_pte(page_to_pfn(zero), PAGE_KERNEL_RO));
+            }
+            if (rollback_range.end > rollback_range.start)
+                on_each_cpu(airlock_flush_tlb_range_cpu, &rollback_range, 1);
+            return -EFAULT;
+        }
+        set_pte_atomic(ptep, pfn_pte(page_to_pfn(mem->pages[i]), PAGE_KERNEL));
+    }
+    return 0;
+}
+
+int airlock_kapi_linmem_alloc(size_t initial_bytes, size_t max_bytes,
+                              struct airlock_linmem **out_mem, void **out_va)
+{
+    struct airlock_linmem *mem;
+    struct page **tmp_pages;
+    struct page *zero;
+    unsigned int init_pages, cap_pages, i;
+    struct airlock_tlb_range range;
+    int err;
+
+    if (!out_mem || !out_va)
+        return -EINVAL;
+    if (!initial_bytes || max_bytes < initial_bytes)
+        return -EINVAL;
+    if ((initial_bytes & ~PAGE_MASK) || (max_bytes & ~PAGE_MASK))
+        return -EINVAL;
+    if (max_bytes > (64UL << 20))
+        return -EINVAL;
+
+    init_pages = (unsigned int)(initial_bytes >> PAGE_SHIFT);
+    cap_pages = (unsigned int)(max_bytes >> PAGE_SHIFT);
+
+    mem = kzalloc(sizeof(*mem), GFP_KERNEL);
+    if (!mem)
+        return -ENOMEM;
+
+    mem->pages = kvcalloc(cap_pages, sizeof(struct page *), GFP_KERNEL);
+    if (!mem->pages) {
+        kfree(mem);
+        return -ENOMEM;
+    }
+
+    tmp_pages = kvmalloc_array(cap_pages, sizeof(struct page *), GFP_KERNEL);
+    if (!tmp_pages) {
+        kvfree(mem->pages);
+        kfree(mem);
+        return -ENOMEM;
+    }
+
+    zero = ZERO_PAGE(0);
+    for (i = 0; i < init_pages; i++) {
+        mem->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!mem->pages[i]) {
+            err = -ENOMEM;
+            goto err_free_tmp;
+        }
+        tmp_pages[i] = mem->pages[i];
+    }
+    for (; i < cap_pages; i++)
+        tmp_pages[i] = zero;
+
+    mem->vaddr = vmap(tmp_pages, cap_pages, VM_MAP, PAGE_KERNEL_RO);
+    kvfree(tmp_pages);
+    tmp_pages = NULL;
+    if (!mem->vaddr) {
+        err = -ENOMEM;
+        goto err_free_pages;
+    }
+
+    err = airlock_linmem_map_rw_range(mem, 0, init_pages);
+    if (err)
+        goto err_vunmap;
+
+    range.start = (unsigned long)mem->vaddr;
+    range.end = (unsigned long)mem->vaddr + initial_bytes;
+    airlock_flush_tlb_range_cpu(&range);
+
+    mem->cap_pages = cap_pages;
+    mem->committed_pages = init_pages;
+    atomic64_add((long long)init_pages, &airlock_linmem_committed_pages);
+
+    *out_mem = mem;
+    *out_va = mem->vaddr;
+    return 0;
+
+err_vunmap:
+    vunmap(mem->vaddr);
+err_free_tmp:
+    kvfree(tmp_pages);
+err_free_pages:
+    for (i = 0; i < init_pages; i++) {
+        if (mem->pages[i])
+            __free_page(mem->pages[i]);
+    }
+    kvfree(mem->pages);
+    kfree(mem);
+    return err;
+}
+
+int airlock_kapi_linmem_grow(struct airlock_linmem *mem, size_t new_bytes)
+{
+    unsigned long new_pages_ul;
+    unsigned int old_pages, new_pages, i, j;
+    struct airlock_tlb_range range;
+    u64 wasm_saved;
+    int err;
+
+    if (!mem || (new_bytes & ~PAGE_MASK))
+        return -EINVAL;
+    new_pages_ul = new_bytes >> PAGE_SHIFT;
+    if (new_pages_ul > mem->cap_pages)
+        return -ENOMEM;
+    new_pages = (unsigned int)new_pages_ul;
+    if (new_pages <= mem->committed_pages)
+        return 0;
+
+    old_pages = mem->committed_pages;
+    wasm_saved = airlock_wasm_sleep_begin();
+
+    for (i = old_pages; i < new_pages; i++) {
+        mem->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!mem->pages[i]) {
+            for (j = old_pages; j < i; j++) {
+                __free_page(mem->pages[j]);
+                mem->pages[j] = NULL;
+            }
+            airlock_wasm_sleep_end(wasm_saved);
+            return -ENOMEM;
+        }
+    }
+
+    err = airlock_linmem_map_rw_range(mem, old_pages, new_pages);
+    if (err) {
+        for (j = old_pages; j < new_pages; j++) {
+            __free_page(mem->pages[j]);
+            mem->pages[j] = NULL;
+        }
+        airlock_wasm_sleep_end(wasm_saved);
+        return err;
+    }
+
+    range.start = (unsigned long)mem->vaddr + ((unsigned long)old_pages << PAGE_SHIFT);
+    range.end = (unsigned long)mem->vaddr + ((unsigned long)new_pages << PAGE_SHIFT);
+    on_each_cpu(airlock_flush_tlb_range_cpu, &range, 1);
+
+    mem->committed_pages = new_pages;
+    atomic64_add((long long)(new_pages - old_pages), &airlock_linmem_committed_pages);
+    airlock_wasm_sleep_end(wasm_saved);
+    return 0;
+}
+
+void airlock_kapi_linmem_free(struct airlock_linmem *mem)
+{
+    unsigned int i;
+
+    if (!mem)
+        return;
+    if (mem->vaddr)
+        vunmap(mem->vaddr);
+    if (mem->pages) {
+        for (i = 0; i < mem->committed_pages; i++) {
+            if (mem->pages[i])
+                __free_page(mem->pages[i]);
+        }
+        kvfree(mem->pages);
+    }
+    atomic64_sub((long long)mem->committed_pages, &airlock_linmem_committed_pages);
+    kfree(mem);
 }
 
 struct airlock_pinned_mem {

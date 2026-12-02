@@ -132,6 +132,11 @@ pub struct AirlockExecBuf {
 }
 
 #[repr(C)]
+pub struct AirlockLinmem {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct AirlockPinnedMem {
     _opaque: [u8; 0],
 }
@@ -263,6 +268,15 @@ unsafe extern "C" {
         executable: bool,
     ) -> i32;
     pub fn airlock_kapi_exec_free(buf: *mut AirlockExecBuf);
+
+    pub fn airlock_kapi_linmem_alloc(
+        initial_bytes: usize,
+        max_bytes: usize,
+        out_mem: *mut *mut AirlockLinmem,
+        out_va: *mut *mut u8,
+    ) -> i32;
+    pub fn airlock_kapi_linmem_grow(mem: *mut AirlockLinmem, new_bytes: usize) -> i32;
+    pub fn airlock_kapi_linmem_free(mem: *mut AirlockLinmem);
 
     pub fn airlock_kapi_wasm_call_enter() -> u64;
     pub fn airlock_kapi_wasm_call_exit(saved_state: u64);

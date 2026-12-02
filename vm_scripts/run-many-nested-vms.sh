@@ -274,7 +274,14 @@ TOML
             printf "%s\n" "$rc" > "${rcfile}.tmp"
             mv "${rcfile}.tmp" "$rcfile"
         ) &'
-    MODE_CLEANUP='rmmod airlock'
+    MODE_CLEANUP='if [ -r /sys/module/airlock/parameters/linmem_committed_kib ]; then
+    lmem_end=$(cat /sys/module/airlock/parameters/linmem_committed_kib 2>/dev/null || echo "?")
+    echo "L1_AIRLOCK_CLEANUP linmem_committed_kib=$lmem_end"
+    if [ "$lmem_end" != "0" ]; then
+        echo "L1_ERROR shutdown_linmem_committed_kib=$lmem_end"
+    fi
+fi
+rmmod airlock'
 else
     MODE_INIT_PREP='if [ ! -e /dev/kvm ]; then
     echo "L1_ERROR missing /dev/kvm in kvm mode"
@@ -460,12 +467,16 @@ if [ -r /sys/module/airlock/parameters/stage2_faults_2m ]; then
     f4k=\$(cat /sys/module/airlock/parameters/stage2_faults_4k 2>/dev/null || echo '?')
     chits=""
     cmiss=""
+    lmem=""
     if [ -r /sys/module/airlock/parameters/cwasm_cache_hits ]; then
         chits=" cwasm_cache_hits=\$(cat /sys/module/airlock/parameters/cwasm_cache_hits 2>/dev/null || echo '?')"
         cmiss=" cwasm_cache_misses=\$(cat /sys/module/airlock/parameters/cwasm_cache_misses 2>/dev/null || echo '?')"
     fi
+    if [ -r /sys/module/airlock/parameters/linmem_committed_kib ]; then
+        lmem=" linmem_committed_kib=\$(cat /sys/module/airlock/parameters/linmem_committed_kib 2>/dev/null || echo '?')"
+    fi
     shm_en=\$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null | tr -d '\n' || echo '?')
-    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k\${chits}\${cmiss} shmem_enabled=\$shm_en"
+    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k\${chits}\${cmiss}\${lmem} shmem_enabled=\$shm_en"
 fi
 
 echo "MANY_VMS_ALL_ALIVE mode=\$MODE count=\$NUM_VMS vcpus=\$L2_VCPUS ram=\$L2_RAM"
@@ -723,6 +734,7 @@ PROGRESS_PREFIXES = (
     "WAVE_READY ",
     "L1_MEMINFO ",
     "L1_AIRLOCK_STATS ",
+    "L1_AIRLOCK_CLEANUP ",
     "MANY_VMS_ALL_ALIVE ",
     "MANY_VMS_CLEAN_SHUTDOWN ",
     "L1_ABORT ",

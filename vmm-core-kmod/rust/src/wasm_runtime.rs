@@ -3,7 +3,6 @@
 // `PAGE_KERNEL_ROX`, page-aligned `MemoryCreator`, CET IBT guard, and worker `Store`s).
 #![allow(clippy::missing_safety_doc)]
 
-use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -26,8 +25,9 @@ use crate::host_impl::{
 };
 use crate::kapi::{
     airlock_kapi_exec_alloc_from_kernel, airlock_kapi_exec_alloc_from_user,
-    airlock_kapi_exec_free, airlock_kapi_exec_set_rx, copy_from_user, inc_cwasm_cache,
-    AirlockExecBuf, CwasmCacheGuard, SpinLock, WasmCallGuard, PAGE_SIZE_4K,
+    airlock_kapi_exec_free, airlock_kapi_exec_set_rx, airlock_kapi_linmem_alloc,
+    airlock_kapi_linmem_free, airlock_kapi_linmem_grow, copy_from_user, inc_cwasm_cache,
+    AirlockExecBuf, AirlockLinmem, CwasmCacheGuard, SpinLock, WasmCallGuard, PAGE_SIZE_4K,
 };
 
 // ============================================================================
@@ -35,9 +35,10 @@ use crate::kapi::{
 // ============================================================================
 
 struct LinuxLinearMemory {
+    raw: *mut AirlockLinmem,
     base_ptr: NonNull<u8>,
-    layout: Layout,
     byte_len: usize,
+    byte_cap: usize,
 }
 
 unsafe impl Send for LinuxLinearMemory {}
@@ -46,7 +47,7 @@ unsafe impl Sync for LinuxLinearMemory {}
 impl Drop for LinuxLinearMemory {
     fn drop(&mut self) {
         unsafe {
-            dealloc(self.base_ptr.as_ptr(), self.layout);
+            airlock_kapi_linmem_free(self.raw);
         }
     }
 }
@@ -57,14 +58,24 @@ unsafe impl LinearMemory for LinuxLinearMemory {
     }
 
     fn byte_capacity(&self) -> usize {
-        self.layout.size()
+        self.byte_cap
     }
 
     fn grow_to(&mut self, new_size: usize) -> wasmtime::Result<()> {
         wasmtime::ensure!(
-            new_size <= self.layout.size(),
+            new_size <= self.byte_cap,
             "LinuxLinearMemory growth beyond reserved capacity ({new_size:#x} > {:#x})",
-            self.layout.size(),
+            self.byte_cap,
+        );
+        let page = PAGE_SIZE_4K as usize;
+        let aligned_new = new_size
+            .checked_add(page - 1)
+            .ok_or_else(|| wasmtime::format_err!("linear memory growth alignment overflow"))?
+            & !(page - 1);
+        let rc = unsafe { airlock_kapi_linmem_grow(self.raw, aligned_new) };
+        wasmtime::ensure!(
+            rc == 0,
+            "airlock_kapi_linmem_grow({aligned_new:#x}) failed: {rc}",
         );
         self.byte_len = new_size;
         Ok(())
@@ -96,14 +107,29 @@ unsafe impl MemoryCreator for LinuxMemoryCreator {
             .checked_add(page - 1)
             .ok_or_else(|| wasmtime::format_err!("linear memory page alignment overflow"))?
             & !(page - 1);
-        let layout = Layout::from_size_align(aligned_cap, page)
-            .map_err(|_| wasmtime::format_err!("invalid linear memory layout"))?;
-        let base_ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
-            .ok_or_else(|| wasmtime::OutOfMemory::new(layout.size()))?;
+        let aligned_min = minimum
+            .max(page)
+            .checked_add(page - 1)
+            .ok_or_else(|| wasmtime::format_err!("linear memory min alignment overflow"))?
+            & !(page - 1);
+        let mut raw: *mut AirlockLinmem = null_mut();
+        let mut base_va: *mut u8 = null_mut();
+        let rc = unsafe {
+            airlock_kapi_linmem_alloc(aligned_min, aligned_cap, &mut raw, &mut base_va)
+        };
+        wasmtime::ensure!(
+            rc == 0,
+            "airlock_kapi_linmem_alloc(min={aligned_min:#x}, cap={aligned_cap:#x}) failed: {rc}",
+        );
+        let base_ptr = NonNull::new(base_va).ok_or_else(|| {
+            unsafe { airlock_kapi_linmem_free(raw) };
+            wasmtime::OutOfMemory::new(aligned_min)
+        })?;
         Ok(Box::new(LinuxLinearMemory {
+            raw,
             base_ptr,
-            layout,
             byte_len: minimum,
+            byte_cap: aligned_cap,
         }))
     }
 }

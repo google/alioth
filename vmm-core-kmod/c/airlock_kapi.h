@@ -184,6 +184,13 @@ int airlock_kapi_exec_set_rx(struct airlock_exec_buf *buf, size_t offset,
                              size_t len, bool executable);
 void airlock_kapi_exec_free(struct airlock_exec_buf *buf);
 
+/* Grow-on-demand Wasm linear memory (`vmap` VA reservation + `ZERO_PAGE` RO placeholders) */
+struct airlock_linmem;
+int airlock_kapi_linmem_alloc(size_t initial_bytes, size_t max_bytes,
+                              struct airlock_linmem **out_mem, void **out_va);
+int airlock_kapi_linmem_grow(struct airlock_linmem *mem, size_t new_bytes);
+void airlock_kapi_linmem_free(struct airlock_linmem *mem);
+
 /* IBT (`MSR_IA32_S_CET`) guard around Cranelift `.cwasm` calls */
 u64 airlock_kapi_wasm_call_enter(void);
 void airlock_kapi_wasm_call_exit(u64 saved_state);
