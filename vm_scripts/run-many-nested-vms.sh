@@ -456,10 +456,16 @@ awk '/^(MemTotal|MemAvailable|AnonPages|Shmem|Slab|SUnreclaim|PageTables):/ {
 } END { print "L1_MEMINFO" out }' /proc/meminfo
 
 if [ -r /sys/module/airlock/parameters/stage2_faults_2m ]; then
-    f2m=\$(cat /sys/module/airlock/parameters/stage2_faults_2m 2>/dev/null || echo "?")
-    f4k=\$(cat /sys/module/airlock/parameters/stage2_faults_4k 2>/dev/null || echo "?")
-    shm_en=\$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null | tr -d '\n' || echo "?")
-    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k shmem_enabled=\$shm_en"
+    f2m=\$(cat /sys/module/airlock/parameters/stage2_faults_2m 2>/dev/null || echo '?')
+    f4k=\$(cat /sys/module/airlock/parameters/stage2_faults_4k 2>/dev/null || echo '?')
+    chits=""
+    cmiss=""
+    if [ -r /sys/module/airlock/parameters/cwasm_cache_hits ]; then
+        chits=" cwasm_cache_hits=\$(cat /sys/module/airlock/parameters/cwasm_cache_hits 2>/dev/null || echo '?')"
+        cmiss=" cwasm_cache_misses=\$(cat /sys/module/airlock/parameters/cwasm_cache_misses 2>/dev/null || echo '?')"
+    fi
+    shm_en=\$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null | tr -d '\n' || echo '?')
+    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k\${chits}\${cmiss} shmem_enabled=\$shm_en"
 fi
 
 echo "MANY_VMS_ALL_ALIVE mode=\$MODE count=\$NUM_VMS vcpus=\$L2_VCPUS ram=\$L2_RAM"
