@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use assert_matches::assert_matches;
 use mio::{Events, Interest, Poll, Token};
 
@@ -41,4 +43,41 @@ fn test_notifier() {
 
     poll.registry().deregister(&mut n1).unwrap();
     poll.registry().deregister(&mut n2).unwrap();
+}
+
+#[test]
+fn test_notifier_before_register() {
+    let mut n = Notifier::new().unwrap();
+    let mut idle = Notifier::new().unwrap();
+
+    n.notify().unwrap();
+
+    let mut poll = Poll::new().unwrap();
+    poll.registry()
+        .register(&mut n, Token(1), Interest::READABLE)
+        .unwrap();
+    poll.registry()
+        .register(&mut idle, Token(2), Interest::READABLE)
+        .unwrap();
+
+    let mut events = Events::with_capacity(8);
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+
+    let tokens: Vec<_> = events.iter().map(|e| e.token()).collect();
+    assert_eq!(tokens, [Token(1)]);
+
+    poll.registry().deregister(&mut n).unwrap();
+    n.notify().unwrap();
+    poll.registry()
+        .register(&mut n, Token(3), Interest::READABLE)
+        .unwrap();
+
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    let tokens: Vec<_> = events.iter().map(|e| e.token()).collect();
+    assert_eq!(tokens, [Token(3)]);
+
+    poll.registry().deregister(&mut n).unwrap();
+    poll.registry().deregister(&mut idle).unwrap();
 }

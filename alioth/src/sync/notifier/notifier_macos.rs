@@ -17,6 +17,7 @@ use std::io::{ErrorKind, Result};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mio::event::Source;
 use mio::{Interest, Registry, Token};
@@ -27,6 +28,7 @@ use crate::ffi;
 pub struct Notifier {
     fd: OwnedFd,
     registered: Option<(Token, OwnedFd)>,
+    pending: AtomicBool,
 }
 
 impl Notifier {
@@ -34,12 +36,14 @@ impl Notifier {
         Ok(Notifier {
             fd: File::open("/dev/null")?.into(),
             registered: None,
+            pending: AtomicBool::new(false),
         })
     }
 
     pub fn notify(&self) -> Result<()> {
         let Some((token, kqfd)) = &self.registered else {
-            return Err(ErrorKind::NotFound.into());
+            self.pending.store(true, Ordering::Release);
+            return Ok(());
         };
         let event = libc::kevent {
             ident: self.fd.as_raw_fd() as _,
@@ -71,6 +75,10 @@ impl Source for Notifier {
 
         ffi!(unsafe { libc::kevent(kqfd.as_raw_fd(), &event, 1, null_mut(), 0, null()) })?;
         self.registered = Some((token, kqfd));
+        if *self.pending.get_mut() {
+            self.notify()?;
+            *self.pending.get_mut() = false;
+        }
         Ok(())
     }
 
