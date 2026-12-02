@@ -15,13 +15,13 @@
 pub mod acpi;
 
 use std::ffi::CString;
-use std::fmt;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Result};
+use std::io::{self, ErrorKind, Read, Result};
 use std::mem::{size_of, size_of_val};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::{cmp, fmt};
 
 use alioth_macros::Layout;
 use bitfield::bitfield;
@@ -362,13 +362,15 @@ impl FwCfg {
         address: u64,
     ) -> Result<u32> {
         let content_size = content.size()?.saturating_sub(offset);
-        let op_size = std::cmp::min(content_size, len);
-        let r = self
-            .memory
-            .write_range(address, op_size as u64, content.access(offset));
+        let op_size = cmp::min(content_size, len);
+        let r = self.memory.write_range(
+            address,
+            len as u64,
+            content.access(offset).chain(io::repeat(0)),
+        );
         match r {
             Err(e) => {
-                log::error!("fw_cfg: dam read error: {e:x?}");
+                log::error!("fw_cfg: dma read error: {e:x?}");
                 Err(ErrorKind::InvalidInput.into())
             }
             Ok(()) => Ok(op_size),
