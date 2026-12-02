@@ -406,7 +406,8 @@ impl FwCfg {
         };
         let control = AccessControl(dma_access.control.into());
         if control.select() {
-            self.selector = control.select() as u16;
+            self.selector = control.selector() as u16;
+            self.data_offset = 0;
         }
         let len = dma_access.length.to_ne();
         let addr = dma_access.address.to_ne();
@@ -416,6 +417,8 @@ impl FwCfg {
             self.dma_write(self.selector, len, addr)
         } else if control.skip() {
             self.data_offset += len;
+            Ok(())
+        } else if control.select() {
             Ok(())
         } else {
             Err(ErrorKind::InvalidData.into())
