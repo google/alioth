@@ -24,7 +24,8 @@ use tempfile::TempDir;
 
 use crate::arch::layout::{PORT_FW_CFG_DMA_HI, PORT_FW_CFG_DMA_LO, PORT_FW_CFG_SELECTOR};
 use crate::device::fw_cfg::{
-    FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FwCfg, FwCfgContent, FwCfgDmaAccess, FwCfgItem,
+    FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FW_CFG_SIGNATURE, FwCfg, FwCfgContent, FwCfgDmaAccess,
+    FwCfgItem,
 };
 use crate::mem::emulated::Mmio;
 use crate::mem::mapped::{ArcMemPages, RamBus};
@@ -195,4 +196,34 @@ fn test_fw_cfg_dma_read_zero_fills_past_eof() {
         bus.read_t::<[u8; 6]>(buf_gpa).unwrap(),
         [b'h', b'i', 0, 0, 0, 0]
     );
+}
+
+#[test]
+fn test_fw_cfg_dma_resets_address_after_transfer() {
+    let bus = create_test_ram_bus();
+    let dev = Mutex::new(FwCfg::new(bus.clone(), vec![]).unwrap());
+
+    // Perform a >4 GiB DMA transfer (writes both DMA_HI and DMA_LO).
+    let high_dma_gpa = 0x2_0000_0000;
+    let high_buf_gpa = 0x2_0000_0100;
+    dev.write(0, 2, FW_CFG_SIGNATURE as u64).unwrap();
+    let high_access = FwCfgDmaAccess {
+        control: (1u32 << 1).into(), // READ
+        length: 4u32.into(),
+        address: high_buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, high_dma_gpa, &high_access), 0);
+    assert_eq!(bus.read_t::<[u8; 4]>(high_buf_gpa).unwrap(), *b"QEMU");
+
+    // Follow with a 32-bit DMA transfer (writes only DMA_LO); upper bits must be 0.
+    let low_dma_gpa = 0x1000;
+    let low_buf_gpa = 0x1100;
+    dev.write(0, 2, FW_CFG_SIGNATURE as u64).unwrap();
+    let low_access = FwCfgDmaAccess {
+        control: (1u32 << 1).into(), // READ
+        length: 4u32.into(),
+        address: low_buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, low_dma_gpa, &low_access), 0);
+    assert_eq!(bus.read_t::<[u8; 4]>(low_buf_gpa).unwrap(), *b"QEMU");
 }
