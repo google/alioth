@@ -109,3 +109,20 @@ fn test_fw_cfg_content_file_access() {
     let _ = fw_cfg_content.access(120).read(&mut buf);
     assert_eq!(&buf[..4], [0, 0, 0, 0]);
 }
+
+#[test]
+fn test_fw_cfg_content_access_advances_offset_and_eof() {
+    let content = FwCfgContent::Slice(b"abcdef");
+    let mut access = content.access(1);
+
+    let mut first = [0u8; 2];
+    assert_eq!(access.read(&mut first).unwrap(), 2);
+    assert_eq!(&first, b"bc");
+
+    let mut second = [0u8; 4];
+    assert_eq!(access.read(&mut second).unwrap(), 3);
+    assert_eq!(&second[..3], b"def");
+
+    let mut eof = [0xffu8; 4];
+    assert_eq!(access.read(&mut eof).unwrap(), 0);
+}

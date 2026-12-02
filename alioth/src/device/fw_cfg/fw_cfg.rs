@@ -17,7 +17,7 @@ pub mod acpi;
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Result, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Result};
 use std::mem::{size_of, size_of_val};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -108,32 +108,19 @@ struct FwCfgContentAccess<'a> {
 
 impl Read for FwCfgContentAccess<'_> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self.content {
-            FwCfgContent::File(offset, f) => {
-                Seek::seek(&mut (&*f), SeekFrom::Start(offset + self.offset as u64))?;
-                Read::read(&mut (&*f), buf)
-            }
-            FwCfgContent::Bytes(b) => match b.get(self.offset as usize..) {
-                Some(mut s) => s.read(buf),
-                None => Err(ErrorKind::UnexpectedEof)?,
-            },
-            FwCfgContent::Slice(b) => match b.get(self.offset as usize..) {
-                Some(mut s) => s.read(buf),
-                None => Err(ErrorKind::UnexpectedEof)?,
-            },
-            FwCfgContent::Lu16(n) => match n.as_bytes().get(self.offset as usize..) {
-                Some(mut s) => s.read(buf),
-                None => Err(ErrorKind::UnexpectedEof)?,
-            },
-            FwCfgContent::Lu32(n) => match n.as_bytes().get(self.offset as usize..) {
-                Some(mut s) => s.read(buf),
-                None => Err(ErrorKind::UnexpectedEof)?,
-            },
-            FwCfgContent::Lu64(n) => match n.as_bytes().get(self.offset as usize..) {
-                Some(mut s) => s.read(buf),
-                None => Err(ErrorKind::UnexpectedEof)?,
-            },
+        fn read_from_bytes(bytes: &[u8], offset: u32, buf: &mut [u8]) -> Result<usize> {
+            bytes.get(offset as usize..).unwrap_or(&[]).read(buf)
         }
+        let n = match self.content {
+            FwCfgContent::File(offset, f) => f.read_at(buf, offset + self.offset as u64)?,
+            FwCfgContent::Bytes(b) => read_from_bytes(b, self.offset, buf)?,
+            FwCfgContent::Slice(b) => read_from_bytes(b, self.offset, buf)?,
+            FwCfgContent::Lu16(n) => read_from_bytes(n.as_bytes(), self.offset, buf)?,
+            FwCfgContent::Lu32(n) => read_from_bytes(n.as_bytes(), self.offset, buf)?,
+            FwCfgContent::Lu64(n) => read_from_bytes(n.as_bytes(), self.offset, buf)?,
+        };
+        self.offset = self.offset.saturating_add(n as u32);
+        Ok(n)
     }
 }
 
