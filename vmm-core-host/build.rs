@@ -49,7 +49,7 @@ fn main() {
     let host_manifest = manifest_dir.join("Cargo.toml");
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let wasm_rustflags = "-C target-feature=+atomics,+bulk-memory,+mutable-globals,-simd128 -C link-arg=--no-entry -C link-arg=--import-memory -C link-arg=--shared-memory -C link-arg=--max-memory=1073741824 -C link-arg=--export=__stack_pointer";
+    let wasm_rustflags = "-C target-feature=+atomics,+bulk-memory,+mutable-globals,-simd128 -C link-arg=--no-entry -C link-arg=--import-memory -C link-arg=--shared-memory -C link-arg=--max-memory=1073741824 -C link-arg=-z -C link-arg=stack-size=65536 -C link-arg=--export=__stack_pointer";
     let build_wasm = |offline: bool| {
         let mut cmd = Command::new(&cargo);
         cmd.arg("build")
