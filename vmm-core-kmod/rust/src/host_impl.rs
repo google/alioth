@@ -285,6 +285,7 @@ impl VmmHostCore for LinuxHvCore {
         if l0.eax >= 0x7 {
             let l7 = core::arch::x86_64::__cpuid_count(0x7, 0);
             let ebx7_allow = (1 << 0)
+                | (1 << 1)
                 | (1 << 3)
                 | (1 << 5)
                 | (1 << 7)
