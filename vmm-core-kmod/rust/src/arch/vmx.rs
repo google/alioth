@@ -659,7 +659,10 @@ impl VmxVcpu {
                         MSR_TSC_AUX => st.tsc_aux,
                         MSR_IA32_TSC => rdtsc_now().wrapping_add(st.tsc_offset),
                         MSR_IA32_TSC_ADJUST => self.guest_tsc_adjust,
-                        _ => lapic.try_rdmsr(msr).unwrap_or(0),
+                        _ => lapic
+                            .try_rdmsr(msr)
+                            .or_else(|| lapic.try_rdmsr_pv_eoi(msr))
+                            .unwrap_or(0),
                     };
                     RegVal::Scalar(v)
                 }
@@ -1000,6 +1003,7 @@ impl VmxVcpu {
             self.state.irq_window_exit = 0;
         }
 
+        lapic.sync_pv_eoi_to_guest(stage2);
         let rc = unsafe {
             airlock_kapi_vmx_run_slice(
                 &mut self.state,
@@ -1010,6 +1014,7 @@ impl VmxVcpu {
                 &mut self.vmcs_initialized,
             )
         };
+        lapic.sync_pv_eoi_from_guest(stage2);
         if rc == 1 {
             return Ok(FastExit::HostIntr);
         }

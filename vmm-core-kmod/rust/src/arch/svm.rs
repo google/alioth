@@ -684,7 +684,10 @@ impl SvmVcpu {
                         MSR_TSC_AUX => self.guest_tsc_aux,
                         MSR_IA32_TSC => rdtsc_now().wrapping_add(self.guest_tsc_offset),
                         MSR_IA32_TSC_ADJUST => self.guest_tsc_adjust,
-                        _ => lapic.try_rdmsr(msr).unwrap_or(0),
+                        _ => lapic
+                            .try_rdmsr(msr)
+                            .or_else(|| lapic.try_rdmsr_pv_eoi(msr))
+                            .unwrap_or(0),
                     };
                     RegVal::Scalar(v)
                 }
@@ -961,6 +964,7 @@ impl SvmVcpu {
             vmcb.control.int_ctl = int_ctl;
         }
 
+        lapic.sync_pv_eoi_to_guest(stage2);
         let aborted = unsafe {
             airlock_kapi_svm_run_slice(
                 self.gprs.as_mut_ptr(),
@@ -972,6 +976,7 @@ impl SvmVcpu {
                 self.vcpu_uid,
             )
         };
+        lapic.sync_pv_eoi_from_guest(stage2);
         if aborted != 0 {
             return Ok(FastExit::HostIntr);
         }

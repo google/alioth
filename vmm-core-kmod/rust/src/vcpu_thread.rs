@@ -211,6 +211,7 @@ impl VcpuRunner {
                 if let Some(start_page) = self.slot.lapic.take_sipi() {
                     let npt_root = self.hv.stage2.root_phys();
                     self.slot.arch.lock().apply_sipi(start_page, npt_root);
+                    self.slot.lapic.reset_pv_eoi();
                 }
 
                 match self.slot.lapic.mp_state() {
@@ -281,7 +282,12 @@ impl VcpuRunner {
                     return;
                 }
                 FastExit::MsrRead { msr, insn_len } => {
-                    if let Some(val) = self.slot.lapic.try_rdmsr(msr) {
+                    if let Some(val) = self
+                        .slot
+                        .lapic
+                        .try_rdmsr(msr)
+                        .or_else(|| self.slot.lapic.try_rdmsr_pv_eoi(msr))
+                    {
                         self.slot.arch.lock().complete_rdmsr(val, insn_len);
                     } else if let Some(val) = self.hv.pvclock.try_rdmsr(self.vcpu_id as usize, msr)
                     {
@@ -321,7 +327,17 @@ impl VcpuRunner {
                         }
                     } else {
                         fpu.put();
-                        if self.hv.pvclock.try_wrmsr(
+                        if let Some(res) =
+                            self.slot
+                                .lapic
+                                .try_wrmsr_pv_eoi(msr, val, &self.hv.stage2)
+                        {
+                            let mut arch = self.slot.arch.lock();
+                            match res {
+                                Ok(()) => arch.advance_rip(insn_len),
+                                Err(()) => arch.inject_gp0(),
+                            }
+                        } else if self.hv.pvclock.try_wrmsr(
                             self.vcpu_id as usize,
                             msr,
                             val,

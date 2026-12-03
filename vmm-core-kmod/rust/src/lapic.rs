@@ -2,20 +2,24 @@
 // Ring-0 per-vCPU Local APIC (x2APIC MSRs + early xAPIC MMIO at `0xfee0_0000`),
 // TSC-deadline & one-shot/periodic countdown timer, and INIT/SIPI state machine.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use vmm_core::host::abi::{VcpuCommPage, VmExitAbi, SYNC_GPRS, SYNC_PC_PSTATE};
 use vmm_core::host::{HvError, HvResult, MpState};
 
 use crate::kapi::{
     airlock_kapi_phys_to_virt, airlock_kapi_raw_smp_processor_id, airlock_kapi_send_reschedule,
-    nanos_to_tsc_delta, rdtsc_now, tsc_delta_to_nanos, WaitQueue,
+    nanos_to_tsc_delta, rdtsc_now, tsc_delta_to_nanos, SpinLock, WaitQueue,
 };
 use crate::kerr;
 use crate::stage2::Stage2Mmu;
 
 pub const MSR_IA32_APIC_BASE: u32 = 0x1b;
 pub const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
+pub const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
+
+const KVM_PV_EOI_DISABLED: u8 = 0;
+const KVM_PV_EOI_ENABLED: u8 = 1;
 
 const X2APIC_ID: u32 = 0x802;
 const X2APIC_VER: u32 = 0x803;
@@ -87,6 +91,24 @@ pub enum IpiAction {
     },
 }
 
+struct PvEoiState {
+    msr_val: u64,
+    gpa: u64,
+    cached_hpa: u64,
+    cached_tlb_gen: u64,
+}
+
+impl PvEoiState {
+    const fn new() -> Self {
+        Self {
+            msr_val: 0,
+            gpa: 0,
+            cached_hpa: 0,
+            cached_tlb_gen: 0,
+        }
+    }
+}
+
 pub struct VcpuLapic {
     vcpu_id: u32,
     apic_base: AtomicU64,
@@ -113,6 +135,9 @@ pub struct VcpuLapic {
     sipi_vector: AtomicU8,
     kick_flag: AtomicU32,
     on_cpu: AtomicU32,
+    pv_eoi_enabled: AtomicBool,
+    pv_eoi_pending: AtomicBool,
+    pv_eoi: SpinLock<PvEoiState>,
     pub kick_wq: WaitQueue,
 }
 
@@ -151,6 +176,9 @@ impl VcpuLapic {
             sipi_vector: AtomicU8::new(0),
             kick_flag: AtomicU32::new(0),
             on_cpu: AtomicU32::new(u32::MAX),
+            pv_eoi_enabled: AtomicBool::new(false),
+            pv_eoi_pending: AtomicBool::new(false),
+            pv_eoi: SpinLock::new(PvEoiState::new()),
             kick_wq,
         })
     }
@@ -451,6 +479,136 @@ impl VcpuLapic {
             let mask = 1u64 << (isr_vec & 63);
             self.isr[word].fetch_and(!mask, Ordering::AcqRel);
         }
+    }
+
+    #[inline]
+    fn resolve_pv_eoi_hpa(st: &mut PvEoiState, stage2: &Stage2Mmu) -> Option<u64> {
+        let cur_gen = stage2.tlb_gen();
+        if st.cached_hpa != 0 && st.cached_tlb_gen == cur_gen {
+            return Some(st.cached_hpa);
+        }
+        let hpa = stage2.gpa_to_hpa(st.gpa, true)?;
+        st.cached_hpa = hpa;
+        st.cached_tlb_gen = cur_gen;
+        Some(hpa)
+    }
+
+    pub fn reset_pv_eoi(&self) {
+        self.pv_eoi_enabled.store(false, Ordering::Release);
+        self.pv_eoi_pending.store(false, Ordering::Release);
+        *self.pv_eoi.lock() = PvEoiState::new();
+    }
+
+    #[inline]
+    pub fn try_rdmsr_pv_eoi(&self, msr: u32) -> Option<u64> {
+        if msr == MSR_KVM_PV_EOI_EN {
+            Some(self.pv_eoi.lock().msr_val)
+        } else {
+            None
+        }
+    }
+
+    pub fn try_wrmsr_pv_eoi(
+        &self,
+        msr: u32,
+        val: u64,
+        stage2: &Stage2Mmu,
+    ) -> Option<Result<(), ()>> {
+        if msr != MSR_KVM_PV_EOI_EN {
+            return None;
+        }
+        self.sync_pv_eoi_from_guest(stage2);
+
+        if (val & 1) == 0 {
+            let mut st = self.pv_eoi.lock();
+            st.msr_val = val;
+            st.gpa = 0;
+            st.cached_hpa = 0;
+            st.cached_tlb_gen = 0;
+            self.pv_eoi_enabled.store(false, Ordering::Release);
+            self.pv_eoi_pending.store(false, Ordering::Release);
+            return Some(Ok(()));
+        }
+
+        let gpa = val & !1;
+        if (gpa & 3) != 0 {
+            return Some(Err(()));
+        }
+        let Some(hpa) = stage2.ensure_gpa_hpa(gpa, true) else {
+            return Some(Err(()));
+        };
+        let ptr = unsafe { airlock_kapi_phys_to_virt(hpa) };
+        unsafe { core::ptr::write_volatile(ptr, KVM_PV_EOI_DISABLED) };
+
+        let cur_gen = stage2.tlb_gen();
+        {
+            let mut st = self.pv_eoi.lock();
+            st.msr_val = val;
+            st.gpa = gpa;
+            st.cached_hpa = hpa;
+            st.cached_tlb_gen = cur_gen;
+        }
+        self.pv_eoi_pending.store(false, Ordering::Release);
+        self.pv_eoi_enabled.store(true, Ordering::Release);
+        Some(Ok(()))
+    }
+
+    #[inline]
+    pub fn sync_pv_eoi_from_guest(&self, stage2: &Stage2Mmu) {
+        if !self.pv_eoi_pending.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if !self.pv_eoi_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let consumed = {
+            let mut st = self.pv_eoi.lock();
+            if (st.msr_val & 1) == 0 {
+                return;
+            }
+            let Some(hpa) = Self::resolve_pv_eoi_hpa(&mut st, stage2) else {
+                return;
+            };
+            let ptr = unsafe { airlock_kapi_phys_to_virt(hpa) };
+            let val = unsafe { core::ptr::read_volatile(ptr) };
+            if (val & KVM_PV_EOI_ENABLED) != 0 {
+                unsafe { core::ptr::write_volatile(ptr, KVM_PV_EOI_DISABLED) };
+                false
+            } else {
+                true
+            }
+        };
+        if consumed {
+            self.eoi();
+        }
+    }
+
+    #[inline]
+    pub fn sync_pv_eoi_to_guest(&self, stage2: &Stage2Mmu) {
+        if !self.pv_eoi_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if Self::highest_bit(&self.irr).is_some() {
+            return;
+        }
+        let isr_count: u32 = self
+            .isr
+            .iter()
+            .map(|w| w.load(Ordering::Acquire).count_ones())
+            .sum();
+        if isr_count != 1 {
+            return;
+        }
+        let mut st = self.pv_eoi.lock();
+        if (st.msr_val & 1) == 0 {
+            return;
+        }
+        let Some(hpa) = Self::resolve_pv_eoi_hpa(&mut st, stage2) else {
+            return;
+        };
+        let ptr = unsafe { airlock_kapi_phys_to_virt(hpa) };
+        unsafe { core::ptr::write_volatile(ptr, KVM_PV_EOI_ENABLED) };
+        self.pv_eoi_pending.store(true, Ordering::Release);
     }
 
     fn read_bitmap_32(words: &[AtomicU64; 4], idx_32: u32) -> u64 {
