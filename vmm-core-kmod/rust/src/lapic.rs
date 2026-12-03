@@ -538,7 +538,7 @@ impl VcpuLapic {
             return Some(Err(()));
         };
         let ptr = unsafe { airlock_kapi_phys_to_virt(hpa) };
-        unsafe { core::ptr::write_volatile(ptr, KVM_PV_EOI_DISABLED) };
+        unsafe { core::ptr::write_volatile(ptr as *mut u32, 0u32) };
 
         let cur_gen = stage2.tlb_gen();
         {

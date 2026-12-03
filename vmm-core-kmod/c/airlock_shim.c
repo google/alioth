@@ -213,7 +213,7 @@ void airlock_kapi_free_contig_pages(u64 phys, u32 order)
 
 void *airlock_kapi_phys_to_virt(u64 phys)
 {
-    return page_address(phys_to_page(phys));
+    return (u8 *)page_address(phys_to_page(phys)) + (phys & ~PAGE_MASK);
 }
 
 static int airlock_alloc_percpu_svm_areas(void)
