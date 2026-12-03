@@ -163,6 +163,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print_usage_and_exit();
     };
 
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        if let Some(num_cpus) = parse_num_cpus_from_config(Path::new(&config_filename)) {
+            // Match wasmtime-wasi's Tokio worker pool to the guest vCPU count while single-threaded
+            // so dense multi-VM hosts do not spawn full host-CPU thread pools per VM.
+            unsafe {
+                std::env::set_var("TOKIO_WORKER_THREADS", num_cpus.to_string());
+            }
+        }
+    }
+
     let io_component = io_wasm_path
         .or_else(|| find_sibling_file(DEFAULT_IO_COMPONENT_FILENAME))
         .ok_or_else(|| {
@@ -262,4 +272,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = child.wait();
     }
     io_res
+}
+
+fn parse_num_cpus_from_config(path: &Path) -> Option<usize> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "num_cpus" {
+            let num_cpus = value.trim().parse::<usize>().ok()?;
+            return Some(num_cpus.max(1));
+        }
+    }
+    None
 }
