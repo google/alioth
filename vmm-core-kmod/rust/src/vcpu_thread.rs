@@ -142,14 +142,14 @@ impl VcpuRunner {
                 MpState::SipiReceived => continue,
                 MpState::Halted => {
                     if self.slot.lapic.has_pending_irr() {
-                        self.slot.lapic.set_mp_state(MpState::Runnable);
+                        self.slot.lapic.set_mp_state_local(MpState::Runnable);
                     } else {
                         let timeout = self.slot.lapic.active_timeout_ns();
                         if timeout != Some(0) {
                             self.slot.lapic.kick_wq.wait_timeout_ns(timeout);
                         }
                         if self.slot.lapic.has_pending_irr() {
-                            self.slot.lapic.set_mp_state(MpState::Runnable);
+                            self.slot.lapic.set_mp_state_local(MpState::Runnable);
                         }
                         continue;
                     }

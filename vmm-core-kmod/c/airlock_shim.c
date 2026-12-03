@@ -330,6 +330,7 @@ static int airlock_kthread_entry(void *arg)
 {
     struct airlock_kthread *kt = (struct airlock_kthread *)arg;
 
+    current->timer_slack_ns = 0;
     kt->fn(kt->opaque);
 
     /*

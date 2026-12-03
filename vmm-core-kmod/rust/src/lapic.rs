@@ -190,6 +190,11 @@ impl VcpuLapic {
         }
     }
 
+    #[inline]
+    pub fn set_mp_state_local(&self, state: MpState) {
+        self.mp_state.store(state as u32, Ordering::Release);
+    }
+
     pub fn apic_base(&self) -> u64 {
         self.apic_base.load(Ordering::Acquire)
     }
