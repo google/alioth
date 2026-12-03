@@ -12,6 +12,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/atomic.h>
 #include <linux/cpufeature.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/errno.h>
 #include <linux/eventfd.h>
@@ -123,6 +124,9 @@ static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_svm_asid_owners);
 static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_vmx_vpid_owners);
 static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
+static DEFINE_PER_CPU(bool, airlock_svm_owned);
+static DEFINE_PER_CPU(bool, airlock_orig_svme);
+static int airlock_svm_cpuhp_state = -1;
 
 u32 airlock_kapi_num_possible_cpus(void)
 {
@@ -180,6 +184,11 @@ void airlock_kapi_cond_resched(void)
 bool airlock_kapi_signal_pending(void)
 {
     return signal_pending(current);
+}
+
+bool airlock_kapi_need_resched(void)
+{
+    return need_resched() || signal_pending(current) || kthread_should_stop();
 }
 
 int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **out_virt)
@@ -263,6 +272,42 @@ static void airlock_free_percpu_svm_areas(void)
             per_cpu(airlock_vmxon_pa, cpu) = 0;
         }
     }
+}
+
+static int airlock_svm_cpu_online(unsigned int cpu)
+{
+    u64 orig_efer = 0, orig_hsave = 0;
+
+    rdmsrq(MSR_EFER, orig_efer);
+    rdmsrq(MSR_VM_HSAVE_PA, orig_hsave);
+    if (orig_hsave == 0) {
+        per_cpu(airlock_orig_svme, cpu) = (orig_efer & EFER_SVME) != 0;
+        if (!(orig_efer & EFER_SVME))
+            wrmsrq(MSR_EFER, orig_efer | EFER_SVME);
+        wrmsrq(MSR_VM_HSAVE_PA, per_cpu(airlock_hsave_pa, cpu));
+        per_cpu(airlock_svm_owned, cpu) = true;
+    } else {
+        per_cpu(airlock_orig_svme, cpu) = false;
+        per_cpu(airlock_svm_owned, cpu) = false;
+    }
+    return 0;
+}
+
+static int airlock_svm_cpu_offline(unsigned int cpu)
+{
+    if (per_cpu(airlock_svm_owned, cpu)) {
+        u64 efer = 0;
+
+        wrmsrq(MSR_VM_HSAVE_PA, 0);
+        if (!per_cpu(airlock_orig_svme, cpu)) {
+            rdmsrq(MSR_EFER, efer);
+            if (efer & EFER_SVME)
+                wrmsrq(MSR_EFER, efer & ~EFER_SVME);
+        }
+        per_cpu(airlock_svm_owned, cpu) = false;
+        per_cpu(airlock_orig_svme, cpu) = false;
+    }
+    return 0;
 }
 
 /* =========================================================================
@@ -436,16 +481,13 @@ static __always_inline void airlock_fpu_save_guest(u8 *fpu_buf, bool has_xsave, 
 #define AIRLOCK_VMCB_TLB_CTL_OFFSET    0x05c
 #define AIRLOCK_TLB_FLUSH_ASID         3
 
-int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
-                               u8 *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
-                               const u32 *kick_flag, u32 *on_cpu_slot,
-                               u32 *last_pcpu, u64 vcpu_uid)
+void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
+                                 u64 *out_host_xcr0, u64 *out_host_tsc_aux)
 {
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
     u64 host_xcr0 = 0;
     u32 xmask = 0x7;
-    unsigned long irq_flags;
-    int aborted = 0;
+    u64 host_tsc_aux = 0;
 
     kernel_fpu_begin_mask(0);
 
@@ -453,11 +495,43 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
         host_xcr0 = airlock_xgetbv0();
         xmask = (u32)(host_xcr0 & 0x7);
     }
+    *out_host_xcr0 = host_xcr0;
 
     /* Restore X87+SSE+AVX with full host XCR0 enabled before narrowing to guest XCR0. */
-    airlock_fpu_restore_guest(fpu_buf, has_xsave, xmask);
+    airlock_fpu_restore_guest((const u8 *)fpu_buf, has_xsave, xmask);
     if (has_xsave && (guest_xcr0 & host_xcr0) == guest_xcr0 && guest_xcr0 != host_xcr0)
         airlock_xsetbv0(guest_xcr0);
+
+    if (boot_cpu_has(X86_FEATURE_RDTSCP)) {
+        rdmsrq(MSR_TSC_AUX, host_tsc_aux);
+        if (host_tsc_aux != guest_tsc_aux)
+            wrmsrq(MSR_TSC_AUX, guest_tsc_aux);
+    }
+    *out_host_tsc_aux = host_tsc_aux;
+}
+
+void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
+                                u64 host_tsc_aux, u64 guest_tsc_aux)
+{
+    bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
+    u32 xmask = (u32)(host_xcr0 & 0x7);
+
+    if (boot_cpu_has(X86_FEATURE_RDTSCP) && host_tsc_aux != guest_tsc_aux)
+        wrmsrq(MSR_TSC_AUX, host_tsc_aux);
+
+    if (has_xsave && airlock_xgetbv0() != host_xcr0)
+        airlock_xsetbv0(host_xcr0);
+    airlock_fpu_save_guest((u8 *)fpu_buf, has_xsave, xmask);
+
+    kernel_fpu_end();
+}
+
+int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
+                               const u32 *kick_flag, u32 *on_cpu_slot,
+                               u32 *last_pcpu, u64 vcpu_uid)
+{
+    unsigned long irq_flags;
+    int aborted = 0;
 
     local_irq_save(irq_flags);
     {
@@ -471,72 +545,78 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
             READ_ONCE(*kick_flag) != 0) {
             aborted = 1;
         } else {
-            u64 orig_efer = 0, orig_hsave = 0, host_tsc_aux = 0;
-            u64 my_hsave = per_cpu(airlock_hsave_pa, cpu);
             u64 my_vmsave = per_cpu(airlock_host_vmsave_pa, cpu);
-            bool has_rdtscp = boot_cpu_has(X86_FEATURE_RDTSCP);
+            bool owned = this_cpu_read(airlock_svm_owned);
             u32 guest_asid = *(const u32 *)((const u8 *)vmcb_va + AIRLOCK_VMCB_GUEST_ASID_OFFSET);
             u64 *asid_owner = &this_cpu_ptr(&airlock_svm_asid_owners)
                                    ->owner[guest_asid & (AIRLOCK_TLB_OWNER_SLOTS - 1)];
 
-            rdmsrq(MSR_EFER, orig_efer);
-            rdmsrq(MSR_VM_HSAVE_PA, orig_hsave);
+            if (likely(owned)) {
+                if (*last_pcpu != cpu || *asid_owner != vcpu_uid)
+                    *tlb_ctl_ptr = AIRLOCK_TLB_FLUSH_ASID;
+                *last_pcpu = cpu;
+                *asid_owner = vcpu_uid;
 
-            /*
-             * Flush this ASID when the vCPU migrated pCPUs, another vCPU owns
-             * the ASID slot on this pCPU, or KVM also holds an HSAVE area.
-             */
-            if (*last_pcpu != cpu || *asid_owner != vcpu_uid ||
-                (orig_hsave != 0 && orig_hsave != my_hsave)) {
-                *tlb_ctl_ptr = AIRLOCK_TLB_FLUSH_ASID;
+                /*
+                 * Mask all physical interrupts with GIF=0 (`clgi`) while setting RFLAGS.IF=1
+                 * so `VMRUN` records host IF=1 in `VM_HSAVE_PA` (required with `V_INTR_MASKING=1`
+                 * so host physical interrupts break out of guest execution even if guest IF=0).
+                 */
+                asm volatile("clgi" ::: "memory");
+                raw_local_irq_enable();
+
+                airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
+
+                if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
+                    wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+
+                raw_local_irq_disable();
+                asm volatile("stgi" ::: "memory");
+            } else {
+                u64 orig_efer = 0, orig_hsave = 0;
+                u64 my_hsave = per_cpu(airlock_hsave_pa, cpu);
+
+                rdmsrq(MSR_EFER, orig_efer);
+                rdmsrq(MSR_VM_HSAVE_PA, orig_hsave);
+
+                /*
+                 * Flush this ASID when the vCPU migrated pCPUs, another vCPU owns
+                 * the ASID slot on this pCPU, or KVM also holds an HSAVE area.
+                 */
+                if (*last_pcpu != cpu || *asid_owner != vcpu_uid ||
+                    (orig_hsave != 0 && orig_hsave != my_hsave)) {
+                    *tlb_ctl_ptr = AIRLOCK_TLB_FLUSH_ASID;
+                }
+                *last_pcpu = cpu;
+                *asid_owner = vcpu_uid;
+
+                if (!(orig_efer & EFER_SVME))
+                    wrmsrq(MSR_EFER, orig_efer | EFER_SVME);
+                if (orig_hsave != my_hsave)
+                    wrmsrq(MSR_VM_HSAVE_PA, my_hsave);
+
+                asm volatile("clgi" ::: "memory");
+                raw_local_irq_enable();
+
+                airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
+
+                if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
+                    wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+
+                raw_local_irq_disable();
+                asm volatile("stgi" ::: "memory");
+
+                if (orig_hsave != my_hsave)
+                    wrmsrq(MSR_VM_HSAVE_PA, orig_hsave);
+                if (!(orig_efer & EFER_SVME))
+                    wrmsrq(MSR_EFER, orig_efer);
             }
-            *last_pcpu = cpu;
-            *asid_owner = vcpu_uid;
-
-            if (!(orig_efer & EFER_SVME))
-                wrmsrq(MSR_EFER, orig_efer | EFER_SVME);
-            if (orig_hsave != my_hsave)
-                wrmsrq(MSR_VM_HSAVE_PA, my_hsave);
-
-            if (has_rdtscp) {
-                rdmsrq(MSR_TSC_AUX, host_tsc_aux);
-                if (host_tsc_aux != guest_tsc_aux)
-                    wrmsrq(MSR_TSC_AUX, guest_tsc_aux);
-            }
-
-            /*
-             * Mask all physical interrupts with GIF=0 (`clgi`) while setting RFLAGS.IF=1
-             * so `VMRUN` records host IF=1 in `VM_HSAVE_PA` (required with `V_INTR_MASKING=1`
-             * so host physical interrupts break out of guest execution even if guest IF=0).
-             */
-            asm volatile("clgi" ::: "memory");
-            raw_local_irq_enable();
-
-            airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
-
-            if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
-                wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
-
-            raw_local_irq_disable();
-            asm volatile("stgi" ::: "memory");
-
-            if (has_rdtscp && host_tsc_aux != guest_tsc_aux)
-                wrmsrq(MSR_TSC_AUX, host_tsc_aux);
-            if (orig_hsave != my_hsave)
-                wrmsrq(MSR_VM_HSAVE_PA, orig_hsave);
-            if (!(orig_efer & EFER_SVME))
-                wrmsrq(MSR_EFER, orig_efer);
         }
 
         WRITE_ONCE(*on_cpu_slot, U32_MAX);
     }
     local_irq_restore(irq_flags);
 
-    if (has_xsave && airlock_xgetbv0() != host_xcr0)
-        airlock_xsetbv0(host_xcr0);
-    airlock_fpu_save_guest(fpu_buf, has_xsave, xmask);
-
-    kernel_fpu_end();
     return aborted;
 }
 
@@ -921,14 +1001,9 @@ static __always_inline void airlock_vmx_write_seg(unsigned long sel_f,
 
 int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                                u64 vmcs_pa, void *vmcs_va,
-                               u8 *fpu_buf, u64 guest_xcr0,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u8 *vmcs_initialized)
 {
-    bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
-    bool has_rdtscp = boot_cpu_has(X86_FEATURE_RDTSCP);
-    u64 host_xcr0 = 0;
-    u32 xmask = 0x7;
     u64 cr0_f0 = 0, cr0_f1 = 0, cr4_f0 = 0, cr4_f1 = 0;
     u64 cr0_gh_mask, cr4_gh_mask;
     unsigned long irq_flags;
@@ -944,17 +1019,6 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
     /* Intercept CR0.PG/PE/CD/NW + fixed bits so LME->LMA transitions & UC caching stay exact. */
     cr0_gh_mask = cr0_f0 | (~cr0_f1) | X86_CR0_PG | X86_CR0_PE | X86_CR0_CD | X86_CR0_NW;
     cr4_gh_mask = cr4_f0 | (~cr4_f1);
-
-    kernel_fpu_begin_mask(0);
-
-    if (has_xsave) {
-        host_xcr0 = airlock_xgetbv0();
-        xmask = (u32)(host_xcr0 & 0x7);
-    }
-
-    airlock_fpu_restore_guest(fpu_buf, has_xsave, xmask);
-    if (has_xsave && (guest_xcr0 & host_xcr0) == guest_xcr0 && guest_xcr0 != host_xcr0)
-        airlock_xsetbv0(guest_xcr0);
 
     local_irq_save(irq_flags);
     {
@@ -974,7 +1038,7 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                 u64 saved_vmcs_pa = did_vmxon ? ~0ULL : airlock_vmx_ptrst();
                 struct desc_ptr host_gdt, host_idt;
                 u64 host_star = 0, host_lstar = 0, host_cstar = 0, host_sfmask = 0;
-                u64 host_kgs = 0, host_tsc_aux = 0;
+                u64 host_kgs = 0;
                 unsigned long host_cr2;
                 u32 dirty = st->dirty_mask;
 
@@ -1136,11 +1200,6 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                 wrmsrq(MSR_CSTAR, st->cstar);
                 wrmsrq(MSR_SYSCALL_MASK, st->sfmask);
                 wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
-                if (has_rdtscp) {
-                    rdmsrq(MSR_TSC_AUX, host_tsc_aux);
-                    if (host_tsc_aux != st->tsc_aux)
-                        wrmsrq(MSR_TSC_AUX, st->tsc_aux);
-                }
 
                 /* VMCS is always in `clear` state on slice entry, so launched == 0 (`vmlaunch`). */
                 {
@@ -1166,8 +1225,6 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                     wrmsrq(MSR_CSTAR, host_cstar);
                     wrmsrq(MSR_SYSCALL_MASK, host_sfmask);
                     wrmsrq(MSR_KERNEL_GS_BASE, host_kgs);
-                    if (has_rdtscp && host_tsc_aux != st->tsc_aux)
-                        wrmsrq(MSR_TSC_AUX, host_tsc_aux);
 
                     if (enter_rc != 0) {
                         st->vmx_insn_err = (enter_rc == 1) ?
@@ -1279,11 +1336,6 @@ out_leave_vmx:
     }
     local_irq_restore(irq_flags);
 
-    if (has_xsave && airlock_xgetbv0() != host_xcr0)
-        airlock_xsetbv0(host_xcr0);
-    airlock_fpu_save_guest(fpu_buf, has_xsave, xmask);
-
-    kernel_fpu_end();
     return result;
 }
 
@@ -3320,29 +3372,42 @@ static int __init airlock_mod_init(void)
         return ret;
     }
 
-    ret = airlock_rust_init();
-    if (ret) {
-        airlock_free_percpu_svm_areas();
-        return ret;
+    if (boot_cpu_has(X86_FEATURE_SVM)) {
+        ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "airlock/svm:online",
+                                airlock_svm_cpu_online, airlock_svm_cpu_offline);
+        if (ret < 0) {
+            airlock_free_percpu_svm_areas();
+            return ret;
+        }
+        airlock_svm_cpuhp_state = ret;
     }
+
+    ret = airlock_rust_init();
+    if (ret)
+        goto err_unreg_cpuhp;
 
     ret = register_reboot_notifier(&airlock_reboot_nb);
-    if (ret) {
-        airlock_rust_exit();
-        airlock_free_percpu_svm_areas();
-        return ret;
-    }
+    if (ret)
+        goto err_rust_exit;
 
     ret = misc_register(&airlock_miscdev);
-    if (ret) {
-        unregister_reboot_notifier(&airlock_reboot_nb);
-        airlock_rust_exit();
-        airlock_free_percpu_svm_areas();
-        return ret;
-    }
+    if (ret)
+        goto err_unreg_reboot;
 
     pr_info("loaded (/dev/airlock ready, caps=0x%x)\n", airlock_rust_get_caps());
     return 0;
+
+err_unreg_reboot:
+    unregister_reboot_notifier(&airlock_reboot_nb);
+err_rust_exit:
+    airlock_rust_exit();
+err_unreg_cpuhp:
+    if (airlock_svm_cpuhp_state >= 0) {
+        cpuhp_remove_state(airlock_svm_cpuhp_state);
+        airlock_svm_cpuhp_state = -1;
+    }
+    airlock_free_percpu_svm_areas();
+    return ret;
 }
 
 static void __exit airlock_mod_exit(void)
@@ -3350,6 +3415,10 @@ static void __exit airlock_mod_exit(void)
     misc_deregister(&airlock_miscdev);
     unregister_reboot_notifier(&airlock_reboot_nb);
     airlock_rust_exit();
+    if (airlock_svm_cpuhp_state >= 0) {
+        cpuhp_remove_state(airlock_svm_cpuhp_state);
+        airlock_svm_cpuhp_state = -1;
+    }
     airlock_free_percpu_svm_areas();
     pr_info("unloaded\n");
 }

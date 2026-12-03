@@ -553,6 +553,11 @@ impl SvmVcpu {
         Ok(())
     }
 
+    #[inline]
+    pub fn guest_fpu_params(&self) -> (*mut u8, u64, u64) {
+        (self.fpu_page.virt(), self.guest_xcr0, self.guest_tsc_aux)
+    }
+
     pub fn apply_sipi(&mut self, start_page: u8, npt_root_pa: u64) {
         self.reset_vmcb(npt_root_pa);
         let vmcb = self.vmcb_mut();
@@ -961,9 +966,6 @@ impl SvmVcpu {
                 self.gprs.as_mut_ptr(),
                 self.vmcb_page.phys(),
                 self.vmcb_page.virt() as *mut c_void,
-                self.fpu_page.virt(),
-                self.guest_xcr0,
-                self.guest_tsc_aux,
                 lapic.kick_flag_ptr(),
                 lapic.on_cpu_mut_ptr(),
                 &mut self.last_pcpu,
@@ -1106,7 +1108,7 @@ impl SvmVcpu {
                         MSR_TSC_AUX => {
                             self.guest_tsc_aux = val;
                             self.advance_rip(insn_len);
-                            Ok(FastExit::EmulateHandled)
+                            Ok(FastExit::ReloadGuestFpu)
                         }
                         MSR_IA32_TSC => {
                             let new_off = val.wrapping_sub(rdtsc_now());
@@ -1171,10 +1173,11 @@ impl SvmVcpu {
                 if valid {
                     self.guest_xcr0 = val;
                     self.advance_rip(insn_len);
+                    Ok(FastExit::ReloadGuestFpu)
                 } else {
                     self.inject_gp0();
+                    Ok(FastExit::EmulateHandled)
                 }
-                Ok(FastExit::EmulateHandled)
             }
             VMEXIT_VMMCALL => {
                 let step = Self::insn_step(self.vmcb(), 3);

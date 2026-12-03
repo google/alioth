@@ -27,6 +27,13 @@ u32 airlock_kapi_tsc_khz(void);
 void airlock_kapi_send_reschedule(u32 cpu);
 void airlock_kapi_cond_resched(void);
 bool airlock_kapi_signal_pending(void);
+bool airlock_kapi_need_resched(void);
+
+/* Hoisted per-vCPU guest FPU/XCR0 & `MSR_TSC_AUX` context across Ring-0 exits */
+void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
+                                 u64 *out_host_xcr0, u64 *out_host_tsc_aux);
+void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
+                                u64 host_tsc_aux, u64 guest_tsc_aux);
 
 /* Physical 4 KiB page allocation (for VMCBs, FPU areas, IOPM/MSRPM, Stage-2 NPT tables) */
 int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **out_virt);
@@ -51,14 +58,13 @@ bool airlock_kapi_kthread_should_stop(void);
 void airlock_kapi_kthread_stop(struct airlock_kthread *kt);
 
 /*
- * KVM-independent per-slice SVM guest entry (`airlock_svm_vmrun` + FPU/XSAVE +
- * IRQ-off `EFER.SVME` & `MSR_VM_HSAVE_PA` save/restore).
+ * KVM-independent per-slice SVM guest entry (caller must hold guest FPU/`TSC_AUX`
+ * via `airlock_kapi_guest_fpu_load`).
  * Returns:
  *   0 = `VMRUN` executed and exited normally (exit details in VMCB)
  *   1 = pre-entry abort (`need_resched`, `signal_pending`, `kthread_should_stop`, or `*kick_flag`)
  */
 int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
-                               u8 *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u32 *last_pcpu, u64 vcpu_uid);
 
@@ -161,10 +167,10 @@ struct airlock_vmx_state {
  *   0 = guest entered and exited normally (`state->exit_reason` populated)
  *   1 = pre-entry abort (`need_resched`, `signal_pending`, `kthread_should_stop`, or `*kick_flag`)
  *  <0 = hardware VMX failure (`VMXON` / `VMPTRLD` / `VMLAUNCH`)
+ * Caller must hold guest FPU/`TSC_AUX` via `airlock_kapi_guest_fpu_load`.
  */
 int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
                                u64 vmcs_pa, void *vmcs_va,
-                               u8 *fpu_buf, u64 guest_xcr0,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u8 *vmcs_initialized);
 

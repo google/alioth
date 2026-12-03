@@ -33,8 +33,10 @@ pub enum FastExit {
     MsrWrite { msr: u32, val: u64, insn_len: u8 },
     /// Guest triple-faulted (`VMEXIT_SHUTDOWN`).
     Shutdown,
-    /// Handled completely inside the arch backend (`EFER`, `PAT`, `XSETBV`, `VINTR`, `#UD`).
+    /// Handled completely inside the arch backend (`EFER`, `PAT`, `#UD`, `VINTR`).
     EmulateHandled,
+    /// Guest updated `XCR0` (`XSETBV`) or `MSR_TSC_AUX`; reload hoisted FPU/`TSC_AUX`.
+    ReloadGuestFpu,
 }
 
 pub enum ArchSharedTables {
@@ -79,6 +81,13 @@ impl ArchVcpu {
         match self {
             Self::Svm(v) => v.configure_vcpu(cfg),
             Self::Vmx(v) => v.configure_vcpu(cfg),
+        }
+    }
+
+    pub fn guest_fpu_params(&self) -> (*mut u8, u64, u64) {
+        match self {
+            Self::Svm(v) => v.guest_fpu_params(),
+            Self::Vmx(v) => v.guest_fpu_params(),
         }
     }
 

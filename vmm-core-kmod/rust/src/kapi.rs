@@ -220,6 +220,20 @@ unsafe extern "C" {
     pub fn airlock_kapi_send_reschedule(cpu: u32);
     pub fn airlock_kapi_cond_resched();
     pub fn airlock_kapi_signal_pending() -> bool;
+    pub fn airlock_kapi_need_resched() -> bool;
+    pub fn airlock_kapi_guest_fpu_load(
+        fpu_buf: *mut u8,
+        guest_xcr0: u64,
+        guest_tsc_aux: u64,
+        out_host_xcr0: *mut u64,
+        out_host_tsc_aux: *mut u64,
+    );
+    pub fn airlock_kapi_guest_fpu_put(
+        fpu_buf: *mut u8,
+        host_xcr0: u64,
+        host_tsc_aux: u64,
+        guest_tsc_aux: u64,
+    );
 
     pub fn airlock_kapi_alloc_contig_pages(
         order: u32,
@@ -249,9 +263,6 @@ unsafe extern "C" {
         gprs: *mut u64,
         vmcb_pa: u64,
         vmcb_va: *mut c_void,
-        fpu_buf: *mut u8,
-        guest_xcr0: u64,
-        guest_tsc_aux: u64,
         kick_flag: *const u32,
         on_cpu_slot: *mut u32,
         last_pcpu: *mut u32,
@@ -262,8 +273,6 @@ unsafe extern "C" {
         state: *mut AirlockVmxState,
         vmcs_pa: u64,
         vmcs_va: *mut c_void,
-        fpu_buf: *mut u8,
-        guest_xcr0: u64,
         kick_flag: *const u32,
         on_cpu_slot: *mut u32,
         vmcs_initialized: *mut u8,

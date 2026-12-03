@@ -16,11 +16,83 @@ use vmm_core::host::{HvError, MpState, VmAction, VmEntry, VmExit};
 use crate::arch::FastExit;
 use crate::host_impl::{LinuxCoreBridge, LinuxHvCore, VcpuSlot};
 use crate::kapi::{
-    airlock_kapi_cond_resched, airlock_kapi_kthread_should_stop, SpinLock, WaitQueue,
+    airlock_kapi_cond_resched, airlock_kapi_guest_fpu_load, airlock_kapi_guest_fpu_put,
+    airlock_kapi_kthread_should_stop, airlock_kapi_need_resched, SpinLock, WaitQueue,
     WasmCallGuard,
 };
 use crate::kerr;
+use crate::lapic::IpiAction;
 use crate::wasm_runtime::{LinuxWasmRuntime, RxWasmWorker, VcpuWasmWorker};
+
+/// Hoists guest FPU/`XCR0`/`MSR_TSC_AUX` across contiguous non-sleeping Ring-0 fast exits.
+/// Note: `airlock_kapi_guest_fpu_load` calls `kernel_fpu_begin_mask(0)` (`fpregs_lock()`),
+/// so `put()` MUST be called before any sleeping, rescheduling, page-faulting, or Wasm path.
+struct GuestFpuSession {
+    loaded: bool,
+    fpu_buf: *mut u8,
+    host_xcr0: u64,
+    host_tsc_aux: u64,
+    guest_tsc_aux: u64,
+}
+
+impl GuestFpuSession {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            loaded: false,
+            fpu_buf: core::ptr::null_mut(),
+            host_xcr0: 0,
+            host_tsc_aux: 0,
+            guest_tsc_aux: 0,
+        }
+    }
+
+    #[inline]
+    fn ensure_loaded(&mut self, slot: &VcpuSlot) {
+        if self.loaded {
+            return;
+        }
+        let (fpu_buf, guest_xcr0, guest_tsc_aux) = slot.arch.lock().guest_fpu_params();
+        let mut host_xcr0 = 0u64;
+        let mut host_tsc_aux = 0u64;
+        unsafe {
+            airlock_kapi_guest_fpu_load(
+                fpu_buf,
+                guest_xcr0,
+                guest_tsc_aux,
+                &mut host_xcr0,
+                &mut host_tsc_aux,
+            );
+        }
+        self.loaded = true;
+        self.fpu_buf = fpu_buf;
+        self.host_xcr0 = host_xcr0;
+        self.host_tsc_aux = host_tsc_aux;
+        self.guest_tsc_aux = guest_tsc_aux;
+    }
+
+    #[inline]
+    fn put(&mut self) {
+        if !self.loaded {
+            return;
+        }
+        self.loaded = false;
+        unsafe {
+            airlock_kapi_guest_fpu_put(
+                self.fpu_buf,
+                self.host_xcr0,
+                self.host_tsc_aux,
+                self.guest_tsc_aux,
+            );
+        }
+    }
+}
+
+impl Drop for GuestFpuSession {
+    fn drop(&mut self) {
+        self.put();
+    }
+}
 
 /// Field drop order is load-bearing: `vcpu_wasm` (`Store` + `Instance`) drops BEFORE `wasm`.
 pub struct VcpuRunner {
@@ -119,43 +191,53 @@ impl VcpuRunner {
 
     pub fn run_loop(&self) {
         let comm_offset = self.vcpu_wasm.lock().comm_offset;
+        let mut fpu = GuestFpuSession::new();
 
         loop {
             if self.hv.shutting_down.load(Ordering::Acquire)
                 || unsafe { airlock_kapi_kthread_should_stop() }
             {
+                fpu.put();
                 return;
             }
 
-            unsafe { airlock_kapi_cond_resched() };
-
-            if let Some(start_page) = self.slot.lapic.take_sipi() {
-                let npt_root = self.hv.stage2.root_phys();
-                self.slot.arch.lock().apply_sipi(start_page, npt_root);
+            if unsafe { airlock_kapi_need_resched() } {
+                fpu.put();
+                unsafe { airlock_kapi_cond_resched() };
             }
 
-            match self.slot.lapic.mp_state() {
-                MpState::Uninitialized | MpState::InitReceived => {
-                    self.slot.lapic.kick_wq.wait_timeout_ns(None);
-                    continue;
+            if self.slot.lapic.mp_state() != MpState::Runnable {
+                fpu.put();
+                if let Some(start_page) = self.slot.lapic.take_sipi() {
+                    let npt_root = self.hv.stage2.root_phys();
+                    self.slot.arch.lock().apply_sipi(start_page, npt_root);
                 }
-                MpState::SipiReceived => continue,
-                MpState::Halted => {
-                    if self.slot.lapic.has_pending_irr() {
-                        self.slot.lapic.set_mp_state_local(MpState::Runnable);
-                    } else {
-                        let timeout = self.slot.lapic.active_timeout_ns();
-                        if timeout != Some(0) {
-                            self.slot.lapic.kick_wq.wait_timeout_ns(timeout);
-                        }
-                        if self.slot.lapic.has_pending_irr() {
-                            self.slot.lapic.set_mp_state_local(MpState::Runnable);
-                        }
+
+                match self.slot.lapic.mp_state() {
+                    MpState::Uninitialized | MpState::InitReceived => {
+                        self.slot.lapic.kick_wq.wait_timeout_ns(None);
                         continue;
                     }
+                    MpState::SipiReceived => continue,
+                    MpState::Halted => {
+                        if self.slot.lapic.has_pending_irr() {
+                            self.slot.lapic.set_mp_state_local(MpState::Runnable);
+                        } else {
+                            let timeout = self.slot.lapic.active_timeout_ns();
+                            if timeout != Some(0) {
+                                self.slot.lapic.kick_wq.wait_timeout_ns(timeout);
+                            }
+                            if self.slot.lapic.has_pending_irr() {
+                                self.slot.lapic.set_mp_state_local(MpState::Runnable);
+                            }
+                            continue;
+                        }
+                    }
+                    MpState::Runnable => {}
                 }
-                MpState::Runnable => {}
             }
+
+            fpu.ensure_loaded(&self.slot);
 
             let comm = unsafe {
                 &mut *(self.wasm.shared_memory.data().as_ptr().add(comm_offset)
@@ -170,6 +252,7 @@ impl VcpuRunner {
             let fast_exit = match fast_exit {
                 Ok(ex) => ex,
                 Err(err) => {
+                    fpu.put();
                     kerr!("vcpu {} enter_guest failed: {err:?}", self.vcpu_id);
                     self.terminate_vm();
                     return;
@@ -177,13 +260,23 @@ impl VcpuRunner {
             };
 
             match fast_exit {
-                FastExit::HostIntr | FastExit::Cpuid | FastExit::EmulateHandled => {}
+                FastExit::HostIntr => {
+                    if unsafe { airlock_kapi_need_resched() } {
+                        fpu.put();
+                    }
+                }
+                FastExit::Cpuid | FastExit::EmulateHandled => {}
+                FastExit::ReloadGuestFpu => {
+                    fpu.put();
+                }
                 FastExit::Hlt => {
                     if !self.slot.lapic.has_pending_irr() {
+                        fpu.put();
                         self.slot.lapic.set_mp_state(MpState::Halted);
                     }
                 }
                 FastExit::Shutdown => {
+                    fpu.put();
                     self.terminate_vm();
                     return;
                 }
@@ -194,6 +287,7 @@ impl VcpuRunner {
                     {
                         self.slot.arch.lock().complete_rdmsr(val, insn_len);
                     } else {
+                        fpu.put();
                         self.slot.arch.lock().sync_to_comm(comm);
                         comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
                             id: msr,
@@ -221,33 +315,39 @@ impl VcpuRunner {
                 FastExit::MsrWrite { msr, val, insn_len } => {
                     if let Some(ipi_action) = self.slot.lapic.try_wrmsr(msr, val) {
                         self.slot.arch.lock().advance_rip(insn_len);
-                        self.hv.dispatch_ipi(self.vcpu_id, ipi_action);
-                    } else if self.hv.pvclock.try_wrmsr(
-                        self.vcpu_id as usize,
-                        msr,
-                        val,
-                        &self.hv.stage2,
-                    ) {
-                        self.slot.arch.lock().advance_rip(insn_len);
-                    } else {
-                        self.slot.arch.lock().sync_to_comm(comm);
-                        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
-                            id: msr,
-                            write: Some(val),
-                        });
-                        if !self.call_wasm_exit(comm_offset) {
-                            return;
+                        if !matches!(ipi_action, IpiAction::None) {
+                            fpu.put();
+                            self.hv.dispatch_ipi(self.vcpu_id, ipi_action);
                         }
-                        let mut arch = self.slot.arch.lock();
-                        arch.flush_comm_regs(comm);
-                        let entry = comm.entry.to_entry();
-                        comm.entry = VmEntryAbi::default();
-                        match entry {
-                            VmEntry::SysReg { fault: true, .. } => arch.inject_gp0(),
-                            VmEntry::InjectFault { vector, error_code } => {
-                                arch.inject_exception(vector, error_code);
+                    } else {
+                        fpu.put();
+                        if self.hv.pvclock.try_wrmsr(
+                            self.vcpu_id as usize,
+                            msr,
+                            val,
+                            &self.hv.stage2,
+                        ) {
+                            self.slot.arch.lock().advance_rip(insn_len);
+                        } else {
+                            self.slot.arch.lock().sync_to_comm(comm);
+                            comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+                                id: msr,
+                                write: Some(val),
+                            });
+                            if !self.call_wasm_exit(comm_offset) {
+                                return;
                             }
-                            _ => arch.advance_rip(insn_len),
+                            let mut arch = self.slot.arch.lock();
+                            arch.flush_comm_regs(comm);
+                            let entry = comm.entry.to_entry();
+                            comm.entry = VmEntryAbi::default();
+                            match entry {
+                                VmEntry::SysReg { fault: true, .. } => arch.inject_gp0(),
+                                VmEntry::InjectFault { vector, error_code } => {
+                                    arch.inject_exception(vector, error_code);
+                                }
+                                _ => arch.advance_rip(insn_len),
+                            }
                         }
                     }
                 }
@@ -275,6 +375,7 @@ impl VcpuRunner {
                             self.hv.wake_c2i();
                         }
                     } else {
+                        fpu.put();
                         if !self.call_wasm_exit(comm_offset) {
                             return;
                         }
@@ -296,6 +397,7 @@ impl VcpuRunner {
                     }
                 }
                 FastExit::MmioFault { gpa, is_write } => {
+                    fpu.put();
                     match self.hv.stage2.handle_page_fault(gpa, is_write) {
                         Ok(true) => {
                             comm.exit = VmExitAbi::default();

@@ -528,6 +528,11 @@ impl VmxVcpu {
         Ok(())
     }
 
+    #[inline]
+    pub fn guest_fpu_params(&self) -> (*mut u8, u64, u64) {
+        (self.fpu_page.virt(), self.guest_xcr0, self.state.tsc_aux)
+    }
+
     pub fn apply_sipi(&mut self, start_page: u8, eptp: u64) {
         self.reset_state(eptp);
         self.state.cs = AirlockVmxSeg {
@@ -1000,8 +1005,6 @@ impl VmxVcpu {
                 &mut self.state,
                 self.vmcs_page.phys(),
                 self.vmcs_page.virt() as *mut c_void,
-                self.fpu_page.virt(),
-                self.guest_xcr0,
                 lapic.kick_flag_ptr(),
                 lapic.on_cpu_mut_ptr(),
                 &mut self.vmcs_initialized,
@@ -1150,7 +1153,7 @@ impl VmxVcpu {
                     MSR_TSC_AUX => {
                         self.state.tsc_aux = val;
                         self.advance_rip(insn_len);
-                        Ok(FastExit::EmulateHandled)
+                        Ok(FastExit::ReloadGuestFpu)
                     }
                     MSR_IA32_TSC => {
                         let new_off = val.wrapping_sub(rdtsc_now());
@@ -1185,10 +1188,11 @@ impl VmxVcpu {
                 if valid {
                     self.guest_xcr0 = val;
                     self.advance_rip(insn_len);
+                    Ok(FastExit::ReloadGuestFpu)
                 } else {
                     self.inject_gp0();
+                    Ok(FastExit::EmulateHandled)
                 }
-                Ok(FastExit::EmulateHandled)
             }
             EXIT_REASON_VMCALL => {
                 let ret = if self.cpl() == 0 {
