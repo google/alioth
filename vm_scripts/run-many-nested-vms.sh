@@ -4,6 +4,7 @@ set -e
 # Outer L1 Cloud Hypervisor VM configuration
 OUTER_VCPUS="${OUTER_VCPUS:-128}"
 OUTER_RAM="${OUTER_RAM:-128G}"
+PCP_HIGH_FRACTION="${PCP_HIGH_FRACTION:-4096}"
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
@@ -35,11 +36,13 @@ Options:
   --ram SIZE            RAM per nested L2 VM, e.g. 256M (default: 256M)
   --batch-size N        Wave launch concurrency inside L1 (default: 16)
   --sample-secs N       Steady-state host CPU/memory sampling window in s (default: 5)
+  --pcp-high-fraction N Kernel vm.percpu_pagelist_high_fraction for Airlock L1 (default: 4096; 0=kernel default)
   -h, --help            Show this help message
 
 Environment overrides:
   OUTER_VCPUS           Outer L1 CHV vCPU count (default: 128)
   OUTER_RAM             Outer L1 CHV RAM size (default: 128G)
+  PCP_HIGH_FRACTION     Airlock L1 vm.percpu_pagelist_high_fraction (default: 4096)
   CHV_BIN               Path to cloud-hypervisor-static binary
   LINUX_SRC             Path to linux-stable source tree
   LINUX_BLOBS_DIR       Path to linux-blobs directory
@@ -124,6 +127,15 @@ while [ "$#" -gt 0 ]; do
             SAMPLE_SECS="${1#--sample-secs=}"
             shift
             ;;
+        --pcp-high-fraction)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            PCP_HIGH_FRACTION="$2"
+            shift 2
+            ;;
+        --pcp-high-fraction=*)
+            PCP_HIGH_FRACTION="${1#--pcp-high-fraction=}"
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -147,6 +159,16 @@ require_pos_int "--vcpus" "$L2_VCPUS"
 require_pos_int "--batch-size" "$BATCH_SIZE"
 require_pos_int "--sample-secs" "$SAMPLE_SECS"
 require_pos_int "OUTER_VCPUS" "$OUTER_VCPUS"
+case "$PCP_HIGH_FRACTION" in
+    ''|*[!0-9]*)
+        echo "run-many-nested-vms: --pcp-high-fraction must be 0 or an integer >= 8 (got '$PCP_HIGH_FRACTION')" >&2
+        exit 2
+        ;;
+esac
+if [ "$PCP_HIGH_FRACTION" -ne 0 ] && [ "$PCP_HIGH_FRACTION" -lt 8 ]; then
+    echo "run-many-nested-vms: --pcp-high-fraction must be 0 or >= 8 (got '$PCP_HIGH_FRACTION')" >&2
+    exit 2
+fi
 
 case "$L2_RAM" in
     ''|*[!0-9A-Za-z]*)
@@ -250,8 +272,13 @@ rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
 
 if [ "$MODE" = "airlock" ]; then
-    MODE_INIT_PREP='[ -w /sys/kernel/mm/transparent_hugepage/shmem_enabled ] && echo within_size > /sys/kernel/mm/transparent_hugepage/shmem_enabled || true
-insmod /opt/many/airlock.ko'
+    MODE_INIT_PREP='[ -w /sys/kernel/mm/transparent_hugepage/shmem_enabled ] && echo within_size > /sys/kernel/mm/transparent_hugepage/shmem_enabled || true'
+    if [ "$PCP_HIGH_FRACTION" -gt 0 ]; then
+        MODE_INIT_PREP="$MODE_INIT_PREP
+[ -w /proc/sys/vm/percpu_pagelist_high_fraction ] && echo $PCP_HIGH_FRACTION > /proc/sys/vm/percpu_pagelist_high_fraction || true"
+    fi
+    MODE_INIT_PREP="$MODE_INIT_PREP
+insmod /opt/many/airlock.ko"
     MODE_LAUNCH_ONE='cat > "/tmp/vm${i}.toml" <<TOML
 log_file = "/tmp/vmm-l2-${i}.log"
 log_level = "warn"
@@ -476,7 +503,8 @@ if [ -r /sys/module/airlock/parameters/stage2_faults_2m ]; then
         lmem=" linmem_committed_kib=\$(cat /sys/module/airlock/parameters/linmem_committed_kib 2>/dev/null || echo '?')"
     fi
     shm_en=\$(cat /sys/kernel/mm/transparent_hugepage/shmem_enabled 2>/dev/null | tr -d '\n' || echo '?')
-    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k\${chits}\${cmiss}\${lmem} shmem_enabled=\$shm_en"
+    pcp_hf=\$(cat /proc/sys/vm/percpu_pagelist_high_fraction 2>/dev/null | tr -d '\n' || echo '?')
+    echo "L1_AIRLOCK_STATS stage2_faults_2m=\$f2m stage2_faults_4k=\$f4k\${chits}\${cmiss}\${lmem} shmem_enabled=\$shm_en pcp_high_fraction=\$pcp_hf"
 fi
 
 echo "MANY_VMS_ALL_ALIVE mode=\$MODE count=\$NUM_VMS vcpus=\$L2_VCPUS ram=\$L2_RAM"
