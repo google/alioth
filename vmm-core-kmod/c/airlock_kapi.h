@@ -44,6 +44,7 @@ void *airlock_kapi_phys_to_virt(u64 phys);
 struct airlock_wq;
 struct airlock_wq *airlock_kapi_wq_alloc(void);
 void airlock_kapi_wq_wake(struct airlock_wq *wq);
+void airlock_kapi_wq_clear_kicked(struct airlock_wq *wq);
 /* `timeout_ns == U64_MAX` waits indefinitely until woken, signal, or kthread_stop. */
 int airlock_kapi_wq_wait_ns(struct airlock_wq *wq, u64 timeout_ns);
 void airlock_kapi_wq_free(struct airlock_wq *wq);

@@ -246,6 +246,7 @@ unsafe extern "C" {
 
     pub fn airlock_kapi_wq_alloc() -> *mut AirlockWq;
     pub fn airlock_kapi_wq_wake(wq: *mut AirlockWq);
+    pub fn airlock_kapi_wq_clear_kicked(wq: *mut AirlockWq);
     pub fn airlock_kapi_wq_wait_ns(wq: *mut AirlockWq, timeout_ns: u64) -> i32;
     pub fn airlock_kapi_wq_free(wq: *mut AirlockWq);
 
@@ -793,6 +794,11 @@ impl WaitQueue {
     #[inline]
     pub fn wake(&self) {
         unsafe { airlock_kapi_wq_wake(self.raw) };
+    }
+
+    #[inline]
+    pub fn clear_kicked(&self) {
+        unsafe { airlock_kapi_wq_clear_kicked(self.raw) };
     }
 
     #[inline]

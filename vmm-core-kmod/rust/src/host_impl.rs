@@ -130,7 +130,7 @@ impl LinuxHvCore {
         if matches!(action, IpiAction::None) {
             return;
         }
-        let vcpus: Vec<Arc<VcpuSlot>> = self.vcpus.lock().clone();
+        let vcpus = self.vcpus.lock();
         let targets = |target_id: u32, dest: u32, shorthand: u8| -> bool {
             match shorthand {
                 0b00 => dest == 0xffff_ffff || dest == target_id,
@@ -148,14 +148,14 @@ impl LinuxHvCore {
                 shorthand,
                 vector,
             } => {
-                for slot in &vcpus {
+                for slot in vcpus.iter() {
                     if targets(slot.vcpu_id, dest, shorthand) {
                         slot.lapic.set_irr(vector);
                     }
                 }
             }
             IpiAction::Init { dest, shorthand } => {
-                for slot in &vcpus {
+                for slot in vcpus.iter() {
                     if targets(slot.vcpu_id, dest, shorthand) {
                         slot.lapic.receive_init();
                     }
@@ -166,7 +166,7 @@ impl LinuxHvCore {
                 shorthand,
                 start_page,
             } => {
-                for slot in &vcpus {
+                for slot in vcpus.iter() {
                     if targets(slot.vcpu_id, dest, shorthand) {
                         slot.lapic.receive_sipi(start_page);
                     }

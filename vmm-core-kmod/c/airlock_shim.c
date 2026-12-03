@@ -338,6 +338,12 @@ void airlock_kapi_wq_wake(struct airlock_wq *wq)
     wake_up_interruptible(&wq->head);
 }
 
+void airlock_kapi_wq_clear_kicked(struct airlock_wq *wq)
+{
+    if (wq)
+        atomic_xchg(&wq->kicked, 0);
+}
+
 int airlock_kapi_wq_wait_ns(struct airlock_wq *wq, u64 timeout_ns)
 {
     if (!wq)

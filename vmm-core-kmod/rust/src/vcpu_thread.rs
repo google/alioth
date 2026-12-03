@@ -221,6 +221,12 @@ impl VcpuRunner {
                     }
                     MpState::SipiReceived => continue,
                     MpState::Halted => {
+                        self.slot.lapic.kick_wq.clear_kicked();
+                        if self.hv.shutting_down.load(Ordering::Acquire)
+                            || unsafe { airlock_kapi_kthread_should_stop() }
+                        {
+                            continue;
+                        }
                         if self.slot.lapic.has_pending_irr() {
                             self.slot.lapic.set_mp_state_local(MpState::Runnable);
                         } else {
@@ -322,7 +328,6 @@ impl VcpuRunner {
                     if let Some(ipi_action) = self.slot.lapic.try_wrmsr(msr, val) {
                         self.slot.arch.lock().advance_rip(insn_len);
                         if !matches!(ipi_action, IpiAction::None) {
-                            fpu.put();
                             self.hv.dispatch_ipi(self.vcpu_id, ipi_action);
                         }
                     } else {
