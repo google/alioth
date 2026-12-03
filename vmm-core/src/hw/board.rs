@@ -119,8 +119,8 @@ pub const STATE_RUNNING: u8 = 1;
 pub const STATE_SHUTDOWN: u8 = 2;
 pub const STATE_REBOOT_PENDING: u8 = 3;
 
-/// Per-worker disjoint Wasm shadow stack size (64 KiB, 16-byte aligned).
-pub const WORKER_STACK_SIZE: usize = 64 * 1024;
+/// Per-worker disjoint Wasm shadow stack size (16 KiB, 16-byte aligned).
+pub const WORKER_STACK_SIZE: usize = 16 * 1024;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
