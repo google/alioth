@@ -2291,6 +2291,68 @@ void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem)
     kfree(mem);
 }
 
+int airlock_kapi_file_get(int fd, struct file **out_file, u64 *out_size)
+{
+    struct file *f;
+    loff_t sz;
+
+    if (!out_file || !out_size || fd < 0)
+        return -EINVAL;
+
+    f = fget(fd);
+    if (!f)
+        return -EBADF;
+
+    if (!(f->f_mode & FMODE_READ) || !S_ISREG(file_inode(f)->i_mode)) {
+        fput(f);
+        return -EINVAL;
+    }
+
+    sz = i_size_read(file_inode(f));
+    if (sz < 0) {
+        fput(f);
+        return -EINVAL;
+    }
+
+    *out_file = f;
+    *out_size = (u64)sz;
+    return 0;
+}
+
+ssize_t airlock_kapi_file_read(struct file *file, u64 offset, void *dst, size_t len)
+{
+    size_t done = 0;
+    loff_t pos;
+    u64 wasm_saved;
+
+    if (!file || (!dst && len > 0) || offset > (u64)LLONG_MAX)
+        return -EINVAL;
+    if (len == 0)
+        return 0;
+
+    pos = (loff_t)offset;
+    wasm_saved = airlock_wasm_sleep_begin();
+    while (done < len) {
+        ssize_t r = kernel_read(file, (u8 *)dst + done, len - done, &pos);
+
+        if (r < 0) {
+            airlock_wasm_sleep_end(wasm_saved);
+            return r;
+        }
+        if (r == 0)
+            break;
+        done += (size_t)r;
+    }
+    airlock_wasm_sleep_end(wasm_saved);
+    return (ssize_t)done;
+}
+
+void airlock_kapi_file_put(struct file *file)
+{
+    if (file)
+        fput(file);
+}
+
 /* =========================================================================
  * Eventfd Doorbells (`c2i` signal & `i2c` poll waitqueue observer)
  * ========================================================================= */

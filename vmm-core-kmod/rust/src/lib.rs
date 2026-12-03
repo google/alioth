@@ -28,11 +28,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use vmm_core::host::abi::BridgeShm;
 
-use host_impl::{LinuxCoreBridge, LinuxHvCore};
+use host_impl::{LinuxCoreBridge, LinuxHvCore, PayloadBacking};
 use kapi::{
     airlock_kapi_kthread_spawn, airlock_kapi_kthread_stop, AirlockCreateVmReq, AirlockKthread,
-    EventfdBinding, PinnedUserMem, WaitQueue, AIRLOCK_CAP_EPT, AIRLOCK_CAP_IOMMU, AIRLOCK_CAP_NPT,
-    AIRLOCK_CAP_SVM, AIRLOCK_CAP_VMX, PAGE_SIZE_4K,
+    EventfdBinding, KernelFile, PinnedUserMem, WaitQueue, AIRLOCK_CAP_EPT, AIRLOCK_CAP_IOMMU,
+    AIRLOCK_CAP_NPT, AIRLOCK_CAP_SVM, AIRLOCK_CAP_VMX, PAGE_SIZE_4K,
 };
 use vcpu_thread::{
     on_i2c_eventfd_wakeup, rx_kthread_main, vcpu_kthread_main, RxRouterCtx, VcpuRunner,
@@ -102,7 +102,9 @@ impl VmInstance {
             );
             return Err(-22);
         }
-        if req.payload_size > 0 && (req.payload_uaddr & (PAGE_SIZE_4K - 1)) != 0 {
+        let use_payload_files = req.kernel_fd >= 0 || req.initramfs_fd >= 0;
+        if !use_payload_files && req.payload_size > 0 && (req.payload_uaddr & (PAGE_SIZE_4K - 1)) != 0
+        {
             kerr!("unaligned payload_uaddr={:#x}", req.payload_uaddr);
             return Err(-22);
         }
@@ -114,15 +116,34 @@ impl VmInstance {
         let shm_mem = PinnedUserMem::pin(req.shm_uaddr, req.shm_size, true, true)?;
         let shm_ptr = shm_mem.kva() as usize;
         let ram_mem = PinnedUserMem::lazy(req.ram_uaddr, req.ram_size, true)?;
-        let payload_mem = if req.payload_size > 0 {
-            Some(PinnedUserMem::pin(
+        let payload = if use_payload_files {
+            let (kernel, kernel_size) = if req.kernel_fd >= 0 {
+                let (file, sz) = KernelFile::from_fd(req.kernel_fd)?;
+                (Some(file), sz)
+            } else {
+                (None, 0)
+            };
+            let (initramfs, initramfs_size) = if req.initramfs_fd >= 0 {
+                let (file, sz) = KernelFile::from_fd(req.initramfs_fd)?;
+                (Some(file), sz)
+            } else {
+                (None, 0)
+            };
+            PayloadBacking::Files {
+                kernel,
+                kernel_size,
+                initramfs,
+                initramfs_size,
+            }
+        } else if req.payload_size > 0 {
+            PayloadBacking::Pinned(PinnedUserMem::pin(
                 req.payload_uaddr,
                 req.payload_size,
                 false,
                 false,
             )?)
         } else {
-            None
+            PayloadBacking::None
         };
 
         let cached_cwasm =
@@ -142,7 +163,7 @@ impl VmInstance {
         })?;
         let hv = Arc::new(hv);
         hv.pci.set_self_hv(&hv);
-        let bridge = Arc::new(LinuxCoreBridge::new(shm_mem, payload_mem, hv.clone()));
+        let bridge = Arc::new(LinuxCoreBridge::new(shm_mem, payload, hv.clone()));
 
         let (wasm, vcpu_workers) =
             LinuxWasmRuntime::instantiate(cached_cwasm, hv.clone(), bridge.clone()).map_err(

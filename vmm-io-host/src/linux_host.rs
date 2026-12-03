@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, IoSlice, IoSliceMut, Write};
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
@@ -118,6 +118,8 @@ pub struct AirlockCreateVm {
     pub cwasm_size: u64,
     pub c2i_eventfd: i32,
     pub i2c_eventfd: i32,
+    pub kernel_fd: i32,
+    pub initramfs_fd: i32,
 }
 
 crate::ioctl_write_ptr!(airlock_ioc_create_vm, 0xA4, 0x01, AirlockCreateVm);
@@ -561,73 +563,79 @@ impl VmmHostIo for LinuxIoHost {
         self.ram_base
             .store(rptr as usize as u64, Ordering::Release);
 
-        let mut payload_bytes = Vec::new();
         let mut kernel_size = 0u64;
         let mut initramfs_size = 0u64;
+        let mut _kernel_file: Option<File> = None;
+        let mut _initramfs_file: Option<File> = None;
+        let mut kernel_fd = -1i32;
+        let mut initramfs_fd = -1i32;
 
-        if let Some(kpath) = &boot_cfg.kernel_path {
-            let kb = std::fs::read(kpath).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to read kernel '{}': {e}", kpath.display()),
-                )
-            })?;
-            kernel_size = kb.len() as u64;
-            payload_bytes.extend_from_slice(&kb);
-        }
-
-        if let Some(ipath) = &boot_cfg.initramfs_path {
-            let ib = std::fs::read(ipath).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to read initramfs '{}': {e}", ipath.display()),
-                )
-            })?;
-            initramfs_size = ib.len() as u64;
-            payload_bytes.extend_from_slice(&ib);
-        }
-
-        let mut payload_uaddr = 0u64;
-        if !payload_bytes.is_empty() {
-            let file_len = if self.airlock_cfg.is_some() {
-                payload_bytes.len().next_multiple_of(4096)
-            } else {
-                payload_bytes.len()
+        if self.airlock_cfg.is_some() {
+            let open_ro = |path: &Path, label: &str| -> io::Result<(File, u64)> {
+                let f = File::open(path).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to open {label} '{}': {e}", path.display()),
+                    )
+                })?;
+                let sz = f.metadata()?.len();
+                Ok((f, sz))
             };
-            if unsafe { ftruncate(self.payload_fd, file_len as libc::off_t) } != 0 {
-                return Err(io::Error::last_os_error());
+            if let Some(kpath) = &boot_cfg.kernel_path {
+                let (f, sz) = open_ro(kpath, "kernel")?;
+                kernel_size = sz;
+                kernel_fd = f.as_raw_fd();
+                _kernel_file = Some(f);
             }
-            let mut written = 0;
-            while written < payload_bytes.len() {
-                let rc = unsafe {
-                    libc::pwrite(
-                        self.payload_fd,
-                        payload_bytes[written..].as_ptr() as *const c_void,
-                        payload_bytes.len() - written,
-                        written as libc::off_t,
+            if let Some(ipath) = &boot_cfg.initramfs_path {
+                let (f, sz) = open_ro(ipath, "initramfs")?;
+                initramfs_size = sz;
+                initramfs_fd = f.as_raw_fd();
+                _initramfs_file = Some(f);
+            }
+        } else {
+            let mut payload_bytes = Vec::new();
+            if let Some(kpath) = &boot_cfg.kernel_path {
+                let kb = std::fs::read(kpath).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to read kernel '{}': {e}", kpath.display()),
                     )
-                };
-                if rc < 0 {
+                })?;
+                kernel_size = kb.len() as u64;
+                payload_bytes.extend_from_slice(&kb);
+            }
+
+            if let Some(ipath) = &boot_cfg.initramfs_path {
+                let ib = std::fs::read(ipath).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to read initramfs '{}': {e}", ipath.display()),
+                    )
+                })?;
+                initramfs_size = ib.len() as u64;
+                payload_bytes.extend_from_slice(&ib);
+            }
+
+            if !payload_bytes.is_empty() {
+                if unsafe { ftruncate(self.payload_fd, payload_bytes.len() as libc::off_t) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                written += rc as usize;
-            }
-            if self.airlock_cfg.is_some() {
-                let pptr = unsafe {
-                    mmap(
-                        null_mut(),
-                        file_len,
-                        PROT_READ,
-                        MAP_SHARED | MAP_POPULATE,
-                        self.payload_fd,
-                        0,
-                    )
-                };
-                if pptr == MAP_FAILED {
-                    return Err(io::Error::last_os_error());
+                let mut written = 0;
+                while written < payload_bytes.len() {
+                    let rc = unsafe {
+                        libc::pwrite(
+                            self.payload_fd,
+                            payload_bytes[written..].as_ptr() as *const c_void,
+                            payload_bytes.len() - written,
+                            written as libc::off_t,
+                        )
+                    };
+                    if rc < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    written += rc as usize;
                 }
-                payload_uaddr = pptr as usize as u64;
-                *self.payload_mmap.lock() = Some((pptr as usize, file_len));
             }
         }
 
@@ -716,12 +724,14 @@ impl VmmHostIo for LinuxIoHost {
                 shm_size: self.shm_map_len as u64,
                 ram_uaddr: rptr as usize as u64,
                 ram_size: arena_size as u64,
-                payload_uaddr,
-                payload_size: payload_bytes.len() as u64,
+                payload_uaddr: 0,
+                payload_size: 0,
                 cwasm_uaddr: cwasm_bytes.as_ptr() as usize as u64,
                 cwasm_size: cwasm_bytes.len() as u64,
                 c2i_eventfd: self.c2i_fd,
                 i2c_eventfd: self.i2c_fd,
+                kernel_fd,
+                initramfs_fd,
             };
             let vm_fd_raw = unsafe { airlock_ioc_create_vm(&dev_file, &req) }.map_err(|e| {
                 io::Error::new(e.kind(), format!("AIRLOCK_IOC_CREATE_VM failed: {e}"))

@@ -26,7 +26,7 @@ use zerocopy::{AsBytes, FromBytes};
 
 use crate::arch::{ArchSharedTables, ArchVcpu};
 use crate::doorbell::DoorbellTable;
-use crate::kapi::{tsc_khz, EventfdBinding, PinnedUserMem, SpinLock, WaitQueue};
+use crate::kapi::{tsc_khz, EventfdBinding, KernelFile, PinnedUserMem, SpinLock, WaitQueue};
 use crate::lapic::{IpiAction, VcpuLapic};
 use crate::pci_host::PciHostManager;
 use crate::pvclock::PvClockState;
@@ -586,22 +586,29 @@ impl VmmHostCore for LinuxHvCore {
     }
 }
 
+pub enum PayloadBacking {
+    None,
+    Pinned(PinnedUserMem),
+    Files {
+        kernel: Option<KernelFile>,
+        kernel_size: u64,
+        initramfs: Option<KernelFile>,
+        initramfs_size: u64,
+    },
+}
+
 pub struct LinuxCoreBridge {
     shm_mem: PinnedUserMem,
-    payload_mem: Option<PinnedUserMem>,
+    payload: PayloadBacking,
     ctrl_rx: SpinLock<VecDeque<IoToCoreEntry>>,
     hv: Arc<LinuxHvCore>,
 }
 
 impl LinuxCoreBridge {
-    pub fn new(
-        shm_mem: PinnedUserMem,
-        payload_mem: Option<PinnedUserMem>,
-        hv: Arc<LinuxHvCore>,
-    ) -> Self {
+    pub fn new(shm_mem: PinnedUserMem, payload: PayloadBacking, hv: Arc<LinuxHvCore>) -> Self {
         Self {
             shm_mem,
-            payload_mem,
+            payload,
             ctrl_rx: SpinLock::new(VecDeque::new()),
             hv,
         }
@@ -635,32 +642,58 @@ impl VmmCoreBridge for LinuxCoreBridge {
     }
 
     fn read_payload(&self, kind: PayloadKind, offset: u64, dst: &mut [u8]) -> HvResult<usize> {
-        let shm = unsafe { &*(self.shm_ptr() as *const BridgeShm) };
-        let kernel_size = shm.boot_info.kernel_size;
-        let initramfs_size = shm.boot_info.initramfs_size;
-        let (base_off, kind_len) = match kind {
-            PayloadKind::Kernel => (0u64, kernel_size),
-            PayloadKind::Initramfs => (kernel_size, initramfs_size),
-            PayloadKind::Firmware => return Ok(0),
-        };
-        if offset >= kind_len || dst.is_empty() {
+        if matches!(kind, PayloadKind::Firmware) || dst.is_empty() {
             return Ok(0);
         }
-        let Some(payload) = self.payload_mem.as_ref() else {
-            return Err(HvError::InvalidParam);
-        };
-        let avail = (kind_len - offset).min(dst.len() as u64) as usize;
-        let cur = base_off.checked_add(offset).ok_or(HvError::InvalidParam)?;
-        if cur
-            .checked_add(avail as u64)
-            .is_none_or(|end| end > payload.byte_len())
-        {
-            return Err(HvError::InvalidParam);
+        match &self.payload {
+            PayloadBacking::None => Err(HvError::InvalidParam),
+            PayloadBacking::Pinned(payload) => {
+                let shm = unsafe { &*(self.shm_ptr() as *const BridgeShm) };
+                let kernel_size = shm.boot_info.kernel_size;
+                let initramfs_size = shm.boot_info.initramfs_size;
+                let (base_off, kind_len) = match kind {
+                    PayloadKind::Kernel => (0u64, kernel_size),
+                    PayloadKind::Initramfs => (kernel_size, initramfs_size),
+                    PayloadKind::Firmware => return Ok(0),
+                };
+                if offset >= kind_len {
+                    return Ok(0);
+                }
+                let avail = (kind_len - offset).min(dst.len() as u64) as usize;
+                let cur = base_off.checked_add(offset).ok_or(HvError::InvalidParam)?;
+                if cur
+                    .checked_add(avail as u64)
+                    .is_none_or(|end| end > payload.byte_len())
+                {
+                    return Err(HvError::InvalidParam);
+                }
+                payload
+                    .copy_to_slice(cur, &mut dst[..avail])
+                    .map_err(|_| HvError::InvalidParam)?;
+                Ok(avail)
+            }
+            PayloadBacking::Files {
+                kernel,
+                kernel_size,
+                initramfs,
+                initramfs_size,
+            } => {
+                let (file, kind_len) = match kind {
+                    PayloadKind::Kernel => (kernel.as_ref(), *kernel_size),
+                    PayloadKind::Initramfs => (initramfs.as_ref(), *initramfs_size),
+                    PayloadKind::Firmware => return Ok(0),
+                };
+                if offset >= kind_len {
+                    return Ok(0);
+                }
+                let Some(file) = file else {
+                    return Err(HvError::InvalidParam);
+                };
+                let avail = (kind_len - offset).min(dst.len() as u64) as usize;
+                file.read_at(offset, &mut dst[..avail])
+                    .map_err(|_| HvError::InvalidParam)
+            }
         }
-        payload
-            .copy_to_slice(cur, &mut dst[..avail])
-            .map_err(|_| HvError::InvalidParam)?;
-        Ok(avail)
     }
 
     fn configure_device_queues(&self, dev: u32, queues: &[ShmVirtioQueueConfig]) -> HvResult<()> {

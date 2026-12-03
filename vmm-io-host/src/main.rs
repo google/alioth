@@ -197,7 +197,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(std::io::Error::last_os_error().into());
     }
     let ram_fd = create_memfd("vmm_guest_ram")?;
-    let payload_fd = create_memfd("vmm_payload")?;
+    let payload_fd = if airlock_mode {
+        -1
+    } else {
+        create_memfd("vmm_payload")?
+    };
     let c2i_fd = create_eventfd(EFD_NONBLOCK)?;
     let i2c_fd = create_eventfd(EFD_NONBLOCK)?;
     let cfg_fd = create_eventfd(0)?;

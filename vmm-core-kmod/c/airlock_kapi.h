@@ -215,6 +215,12 @@ int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offs
                                   void *dst, size_t len);
 void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem);
 
+/* Read-only kernel file backing for shared guest payloads (bzImage / initramfs) */
+struct file;
+int airlock_kapi_file_get(int fd, struct file **out_file, u64 *out_size);
+ssize_t airlock_kapi_file_read(struct file *file, u64 offset, void *dst, size_t len);
+void airlock_kapi_file_put(struct file *file);
+
 /* Eventfd doorbells (`c2i` signal & `i2c` wakeup callback) */
 struct airlock_eventfd;
 typedef void (*airlock_eventfd_cb_t)(void *opaque);

@@ -29,6 +29,8 @@ struct airlock_create_vm {
     __u64 cwasm_size;     /* Byte length of .cwasm image (<= 16 MiB)           */
     __s32 c2i_eventfd;    /* Ring 0 -> Ring 3 doorbell eventfd                 */
     __s32 i2c_eventfd;    /* Ring 3 -> Ring 0 doorbell eventfd                 */
+    __s32 kernel_fd;      /* Read-only fd for guest kernel image, or -1        */
+    __s32 initramfs_fd;   /* Read-only fd for guest initramfs image, or -1     */
 };
 
 #define AIRLOCK_IOC_GET_API_VERSION _IOR(AIRLOCK_IOCTL_MAGIC, 0x00, __u32)

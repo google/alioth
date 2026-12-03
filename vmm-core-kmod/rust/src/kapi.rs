@@ -124,6 +124,13 @@ pub struct AirlockCreateVmReq {
     pub cwasm_size: u64,
     pub c2i_eventfd: i32,
     pub i2c_eventfd: i32,
+    pub kernel_fd: i32,
+    pub initramfs_fd: i32,
+}
+
+#[repr(C)]
+pub struct AirlockKernelFile {
+    _opaque: [u8; 0],
 }
 
 #[repr(C)]
@@ -318,6 +325,19 @@ unsafe extern "C" {
         len: usize,
     ) -> i32;
     pub fn airlock_kapi_unpin_user_mem(mem: *mut AirlockPinnedMem);
+
+    pub fn airlock_kapi_file_get(
+        fd: i32,
+        out_file: *mut *mut AirlockKernelFile,
+        out_size: *mut u64,
+    ) -> i32;
+    pub fn airlock_kapi_file_read(
+        file: *mut AirlockKernelFile,
+        offset: u64,
+        dst: *mut u8,
+        len: usize,
+    ) -> isize;
+    pub fn airlock_kapi_file_put(file: *mut AirlockKernelFile);
 
     pub fn airlock_kapi_eventfd_bind(
         fd: i32,
@@ -661,6 +681,44 @@ impl Drop for PinnedUserMem {
     fn drop(&mut self) {
         if !self.raw.is_null() {
             unsafe { airlock_kapi_unpin_user_mem(self.raw) };
+            self.raw = null_mut();
+        }
+    }
+}
+
+/// Safe kernel `struct file *` handle for reading shared boot payloads from page cache.
+pub struct KernelFile {
+    raw: *mut AirlockKernelFile,
+}
+
+unsafe impl Send for KernelFile {}
+unsafe impl Sync for KernelFile {}
+
+impl KernelFile {
+    pub fn from_fd(fd: i32) -> Result<(Self, u64), i32> {
+        let mut raw: *mut AirlockKernelFile = null_mut();
+        let mut size = 0u64;
+        let rc = unsafe { airlock_kapi_file_get(fd, &mut raw, &mut size) };
+        if rc < 0 || raw.is_null() {
+            Err(if rc < 0 { rc } else { -9 })
+        } else {
+            Ok((Self { raw }, size))
+        }
+    }
+
+    pub fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<usize, i32> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let rc = unsafe { airlock_kapi_file_read(self.raw, offset, dst.as_mut_ptr(), dst.len()) };
+        if rc < 0 { Err(rc as i32) } else { Ok(rc as usize) }
+    }
+}
+
+impl Drop for KernelFile {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { airlock_kapi_file_put(self.raw) };
             self.raw = null_mut();
         }
     }
