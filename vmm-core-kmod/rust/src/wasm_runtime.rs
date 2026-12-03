@@ -24,10 +24,11 @@ use crate::host_impl::{
     register_bridge_imports, register_core_imports, CoreBridgeWasmCtx, CoreHvWasmCtx,
 };
 use crate::kapi::{
-    airlock_kapi_exec_alloc_from_kernel, airlock_kapi_exec_alloc_from_user,
-    airlock_kapi_exec_free, airlock_kapi_exec_set_rx, airlock_kapi_linmem_alloc,
-    airlock_kapi_linmem_free, airlock_kapi_linmem_grow, copy_from_user, inc_cwasm_cache,
-    AirlockExecBuf, AirlockLinmem, CwasmCacheGuard, SpinLock, WasmCallGuard, PAGE_SIZE_4K,
+    airlock_kapi_exec_alloc_from_file, airlock_kapi_exec_alloc_from_kernel,
+    airlock_kapi_exec_alloc_from_user, airlock_kapi_exec_free, airlock_kapi_exec_set_rx,
+    airlock_kapi_linmem_alloc, airlock_kapi_linmem_free, airlock_kapi_linmem_grow, copy_from_user,
+    inc_cwasm_cache, AirlockExecBuf, AirlockFileId, AirlockLinmem, CwasmCacheGuard, KernelFile,
+    SpinLock, WasmCallGuard, PAGE_SIZE_4K,
 };
 
 // ============================================================================
@@ -252,6 +253,24 @@ impl CwasmCodeBacking {
         )
     }
 
+    pub fn from_file(file: &KernelFile, byte_len: usize) -> Result<Self, String> {
+        if byte_len == 0 {
+            return Err("empty .cwasm image".into());
+        }
+        let mut raw = null_mut();
+        let mut ro_ptr = null_mut();
+        let rc = unsafe {
+            airlock_kapi_exec_alloc_from_file(file.as_raw(), byte_len, &mut raw, &mut ro_ptr)
+        };
+        Self::from_alloc_result(
+            rc,
+            raw,
+            ro_ptr,
+            byte_len,
+            "airlock_kapi_exec_alloc_from_file",
+        )
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.ro_ptr as *const u8, self.byte_len) }
     }
@@ -273,6 +292,7 @@ impl Drop for CwasmCodeBacking {
 
 const MAX_CACHED_CWASM: usize = 8;
 const MAX_CWASM_BYTES: usize = 16 << 20;
+const VERIFY_CHUNK_BYTES: usize = 32 * 1024;
 
 struct TlsClearGuard;
 
@@ -286,6 +306,7 @@ impl Drop for TlsClearGuard {
 /// Field drop order is load-bearing: `module` drops first (calling `unpublish_executable`
 /// while `engine`'s `LinuxCodeMemory` is valid), then `engine`, then `_code_backing` (`vunmap`).
 pub struct CachedCwasm {
+    file_id: Option<AirlockFileId>,
     sha256: [u8; 32],
     byte_len: usize,
     pub memory_ty: MemoryType,
@@ -301,48 +322,82 @@ unsafe impl Sync for CwasmCacheSlot {}
 
 static CWASM_CACHE: CwasmCacheSlot = CwasmCacheSlot(UnsafeCell::new(Vec::new()));
 
+fn alloc_chunk_buf(max_needed: usize) -> Result<Vec<u8>, String> {
+    let cap = max_needed.clamp(1, VERIFY_CHUNK_BYTES);
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(cap)
+        .map_err(|_| format!("failed reserving {cap} bytes for .cwasm chunk buffer"))?;
+    buf.resize(cap, 0);
+    Ok(buf)
+}
+
+fn verify_file_matches_slice(file: &KernelFile, expected: &[u8]) -> Result<bool, String> {
+    let mut chunk = alloc_chunk_buf(expected.len())?;
+    let mut offset = 0usize;
+    while offset < expected.len() {
+        let want = (expected.len() - offset).min(chunk.len());
+        let n = file
+            .read_at(offset as u64, &mut chunk[..want])
+            .map_err(|rc| format!("file read(.cwasm verify) failed: {rc}"))?;
+        if n == 0 || chunk[..n] != expected[offset..offset + n] {
+            return Ok(false);
+        }
+        offset += n;
+    }
+
+    let mut extra = [0u8; 1];
+    let tail = file
+        .read_at(expected.len() as u64, &mut extra)
+        .map_err(|rc| format!("file read(.cwasm tail) failed: {rc}"))?;
+    Ok(tail == 0)
+}
+
+fn hash_file_streaming(file: &KernelFile, byte_len: usize) -> Result<[u8; 32], String> {
+    let mut chunk = alloc_chunk_buf(byte_len)?;
+    let mut hasher = Sha256::new();
+    let mut offset = 0usize;
+    while offset < byte_len {
+        let want = (byte_len - offset).min(chunk.len());
+        let n = file
+            .read_at(offset as u64, &mut chunk[..want])
+            .map_err(|rc| format!("file read(.cwasm hash) failed: {rc}"))?;
+        if n == 0 {
+            return Err(format!("unexpected EOF hashing .cwasm at offset {offset}"));
+        }
+        hasher.update(&chunk[..n]);
+        offset += n;
+    }
+    Ok(hasher.finalize().into())
+}
+
 impl CachedCwasm {
-    pub fn get_or_load_from_user(uaddr: u64, byte_len: usize) -> Result<Arc<Self>, String> {
-        if byte_len == 0 || byte_len > MAX_CWASM_BYTES {
-            return Err(format!("invalid .cwasm size {byte_len:#x}"));
+    fn cache_promote(cache: &mut Vec<Arc<Self>>, pos: usize) -> Arc<Self> {
+        if pos + 1 < cache.len() {
+            let entry = cache.remove(pos);
+            let cloned = Arc::clone(&entry);
+            cache.push(entry);
+            cloned
+        } else {
+            Arc::clone(&cache[pos])
         }
+    }
 
-        let mut staging = Vec::new();
-        staging
-            .try_reserve_exact(byte_len)
-            .map_err(|_| format!("failed reserving {byte_len} bytes for .cwasm staging"))?;
-        staging.resize(byte_len, 0);
-        copy_from_user(&mut staging, uaddr)
-            .map_err(|rc| format!("copy_from_user(.cwasm) failed: {rc}"))?;
+    fn cache_insert(cache: &mut Vec<Arc<Self>>, entry: Arc<Self>) -> Option<Arc<Self>> {
+        let evicted = if cache.len() >= MAX_CACHED_CWASM {
+            Some(cache.remove(0))
+        } else {
+            None
+        };
+        cache.push(entry);
+        evicted
+    }
 
-        let digest: [u8; 32] = Sha256::digest(&staging).into();
-
-        let _tls_guard = TlsClearGuard;
-        let _guard = CwasmCacheGuard::lock();
-        let cache = unsafe { &mut *CWASM_CACHE.0.get() };
-
-        if let Some(pos) = cache.iter().position(|e| {
-            e.sha256 == digest
-                && e.byte_len == byte_len
-                && e._code_backing.as_slice() == staging.as_slice()
-        }) {
-            let hit = if pos + 1 < cache.len() {
-                let entry = cache.remove(pos);
-                let cloned = Arc::clone(&entry);
-                cache.push(entry);
-                cloned
-            } else {
-                Arc::clone(&cache[pos])
-            };
-            drop(_guard);
-            drop(staging);
-            inc_cwasm_cache(true);
-            return Ok(hit);
-        }
-
-        let code_backing = CwasmCodeBacking::from_kernel_bytes(&staging)?;
-        drop(staging);
-
+    fn build_entry(
+        sha256: [u8; 32],
+        byte_len: usize,
+        file_id: Option<AirlockFileId>,
+        code_backing: CwasmCodeBacking,
+    ) -> Result<Arc<Self>, String> {
         crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
 
         let mut config = Config::new();
@@ -386,21 +441,147 @@ impl CachedCwasm {
                 .map_err(|e| format!("MemoryType::shared failed: {e}"))?,
         };
 
-        let entry = Arc::new(Self {
-            sha256: digest,
+        Ok(Arc::new(Self {
+            file_id,
+            sha256,
             byte_len,
             memory_ty,
             module,
             engine,
             _code_backing: code_backing,
-        });
+        }))
+    }
 
-        let evicted = if cache.len() >= MAX_CACHED_CWASM {
-            Some(cache.remove(0))
-        } else {
-            None
-        };
-        cache.push(Arc::clone(&entry));
+    fn load_file_miss_locked(
+        cache: &mut Vec<Arc<Self>>,
+        file: &KernelFile,
+        byte_len: usize,
+        orig_fid: &AirlockFileId,
+    ) -> Result<(Arc<Self>, Option<Arc<Self>>), String> {
+        let code_backing = CwasmCodeBacking::from_file(file, byte_len)?;
+        let actual_digest: [u8; 32] = Sha256::digest(code_backing.as_slice()).into();
+        let entry_fid = file
+            .stat()
+            .ok()
+            .filter(|post_fid| *post_fid == *orig_fid && post_fid.open_for_write == 0)
+            .map(|_| *orig_fid);
+        let entry = Self::build_entry(actual_digest, byte_len, entry_fid, code_backing)?;
+        let evicted = Self::cache_insert(cache, Arc::clone(&entry));
+        Ok((entry, evicted))
+    }
+
+    pub fn get_or_load_from_file(file: &KernelFile, byte_len: usize) -> Result<Arc<Self>, String> {
+        if byte_len == 0 || byte_len > MAX_CWASM_BYTES {
+            return Err(format!("invalid .cwasm size {byte_len:#x}"));
+        }
+
+        let _tls_guard = TlsClearGuard;
+        let fid = file
+            .stat()
+            .map_err(|rc| format!("file stat(.cwasm) failed: {rc}"))?;
+
+        // Fast path: O(1) inode metadata match under lock + lockless 32 KiB memcmp outside lock.
+        if fid.open_for_write == 0 && fid.size == byte_len as u64 {
+            let candidate = {
+                let _guard = CwasmCacheGuard::lock();
+                let cache = unsafe { &mut *CWASM_CACHE.0.get() };
+                cache
+                    .iter()
+                    .position(|e| e.file_id == Some(fid) && e.byte_len == byte_len)
+                    .map(|pos| Self::cache_promote(cache, pos))
+            };
+            if let Some(hit) = candidate {
+                if verify_file_matches_slice(file, hit._code_backing.as_slice())? {
+                    inc_cwasm_cache(true);
+                    return Ok(hit);
+                }
+            }
+        }
+
+        // Fallback / cold miss: stream SHA-256 outside lock using a 32 KiB chunk buffer.
+        let digest = hash_file_streaming(file, byte_len)?;
+        {
+            let _guard = CwasmCacheGuard::lock();
+            let cache = unsafe { &mut *CWASM_CACHE.0.get() };
+            if let Some(pos) = cache
+                .iter()
+                .position(|e| e.sha256 == digest && e.byte_len == byte_len)
+            {
+                let hit = Self::cache_promote(cache, pos);
+                drop(_guard);
+                if verify_file_matches_slice(file, hit._code_backing.as_slice())? {
+                    inc_cwasm_cache(true);
+                    return Ok(hit);
+                }
+            } else {
+                let (entry, evicted) =
+                    Self::load_file_miss_locked(cache, file, byte_len, &fid)?;
+                drop(_guard);
+                drop(evicted);
+                inc_cwasm_cache(false);
+                return Ok(entry);
+            }
+        }
+
+        // Rare race: file changed between hash and verify; re-hash and load single-flight.
+        let fresh_digest = hash_file_streaming(file, byte_len)?;
+        let _guard = CwasmCacheGuard::lock();
+        let cache = unsafe { &mut *CWASM_CACHE.0.get() };
+        if let Some(pos) = cache
+            .iter()
+            .position(|e| e.sha256 == fresh_digest && e.byte_len == byte_len)
+        {
+            let hit = Self::cache_promote(cache, pos);
+            drop(_guard);
+            if verify_file_matches_slice(file, hit._code_backing.as_slice())? {
+                inc_cwasm_cache(true);
+                return Ok(hit);
+            }
+            return Err("concurrent .cwasm modification during cache verification".into());
+        }
+        let (entry, evicted) = Self::load_file_miss_locked(cache, file, byte_len, &fid)?;
+        drop(_guard);
+        drop(evicted);
+        inc_cwasm_cache(false);
+        Ok(entry)
+    }
+
+    pub fn get_or_load_from_user(uaddr: u64, byte_len: usize) -> Result<Arc<Self>, String> {
+        if byte_len == 0 || byte_len > MAX_CWASM_BYTES {
+            return Err(format!("invalid .cwasm size {byte_len:#x}"));
+        }
+
+        let mut staging = Vec::new();
+        staging
+            .try_reserve_exact(byte_len)
+            .map_err(|_| format!("failed reserving {byte_len} bytes for .cwasm staging"))?;
+        staging.resize(byte_len, 0);
+        copy_from_user(&mut staging, uaddr)
+            .map_err(|rc| format!("copy_from_user(.cwasm) failed: {rc}"))?;
+
+        let digest: [u8; 32] = Sha256::digest(&staging).into();
+
+        let _tls_guard = TlsClearGuard;
+        let _guard = CwasmCacheGuard::lock();
+        let cache = unsafe { &mut *CWASM_CACHE.0.get() };
+
+        if let Some(pos) = cache.iter().position(|e| {
+            e.sha256 == digest
+                && e.byte_len == byte_len
+                && e._code_backing.as_slice() == staging.as_slice()
+        }) {
+            let hit = Self::cache_promote(cache, pos);
+            drop(_guard);
+            drop(staging);
+            inc_cwasm_cache(true);
+            return Ok(hit);
+        }
+
+        let code_backing = CwasmCodeBacking::from_kernel_bytes(&staging)?;
+        drop(staging);
+
+        let entry = Self::build_entry(digest, byte_len, None, code_backing)?;
+        let evicted = Self::cache_insert(cache, Arc::clone(&entry));
         drop(_guard);
         drop(evicted);
         inc_cwasm_cache(false);

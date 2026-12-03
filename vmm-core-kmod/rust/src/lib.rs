@@ -108,7 +108,11 @@ impl VmInstance {
             kerr!("unaligned payload_uaddr={:#x}", req.payload_uaddr);
             return Err(-22);
         }
-        if req.cwasm_size == 0 || req.cwasm_size > MAX_CWASM_BYTES {
+        if req._reserved0 != 0 {
+            kerr!("nonzero _reserved0={:#x}", req._reserved0);
+            return Err(-22);
+        }
+        if req.cwasm_fd < 0 && (req.cwasm_size == 0 || req.cwasm_size > MAX_CWASM_BYTES) {
             kerr!("invalid cwasm_size={:#x}", req.cwasm_size);
             return Err(-22);
         }
@@ -146,13 +150,24 @@ impl VmInstance {
             PayloadBacking::None
         };
 
-        let cached_cwasm =
+        let cached_cwasm = if req.cwasm_fd >= 0 {
+            let (cwasm_file, cwasm_size) = KernelFile::from_fd(req.cwasm_fd)?;
+            if cwasm_size == 0 || cwasm_size > MAX_CWASM_BYTES {
+                kerr!("invalid cwasm_fd size={cwasm_size:#x}");
+                return Err(-22);
+            }
+            CachedCwasm::get_or_load_from_file(&cwasm_file, cwasm_size as usize).map_err(|e| {
+                kerr!("failed loading .cwasm from fd: {e}");
+                -22
+            })?
+        } else {
             CachedCwasm::get_or_load_from_user(req.cwasm_uaddr, req.cwasm_size as usize).map_err(
                 |e| {
                     kerr!("failed loading .cwasm: {e}");
                     -22
                 },
-            )?;
+            )?
+        };
 
         let rx_wq = Arc::new(WaitQueue::new()?);
         let c2i_efd = EventfdBinding::bind(req.c2i_eventfd, None, null_mut())?;

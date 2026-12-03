@@ -120,6 +120,8 @@ pub struct AirlockCreateVm {
     pub i2c_eventfd: i32,
     pub kernel_fd: i32,
     pub initramfs_fd: i32,
+    pub cwasm_fd: i32,
+    pub _reserved0: i32,
 }
 
 crate::ioctl_write_ptr!(airlock_ioc_create_vm, 0xA4, 0x01, AirlockCreateVm);
@@ -697,11 +699,11 @@ impl VmmHostIo for LinuxIoHost {
         }
 
         if let Some(airlock) = &self.airlock_cfg {
-            let cwasm_bytes = std::fs::read(&airlock.core_cwasm_path).map_err(|e| {
+            let cwasm_file = File::open(&airlock.core_cwasm_path).map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     format!(
-                        "failed to read core cwasm '{}': {e}",
+                        "failed to open core cwasm '{}': {e}",
                         airlock.core_cwasm_path.display()
                     ),
                 )
@@ -726,12 +728,14 @@ impl VmmHostIo for LinuxIoHost {
                 ram_size: arena_size as u64,
                 payload_uaddr: 0,
                 payload_size: 0,
-                cwasm_uaddr: cwasm_bytes.as_ptr() as usize as u64,
-                cwasm_size: cwasm_bytes.len() as u64,
+                cwasm_uaddr: 0,
+                cwasm_size: 0,
                 c2i_eventfd: self.c2i_fd,
                 i2c_eventfd: self.i2c_fd,
                 kernel_fd,
                 initramfs_fd,
+                cwasm_fd: cwasm_file.as_raw_fd(),
+                _reserved0: 0,
             };
             let vm_fd_raw = unsafe { airlock_ioc_create_vm(&dev_file, &req) }.map_err(|e| {
                 io::Error::new(e.kind(), format!("AIRLOCK_IOC_CREATE_VM failed: {e}"))

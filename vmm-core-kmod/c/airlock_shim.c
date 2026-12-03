@@ -24,6 +24,7 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iommu.h>
+#include <linux/iversion.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
@@ -1312,6 +1313,7 @@ static void airlock_flush_tlb_range_cpu(void *info)
 
 static int airlock_exec_alloc_common(const void *ksrc,
                                      const void __user *usrc,
+                                     struct file *fsrc,
                                      size_t byte_len,
                                      struct airlock_exec_buf **out_buf,
                                      void **out_ro_ptr)
@@ -1319,9 +1321,10 @@ static int airlock_exec_alloc_common(const void *ksrc,
     struct airlock_exec_buf *buf;
     unsigned int nr_pages, i;
     size_t rem;
+    loff_t pos = 0;
     int err = -EFAULT;
 
-    if (!out_buf || !out_ro_ptr || (!ksrc && !usrc))
+    if (!out_buf || !out_ro_ptr || (!ksrc && !usrc && !fsrc))
         return -EINVAL;
     if (!byte_len || byte_len > (16UL << 20))
         return -EINVAL;
@@ -1353,6 +1356,22 @@ static int airlock_exec_alloc_common(const void *ksrc,
             kpage = page_address(buf->pages[i]);
             if (ksrc) {
                 memcpy(kpage, (const u8 *)ksrc + ((size_t)i << PAGE_SHIFT), chunk);
+            } else if (fsrc) {
+                size_t done = 0;
+
+                while (done < chunk) {
+                    ssize_t r = kernel_read(fsrc, (u8 *)kpage + done, chunk - done, &pos);
+
+                    if (r < 0) {
+                        err = (int)r;
+                        goto err_free;
+                    }
+                    if (r == 0) {
+                        err = -EIO;
+                        goto err_free;
+                    }
+                    done += (size_t)r;
+                }
             } else if (copy_from_user(kpage,
                                       (const u8 __user *)usrc + ((size_t)i << PAGE_SHIFT),
                                       chunk)) {
@@ -1387,14 +1406,21 @@ int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
                                       struct airlock_exec_buf **out_buf,
                                       void **out_ro_ptr)
 {
-    return airlock_exec_alloc_common(NULL, uptr, byte_len, out_buf, out_ro_ptr);
+    return airlock_exec_alloc_common(NULL, uptr, NULL, byte_len, out_buf, out_ro_ptr);
 }
 
 int airlock_kapi_exec_alloc_from_kernel(const void *src, size_t byte_len,
                                         struct airlock_exec_buf **out_buf,
                                         void **out_ro_ptr)
 {
-    return airlock_exec_alloc_common(src, NULL, byte_len, out_buf, out_ro_ptr);
+    return airlock_exec_alloc_common(src, NULL, NULL, byte_len, out_buf, out_ro_ptr);
+}
+
+int airlock_kapi_exec_alloc_from_file(struct file *file, size_t byte_len,
+                                      struct airlock_exec_buf **out_buf,
+                                      void **out_ro_ptr)
+{
+    return airlock_exec_alloc_common(NULL, NULL, file, byte_len, out_buf, out_ro_ptr);
 }
 
 int airlock_kapi_copy_from_user(void *dst, u64 uaddr, size_t len)
@@ -2316,6 +2342,32 @@ int airlock_kapi_file_get(int fd, struct file **out_file, u64 *out_size)
 
     *out_file = f;
     *out_size = (u64)sz;
+    return 0;
+}
+
+int airlock_kapi_file_stat(struct file *file, struct airlock_file_id *out_id)
+{
+    struct inode *inode;
+    loff_t sz;
+
+    if (!file || !out_id)
+        return -EINVAL;
+
+    inode = file_inode(file);
+    sz = i_size_read(inode);
+    if (sz < 0)
+        return -EINVAL;
+
+    memset(out_id, 0, sizeof(*out_id));
+    out_id->sb_ptr = (u64)(uintptr_t)inode->i_sb;
+    out_id->ino = (u64)inode->i_ino;
+    out_id->size = (u64)sz;
+    out_id->ctime_sec = (s64)inode_get_ctime_sec(inode);
+    out_id->ctime_nsec = (s64)inode_get_ctime_nsec(inode);
+    out_id->mtime_sec = (s64)inode_get_mtime_sec(inode);
+    out_id->mtime_nsec = (s64)inode_get_mtime_nsec(inode);
+    out_id->i_version = inode_peek_iversion(inode);
+    out_id->open_for_write = inode_is_open_for_write(inode) ? 1 : 0;
     return 0;
 }
 

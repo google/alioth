@@ -126,6 +126,23 @@ pub struct AirlockCreateVmReq {
     pub i2c_eventfd: i32,
     pub kernel_fd: i32,
     pub initramfs_fd: i32,
+    pub cwasm_fd: i32,
+    pub _reserved0: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AirlockFileId {
+    pub sb_ptr: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub i_version: u64,
+    pub open_for_write: u8,
+    pub _pad: [u8; 7],
 }
 
 #[repr(C)]
@@ -268,6 +285,12 @@ unsafe extern "C" {
         out_buf: *mut *mut AirlockExecBuf,
         out_ro_ptr: *mut *mut u8,
     ) -> i32;
+    pub fn airlock_kapi_exec_alloc_from_file(
+        file: *mut AirlockKernelFile,
+        byte_len: usize,
+        out_buf: *mut *mut AirlockExecBuf,
+        out_ro_ptr: *mut *mut u8,
+    ) -> i32;
     pub fn airlock_kapi_exec_set_rx(
         buf: *mut AirlockExecBuf,
         offset: usize,
@@ -330,6 +353,10 @@ unsafe extern "C" {
         fd: i32,
         out_file: *mut *mut AirlockKernelFile,
         out_size: *mut u64,
+    ) -> i32;
+    pub fn airlock_kapi_file_stat(
+        file: *mut AirlockKernelFile,
+        out_id: *mut AirlockFileId,
     ) -> i32;
     pub fn airlock_kapi_file_read(
         file: *mut AirlockKernelFile,
@@ -695,6 +722,10 @@ unsafe impl Send for KernelFile {}
 unsafe impl Sync for KernelFile {}
 
 impl KernelFile {
+    pub(crate) fn as_raw(&self) -> *mut AirlockKernelFile {
+        self.raw
+    }
+
     pub fn from_fd(fd: i32) -> Result<(Self, u64), i32> {
         let mut raw: *mut AirlockKernelFile = null_mut();
         let mut size = 0u64;
@@ -703,6 +734,16 @@ impl KernelFile {
             Err(if rc < 0 { rc } else { -9 })
         } else {
             Ok((Self { raw }, size))
+        }
+    }
+
+    pub fn stat(&self) -> Result<AirlockFileId, i32> {
+        let mut id = core::mem::MaybeUninit::<AirlockFileId>::zeroed();
+        let rc = unsafe { airlock_kapi_file_stat(self.raw, id.as_mut_ptr()) };
+        if rc < 0 {
+            Err(rc)
+        } else {
+            Ok(unsafe { id.assume_init() })
         }
     }
 

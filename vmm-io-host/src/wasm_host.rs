@@ -804,6 +804,54 @@ struct IoStoreState<H: VmmHostIo + ?Sized> {
     io: IoWasmCtx<H>,
 }
 
+#[cfg(not(feature = "compiler"))]
+struct ReadOnlyMmap {
+    ptr: *mut libc::c_void,
+    len: usize,
+}
+
+#[cfg(not(feature = "compiler"))]
+impl ReadOnlyMmap {
+    fn map_file(file: &std::fs::File) -> io::Result<Option<Self>> {
+        use std::os::fd::AsRawFd;
+        let len_u64 = file.metadata()?.len();
+        let len = usize::try_from(len_u64)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file size exceeds usize"))?;
+        if len == 0 {
+            return Ok(None);
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(Self { ptr, len }))
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+}
+
+#[cfg(not(feature = "compiler"))]
+impl Drop for ReadOnlyMmap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
 /// Instantiate and execute `vmm-io` against any [`VmmHostIo`] implementation.
 pub fn run_wasm_io<H: VmmHostIo + ?Sized>(
     module_path: &Path,
@@ -842,10 +890,14 @@ pub fn run_wasm_io_with_config<H: VmmHostIo + ?Sized>(
     };
     #[cfg(not(feature = "compiler"))]
     let module = {
-        let cwasm_bytes = std::fs::read(module_path)?;
-        crate::verify_no_fp::validate_cwasm_no_fp(&cwasm_bytes)
+        let file = std::fs::File::open(module_path)?;
+        let mmap = ReadOnlyMmap::map_file(&file)?;
+        let cwasm_slice = mmap.as_ref().map_or(&[][..], ReadOnlyMmap::as_slice);
+        crate::verify_no_fp::validate_cwasm_no_fp(cwasm_slice)
             .map_err(|e| format!("cwasm FP/SIMD validation failed for {module_path:?}: {e}"))?;
-        unsafe { Module::deserialize(&engine, &cwasm_bytes)? }
+        drop(mmap);
+        drop(file);
+        unsafe { Module::deserialize_file(&engine, module_path)? }
     };
 
     let wasi_config = WasiIoConfig::new(config_filename);

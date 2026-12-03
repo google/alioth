@@ -170,6 +170,7 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
 
 /* Executable `.cwasm` W^X code backing (`vmap` + `lookup_address` PAGE_KERNEL_ROX) */
 struct airlock_exec_buf;
+struct file;
 int airlock_kapi_copy_from_user(void *dst, u64 uaddr, size_t len);
 void airlock_kapi_cwasm_cache_lock(void);
 void airlock_kapi_cwasm_cache_unlock(void);
@@ -180,6 +181,9 @@ int airlock_kapi_exec_alloc_from_user(const void __user *uptr, size_t byte_len,
 int airlock_kapi_exec_alloc_from_kernel(const void *src, size_t byte_len,
                                         struct airlock_exec_buf **out_buf,
                                         void **out_ro_ptr);
+int airlock_kapi_exec_alloc_from_file(struct file *file, size_t byte_len,
+                                      struct airlock_exec_buf **out_buf,
+                                      void **out_ro_ptr);
 int airlock_kapi_exec_set_rx(struct airlock_exec_buf *buf, size_t offset,
                              size_t len, bool executable);
 void airlock_kapi_exec_free(struct airlock_exec_buf *buf);
@@ -215,9 +219,22 @@ int airlock_kapi_copy_from_pinned(const struct airlock_pinned_mem *mem, u64 offs
                                   void *dst, size_t len);
 void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem);
 
-/* Read-only kernel file backing for shared guest payloads (bzImage / initramfs) */
-struct file;
+/* Read-only kernel file backing for shared guest payloads (bzImage / initramfs) and .cwasm */
+struct airlock_file_id {
+    u64 sb_ptr;
+    u64 ino;
+    u64 size;
+    s64 ctime_sec;
+    s64 ctime_nsec;
+    s64 mtime_sec;
+    s64 mtime_nsec;
+    u64 i_version;
+    u8  open_for_write;
+    u8  _pad[7];
+};
+
 int airlock_kapi_file_get(int fd, struct file **out_file, u64 *out_size);
+int airlock_kapi_file_stat(struct file *file, struct airlock_file_id *out_id);
 ssize_t airlock_kapi_file_read(struct file *file, u64 offset, void *dst, size_t len);
 void airlock_kapi_file_put(struct file *file);
 
