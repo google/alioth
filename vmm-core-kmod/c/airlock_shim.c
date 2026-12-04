@@ -70,6 +70,8 @@
 
 extern void airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa);
 extern int airlock_vmx_vmenter(u64 *gprs, int launched);
+static u64 airlock_wasm_sleep_begin(void);
+static void airlock_wasm_sleep_end(u64 saved);
 
 /* =========================================================================
  * Logging & Heap Allocation (`#[global_allocator]`)
@@ -201,10 +203,12 @@ static inline bool airlock_task_aborting(void)
 
 int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **out_virt)
 {
-    struct page *p;
+    u64 wasm_saved = airlock_wasm_sleep_begin();
     gfp_t gfp = (in_atomic() ? GFP_ATOMIC : (GFP_KERNEL | __GFP_RETRY_MAYFAIL)) | __GFP_ZERO;
+    struct page *p;
 
     p = (nid < 0) ? alloc_pages(gfp, order) : alloc_pages_node(nid, gfp, order);
+    airlock_wasm_sleep_end(wasm_saved);
     if (!p)
         return -ENOMEM;
     *out_phys = page_to_phys(p);
@@ -329,8 +333,10 @@ struct airlock_wq {
 
 struct airlock_wq *airlock_kapi_wq_alloc(void)
 {
+    u64 wasm_saved = airlock_wasm_sleep_begin();
     struct airlock_wq *wq = kzalloc(sizeof(*wq), GFP_KERNEL);
 
+    airlock_wasm_sleep_end(wasm_saved);
     if (!wq)
         return NULL;
     init_waitqueue_head(&wq->head);
@@ -1649,10 +1655,13 @@ struct airlock_mutex {
 struct airlock_mutex *airlock_kapi_mutex_alloc(u32 lock_class, const char *name)
 {
     struct airlock_mutex *m;
+    u64 wasm_saved;
 
     if (lock_class >= AIRLOCK_LOCK_CLASS_MAX)
         return NULL;
+    wasm_saved = airlock_wasm_sleep_begin();
     m = kzalloc(sizeof(*m), GFP_KERNEL);
+    airlock_wasm_sleep_end(wasm_saved);
     if (!m)
         return NULL;
     mutex_init(&m->m);
@@ -1694,10 +1703,13 @@ struct airlock_spinlock {
 struct airlock_spinlock *airlock_kapi_spin_alloc(u32 lock_class, const char *name)
 {
     struct airlock_spinlock *s;
+    u64 wasm_saved;
 
     if (lock_class >= AIRLOCK_LOCK_CLASS_MAX)
         return NULL;
+    wasm_saved = airlock_wasm_sleep_begin();
     s = kzalloc(sizeof(*s), GFP_KERNEL);
+    airlock_wasm_sleep_end(wasm_saved);
     if (!s)
         return NULL;
     spin_lock_init(&s->s);
@@ -2645,22 +2657,28 @@ int airlock_kapi_eventfd_bind(int fd, airlock_eventfd_cb_t cb, void *opaque,
     struct airlock_eventfd *efd;
     struct file *file;
     struct eventfd_ctx *ctx;
+    u64 wasm_saved = airlock_wasm_sleep_begin();
+    int ret = 0;
 
     file = fget(fd);
-    if (!file)
-        return -EBADF;
+    if (!file) {
+        ret = -EBADF;
+        goto out;
+    }
 
     ctx = eventfd_ctx_fileget(file);
     if (IS_ERR(ctx)) {
         fput(file);
-        return PTR_ERR(ctx);
+        ret = PTR_ERR(ctx);
+        goto out;
     }
 
     efd = kzalloc(sizeof(*efd), GFP_KERNEL);
     if (!efd) {
         eventfd_ctx_put(ctx);
         fput(file);
-        return -ENOMEM;
+        ret = -ENOMEM;
+        goto out;
     }
 
     efd->file = file;
@@ -2679,7 +2697,9 @@ int airlock_kapi_eventfd_bind(int fd, airlock_eventfd_cb_t cb, void *opaque,
     }
 
     *out_efd = efd;
-    return 0;
+out:
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 void airlock_kapi_eventfd_signal(struct airlock_eventfd *efd)
@@ -2720,12 +2740,13 @@ struct airlock_iommu_ctx {
 };
 
 struct airlock_msix_slot {
-    uintptr_t hv_ptr;
-    u64       guest_addr;
-    u32       guest_data;
-    int       linux_irq;
-    bool      requested;
-    char      irq_name[28];
+    spinlock_t lock;
+    uintptr_t  hv_ptr;
+    u64        guest_addr;
+    u32        guest_data;
+    int        linux_irq;
+    bool       requested;
+    char       irq_name[28];
 };
 
 struct airlock_pci_dev {
@@ -2753,35 +2774,46 @@ int airlock_kapi_iommu_alloc_for_bdf(u16 bdf, struct airlock_iommu_ctx **out_ctx
     struct iommu_group *grp;
     struct iommu_domain *dom;
     struct airlock_iommu_ctx *ctx;
+    u64 wasm_saved;
+    int ret = 0;
 
     if (!out_ctx || bdf == 0)
         return -EINVAL;
 
+    wasm_saved = airlock_wasm_sleep_begin();
     pdev = pci_get_domain_bus_and_slot(0, bdf >> 8, bdf & 0xff);
-    if (!pdev)
-        return -ENODEV;
+    if (!pdev) {
+        ret = -ENODEV;
+        goto out;
+    }
 
     grp = iommu_group_get(&pdev->dev);
     if (!grp) {
         pci_dev_put(pdev);
-        return -EOPNOTSUPP;
+        ret = -EOPNOTSUPP;
+        goto out;
     }
     iommu_group_put(grp);
 
     dom = iommu_paging_domain_alloc(&pdev->dev);
     pci_dev_put(pdev);
-    if (IS_ERR(dom))
-        return PTR_ERR(dom);
+    if (IS_ERR(dom)) {
+        ret = PTR_ERR(dom);
+        goto out;
+    }
 
     ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
     if (!ctx) {
         iommu_domain_free(dom);
-        return -ENOMEM;
+        ret = -ENOMEM;
+        goto out;
     }
     mutex_init(&ctx->lock);
     ctx->domain = dom;
     *out_ctx = ctx;
-    return 0;
+out:
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 int airlock_kapi_iommu_map(struct airlock_iommu_ctx *ctx, u64 iova, u64 paddr,
@@ -2790,6 +2822,7 @@ int airlock_kapi_iommu_map(struct airlock_iommu_ctx *ctx, u64 iova, u64 paddr,
     int base_prot = 0;
     int prot;
     int ret;
+    u64 wasm_saved;
 
     if (!ctx || !ctx->domain || !size)
         return -EINVAL;
@@ -2798,6 +2831,7 @@ int airlock_kapi_iommu_map(struct airlock_iommu_ctx *ctx, u64 iova, u64 paddr,
     if (writable)
         base_prot |= IOMMU_WRITE;
 
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&ctx->lock);
     prot = ctx->no_iommu_cache ? base_prot : (base_prot | IOMMU_CACHE);
     ret = iommu_map(ctx->domain, (unsigned long)iova, (phys_addr_t)paddr,
@@ -2810,42 +2844,56 @@ int airlock_kapi_iommu_map(struct airlock_iommu_ctx *ctx, u64 iova, u64 paddr,
             ctx->no_iommu_cache = true;
     }
     mutex_unlock(&ctx->lock);
+    airlock_wasm_sleep_end(wasm_saved);
     return ret;
 }
 
 void airlock_kapi_iommu_unmap(struct airlock_iommu_ctx *ctx, u64 iova, u64 size)
 {
+    u64 wasm_saved;
+
     if (!ctx || !ctx->domain || !size)
         return;
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&ctx->lock);
     iommu_unmap(ctx->domain, (unsigned long)iova, (size_t)size);
     mutex_unlock(&ctx->lock);
+    airlock_wasm_sleep_end(wasm_saved);
 }
 
 void airlock_kapi_iommu_free(struct airlock_iommu_ctx *ctx)
 {
+    u64 wasm_saved;
+
     if (!ctx)
         return;
+    wasm_saved = airlock_wasm_sleep_begin();
     if (ctx->domain) {
         iommu_domain_free(ctx->domain);
         ctx->domain = NULL;
     }
+    airlock_wasm_sleep_end(wasm_saved);
+    mutex_destroy(&ctx->lock);
     kfree(ctx);
 }
 
 static irqreturn_t airlock_msix_isr(int irq, void *opaque)
 {
-    const struct airlock_msix_slot *slot = (const struct airlock_msix_slot *)opaque;
+    struct airlock_msix_slot *slot = (struct airlock_msix_slot *)opaque;
+    unsigned long flags;
     uintptr_t hv_ptr;
+    u64 addr;
+    u32 data;
 
     (void)irq;
-    hv_ptr = READ_ONCE(slot->hv_ptr);
-    if (likely(hv_ptr != 0)) {
-        u64 addr = READ_ONCE(slot->guest_addr);
-        u32 data = READ_ONCE(slot->guest_data);
+    spin_lock_irqsave(&slot->lock, flags);
+    hv_ptr = slot->hv_ptr;
+    addr = slot->guest_addr;
+    data = slot->guest_data;
+    spin_unlock_irqrestore(&slot->lock, flags);
 
+    if (likely(hv_ptr != 0))
         airlock_rust_on_msix_irq(hv_ptr, addr, data);
-    }
     return IRQ_HANDLED;
 }
 
@@ -2860,7 +2908,13 @@ static void airlock_pci_release_msix_locked(struct airlock_pci_dev *adev)
         struct airlock_msix_slot *s = &adev->msix_slots[i];
 
         if (s->requested) {
-            WRITE_ONCE(s->hv_ptr, 0);
+            unsigned long flags;
+
+            spin_lock_irqsave(&s->lock, flags);
+            s->hv_ptr = 0;
+            s->guest_addr = 0;
+            s->guest_data = 0;
+            spin_unlock_irqrestore(&s->lock, flags);
             free_irq(s->linux_irq, s);
             s->requested = false;
             s->linux_irq = -1;
@@ -2961,21 +3015,26 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
     struct iommu_group *grp;
     struct airlock_pci_dev *adev;
     bool driver_ok;
+    u64 wasm_saved;
     int ret, i, nvec;
 
     if (!iommu_ctx || !iommu_ctx->domain || !out_bars || !out_dev || bdf == 0)
         return -EINVAL;
 
     memset(out_bars, 0, sizeof(struct airlock_kapi_bar_desc) * 6);
+    wasm_saved = airlock_wasm_sleep_begin();
 
     pdev = pci_get_domain_bus_and_slot(0, bdf >> 8, bdf & 0xff);
-    if (!pdev)
-        return -ENODEV;
+    if (!pdev) {
+        ret = -ENODEV;
+        goto out;
+    }
 
     if (pdev->vendor == AIRLOCK_VIRTIO_VENDOR_ID &&
         pdev->device == AIRLOCK_VIRTIO_IOMMU_DEV_ID) {
         pci_dev_put(pdev);
-        return -EINVAL;
+        ret = -EINVAL;
+        goto out;
     }
 
     device_lock(&pdev->dev);
@@ -2986,7 +3045,8 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
         pr_err("BDF 0000:%02x:%02x.%u is still bound to an active L1 driver; unbind or bind pci-stub first\n",
                bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7);
         pci_dev_put(pdev);
-        return -EBUSY;
+        ret = -EBUSY;
+        goto out;
     }
 
     grp = iommu_group_get(&pdev->dev);
@@ -2994,16 +3054,20 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
         pr_err("BDF 0000:%02x:%02x.%u has no IOMMU group; refusing un-isolated passthrough\n",
                bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7);
         pci_dev_put(pdev);
-        return -EOPNOTSUPP;
+        ret = -EOPNOTSUPP;
+        goto out;
     }
 
     adev = kzalloc(sizeof(*adev), GFP_KERNEL);
     if (!adev) {
         iommu_group_put(grp);
         pci_dev_put(pdev);
-        return -ENOMEM;
+        ret = -ENOMEM;
+        goto out;
     }
     mutex_init(&adev->lock);
+    for (i = 0; i < AIRLOCK_MAX_MSIX_VECS; i++)
+        spin_lock_init(&adev->msix_slots[i].lock);
     adev->pdev = pdev;
     adev->group = grp;
     adev->iommu_ctx = iommu_ctx;
@@ -3077,7 +3141,8 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
             bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7,
             pdev->vendor, pdev->device, adev->msix_nvec);
     *out_dev = adev;
-    return 0;
+    ret = 0;
+    goto out;
 
 err_unmap_bars:
     for (i = 0; i < 6; i++) {
@@ -3092,19 +3157,24 @@ err_detach_group:
 err_release_owner:
     iommu_group_release_dma_owner(grp);
 err_free_adev:
+    mutex_destroy(&adev->lock);
     iommu_group_put(grp);
     pci_dev_put(pdev);
     kfree(adev);
+out:
+    airlock_wasm_sleep_end(wasm_saved);
     return ret;
 }
 
 void airlock_kapi_pci_close(struct airlock_pci_dev *adev)
 {
+    u64 wasm_saved;
     int i;
 
     if (!adev)
         return;
 
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
     airlock_pci_reset_hw_locked(adev);
     for (i = 0; i < 6; i++) {
@@ -3124,52 +3194,60 @@ void airlock_kapi_pci_close(struct airlock_pci_dev *adev)
     pci_dev_put(adev->pdev);
     adev->pdev = NULL;
     mutex_unlock(&adev->lock);
+    airlock_wasm_sleep_end(wasm_saved);
 
+    mutex_destroy(&adev->lock);
     kfree(adev);
 }
 
 int airlock_kapi_pci_set_iommu(struct airlock_pci_dev *adev,
                                struct airlock_iommu_ctx *new_ctx)
 {
-    int ret;
+    u64 wasm_saved;
+    int ret = 0;
 
     if (!adev || !new_ctx || !new_ctx->domain || !adev->group)
         return -EINVAL;
 
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
-    if (adev->iommu_ctx == new_ctx) {
-        mutex_unlock(&adev->lock);
-        return 0;
-    }
+    if (adev->iommu_ctx == new_ctx)
+        goto out_unlock;
     if (adev->iommu_ctx && adev->iommu_ctx->domain)
         iommu_detach_group(adev->iommu_ctx->domain, adev->group);
     ret = iommu_attach_group(new_ctx->domain, adev->group);
     if (ret) {
         if (adev->iommu_ctx && adev->iommu_ctx->domain)
             (void)iommu_attach_group(adev->iommu_ctx->domain, adev->group);
-        mutex_unlock(&adev->lock);
-        return ret;
+        goto out_unlock;
     }
     if (new_ctx->domain->ops && new_ctx->domain->ops->enforce_cache_coherency)
         (void)new_ctx->domain->ops->enforce_cache_coherency(new_ctx->domain);
     adev->iommu_ctx = new_ctx;
+out_unlock:
     mutex_unlock(&adev->lock);
-    return 0;
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 int airlock_kapi_pci_reset(struct airlock_pci_dev *adev)
 {
+    u64 wasm_saved;
+
     if (!adev)
         return -EINVAL;
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
     airlock_pci_reset_hw_locked(adev);
     mutex_unlock(&adev->lock);
+    airlock_wasm_sleep_end(wasm_saved);
     return 0;
 }
 
 int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
                                  u8 size, u32 *out_val)
 {
+    u64 wasm_saved;
     int ret;
 
     if (!adev || !out_val || offset >= 256 || (u32)offset + (u32)size > 256)
@@ -3197,40 +3275,52 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
         }
     }
 
+    wasm_saved = airlock_wasm_sleep_begin();
     switch (size) {
     case 1: {
         u8 v = 0;
 
         ret = pci_read_config_byte(adev->pdev, offset, &v);
         *out_val = v;
-        return ret ? -EIO : 0;
+        ret = ret ? -EIO : 0;
+        break;
     }
     case 2: {
         u16 v = 0;
 
-        if (offset & 1)
-            return -EINVAL;
+        if (offset & 1) {
+            ret = -EINVAL;
+            break;
+        }
         ret = pci_read_config_word(adev->pdev, offset, &v);
         *out_val = v;
-        return ret ? -EIO : 0;
+        ret = ret ? -EIO : 0;
+        break;
     }
     case 4: {
         u32 v = 0;
 
-        if (offset & 3)
-            return -EINVAL;
+        if (offset & 3) {
+            ret = -EINVAL;
+            break;
+        }
         ret = pci_read_config_dword(adev->pdev, offset, &v);
         *out_val = v;
-        return ret ? -EIO : 0;
+        ret = ret ? -EIO : 0;
+        break;
     }
     default:
-        return -EINVAL;
+        ret = -EINVAL;
+        break;
     }
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 int airlock_kapi_pci_write_config(struct airlock_pci_dev *adev, u16 offset,
                                   u8 size, u32 val)
 {
+    u64 wasm_saved;
     int ret = 0;
 
     if (!adev || offset >= 256 || (u32)offset + (u32)size > 256)
@@ -3239,6 +3329,7 @@ int airlock_kapi_pci_write_config(struct airlock_pci_dev *adev, u16 offset,
     if (offset >= 0x10 && offset <= 0x27)
         return -EINVAL;
 
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
     switch (size) {
     case 1:
@@ -3270,83 +3361,95 @@ int airlock_kapi_pci_write_config(struct airlock_pci_dev *adev, u16 offset,
         break;
     }
     mutex_unlock(&adev->lock);
+    airlock_wasm_sleep_end(wasm_saved);
     return ret ? -EIO : 0;
 }
 
 int airlock_kapi_pci_bar_io(struct airlock_pci_dev *adev, u8 bar_idx, u64 offset,
                             u8 size, bool is_write, u64 write_val, u64 *out_val)
 {
+    u64 wasm_saved;
+    int ret = -EINVAL;
+
     if (!adev || bar_idx >= 6 || !out_val)
         return -EINVAL;
     *out_val = 0;
 
+    wasm_saved = airlock_wasm_sleep_begin();
+    mutex_lock(&adev->lock);
     if (offset > adev->bar_size[bar_idx] ||
         (u64)size > adev->bar_size[bar_idx] - offset)
-        return -EINVAL;
+        goto out_unlock;
 
     if (adev->bar_kind[bar_idx] == 1) {
         u16 port = (u16)(adev->bar_pio_base[bar_idx] + offset);
 
         if (is_write) {
             switch (size) {
-            case 1: outb((u8)write_val, port); return 0;
-            case 2: outw((u16)write_val, port); return 0;
-            case 4: outl((u32)write_val, port); return 0;
-            default: return -EINVAL;
+            case 1: outb((u8)write_val, port); ret = 0; break;
+            case 2: outw((u16)write_val, port); ret = 0; break;
+            case 4: outl((u32)write_val, port); ret = 0; break;
+            default: ret = -EINVAL; break;
             }
         } else {
             switch (size) {
-            case 1: *out_val = inb(port); return 0;
-            case 2: *out_val = inw(port); return 0;
-            case 4: *out_val = inl(port); return 0;
-            default: return -EINVAL;
+            case 1: *out_val = inb(port); ret = 0; break;
+            case 2: *out_val = inw(port); ret = 0; break;
+            case 4: *out_val = inl(port); ret = 0; break;
+            default: ret = -EINVAL; break;
             }
         }
     } else if (adev->bar_kind[bar_idx] == 2 || adev->bar_kind[bar_idx] == 3) {
         void __iomem *addr;
 
         if (!adev->bar_iomap[bar_idx])
-            return -EINVAL;
+            goto out_unlock;
         addr = (u8 __iomem *)adev->bar_iomap[bar_idx] + offset;
 
         if (is_write) {
             switch (size) {
-            case 1: iowrite8((u8)write_val, addr); return 0;
-            case 2: iowrite16((u16)write_val, addr); return 0;
-            case 4: iowrite32((u32)write_val, addr); return 0;
-            case 8: writeq(write_val, addr); return 0;
-            default: return -EINVAL;
+            case 1: iowrite8((u8)write_val, addr); ret = 0; break;
+            case 2: iowrite16((u16)write_val, addr); ret = 0; break;
+            case 4: iowrite32((u32)write_val, addr); ret = 0; break;
+            case 8: writeq(write_val, addr); ret = 0; break;
+            default: ret = -EINVAL; break;
             }
         } else {
             switch (size) {
-            case 1: *out_val = ioread8(addr); return 0;
-            case 2: *out_val = ioread16(addr); return 0;
-            case 4: *out_val = ioread32(addr); return 0;
-            case 8: *out_val = readq(addr); return 0;
-            default: return -EINVAL;
+            case 1: *out_val = ioread8(addr); ret = 0; break;
+            case 2: *out_val = ioread16(addr); ret = 0; break;
+            case 4: *out_val = ioread32(addr); ret = 0; break;
+            case 8: *out_val = readq(addr); ret = 0; break;
+            default: ret = -EINVAL; break;
             }
         }
     }
-    return -EINVAL;
+out_unlock:
+    mutex_unlock(&adev->lock);
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 int airlock_kapi_pci_configure_msix(struct airlock_pci_dev *adev, u16 entry_idx,
                                     bool enabled, u64 guest_addr, u32 guest_data)
 {
     struct airlock_msix_slot *slot;
+    unsigned long flags;
+    u64 wasm_saved;
     int ret = 0;
 
     if (!adev)
         return -EINVAL;
 
+    wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
     if (adev->msix_nvec <= 0) {
-        mutex_unlock(&adev->lock);
-        return -EOPNOTSUPP;
+        ret = -EOPNOTSUPP;
+        goto out_unlock;
     }
     if ((int)entry_idx >= adev->msix_nvec) {
-        mutex_unlock(&adev->lock);
-        return -EINVAL;
+        ret = -EINVAL;
+        goto out_unlock;
     }
 
     slot = &adev->msix_slots[entry_idx];
@@ -3359,25 +3462,28 @@ int airlock_kapi_pci_configure_msix(struct airlock_pci_dev *adev, u16 entry_idx,
                 pr_err("BDF 0000:%02x:%02x.%u: pci_alloc_irq_vectors(%d..%d) failed (%d)\n",
                        adev->bdf >> 8, (adev->bdf >> 3) & 0x1f, adev->bdf & 0x7,
                        (int)entry_idx + 1, adev->msix_nvec, n);
-                mutex_unlock(&adev->lock);
-                return n;
+                ret = n;
+                goto out_unlock;
             }
             adev->msix_nvec = n;
             adev->msix_allocated = true;
         }
 
-        WRITE_ONCE(slot->guest_addr, guest_addr);
-        WRITE_ONCE(slot->guest_data, guest_data);
-        smp_wmb();
-        WRITE_ONCE(slot->hv_ptr, adev->hv_ptr);
+        spin_lock_irqsave(&slot->lock, flags);
+        slot->guest_addr = guest_addr;
+        slot->guest_data = guest_data;
+        slot->hv_ptr = adev->hv_ptr;
+        spin_unlock_irqrestore(&slot->lock, flags);
 
         if (!slot->requested) {
             int irq = pci_irq_vector(adev->pdev, entry_idx);
 
             if (irq < 0) {
-                WRITE_ONCE(slot->hv_ptr, 0);
-                mutex_unlock(&adev->lock);
-                return irq;
+                spin_lock_irqsave(&slot->lock, flags);
+                slot->hv_ptr = 0;
+                spin_unlock_irqrestore(&slot->lock, flags);
+                ret = irq;
+                goto out_unlock;
             }
             snprintf(slot->irq_name, sizeof(slot->irq_name),
                      "airlock-%02x:%02x.%u-%u",
@@ -3386,24 +3492,31 @@ int airlock_kapi_pci_configure_msix(struct airlock_pci_dev *adev, u16 entry_idx,
             ret = request_irq((unsigned int)irq, airlock_msix_isr, 0,
                               slot->irq_name, slot);
             if (ret) {
-                WRITE_ONCE(slot->hv_ptr, 0);
-                mutex_unlock(&adev->lock);
-                return ret;
+                spin_lock_irqsave(&slot->lock, flags);
+                slot->hv_ptr = 0;
+                spin_unlock_irqrestore(&slot->lock, flags);
+                goto out_unlock;
             }
             slot->linux_irq = irq;
             slot->requested = true;
         }
     } else {
         if (slot->requested) {
-            WRITE_ONCE(slot->hv_ptr, 0);
-            free_irq((unsigned int)slot->linux_irq, slot);
+            int irq = slot->linux_irq;
+
+            spin_lock_irqsave(&slot->lock, flags);
+            slot->hv_ptr = 0;
+            spin_unlock_irqrestore(&slot->lock, flags);
+            free_irq((unsigned int)irq, slot);
             slot->requested = false;
             slot->linux_irq = -1;
         }
     }
 
+out_unlock:
     mutex_unlock(&adev->lock);
-    return 0;
+    airlock_wasm_sleep_end(wasm_saved);
+    return ret;
 }
 
 /* =========================================================================

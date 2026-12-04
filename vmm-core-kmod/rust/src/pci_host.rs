@@ -358,13 +358,16 @@ impl PciHostManager {
         }
 
         let hw_dom = self.materialize_domain_for_bdf(stage2, iommu_dom, host_bdf)?;
+        let hw_dom_raw = hw_dom.raw;
+        let iommu = KernelMutex::new(LockClass::PciDevIommu, hw_dom)
+            .map_err(|_| HvError::NoMemory)?;
 
         let mut raw_bars = [AirlockKapiBarDesc::default(); 6];
         let mut raw_dev = null_mut();
         let rc = unsafe {
             airlock_kapi_pci_open(
                 host_bdf,
-                hw_dom.raw,
+                hw_dom_raw,
                 hv_ptr,
                 raw_bars.as_mut_ptr(),
                 &mut raw_dev,
@@ -374,8 +377,6 @@ impl PciHostManager {
             return Err(errno_to_hv(rc));
         }
 
-        let iommu = KernelMutex::new(LockClass::PciDevIommu, hw_dom)
-            .map_err(|_| HvError::NoMemory)?;
         let handle = Arc::new(RawPciDevHandle {
             raw: raw_dev,
             bdf: host_bdf,
