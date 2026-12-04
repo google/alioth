@@ -24,6 +24,10 @@ BALLOON=1
 DEBUG_KERNEL=1
 DURATION=60
 CHURN_CYCLES=6
+FLAP_INTERVAL=12
+MID_BOOT_KILL=0
+OOM_PROTECT_NET=0
+RELOAD_CYCLES=1
 PCP_HIGH_FRACTION="${PCP_HIGH_FRACTION:-4096}"
 REPORT_JSON=""
 
@@ -53,6 +57,10 @@ Options:
   --normal-kernel       Use normal target/linux-kbuild L1 kernel + target/airlock/airlock.ko
   --duration SECS       Active stress duration after boot validation (default: 60)
   --churn-cycles N      SIGKILL+relaunch cycles per churn VM (default: 6)
+  --flap-interval SECS  Link flap interval in seconds (<=4 staggers all net VMs, default: 12)
+  --mid-boot-kill       Kill churn VMs at random 50..1500ms + duplicate-BDF race
+  --oom-protect-net     Protect wrapper/net VMs from OOM and auto-respawn bg VMs
+  --reload-cycles N     airlock.ko insmod/rmmod cycles (>=2 runs post-reload smoke VM, default: 1)
   --pcp-high-fraction N L1 vm.percpu_pagelist_high_fraction (0=default, default: 4096)
   --report-json PATH    Output JSON report path (default: \$RUNTIME_DIR/report.json)
   -h, --help            Show this help message
@@ -127,6 +135,12 @@ while [ "$#" -gt 0 ]; do
         --duration=*) DURATION="${1#*=}"; shift ;;
         --churn-cycles) [ "$#" -ge 2 ] || { usage; exit 2; }; CHURN_CYCLES="$2"; shift 2 ;;
         --churn-cycles=*) CHURN_CYCLES="${1#*=}"; shift ;;
+        --flap-interval) [ "$#" -ge 2 ] || { usage; exit 2; }; FLAP_INTERVAL="$2"; shift 2 ;;
+        --flap-interval=*) FLAP_INTERVAL="${1#*=}"; shift ;;
+        --mid-boot-kill) MID_BOOT_KILL=1; shift ;;
+        --oom-protect-net) OOM_PROTECT_NET=1; shift ;;
+        --reload-cycles) [ "$#" -ge 2 ] || { usage; exit 2; }; RELOAD_CYCLES="$2"; shift 2 ;;
+        --reload-cycles=*) RELOAD_CYCLES="${1#*=}"; shift ;;
         --pcp-high-fraction) [ "$#" -ge 2 ] || { usage; exit 2; }; PCP_HIGH_FRACTION="$2"; shift 2 ;;
         --pcp-high-fraction=*) PCP_HIGH_FRACTION="${1#*=}"; shift ;;
         --report-json) [ "$#" -ge 2 ] || { usage; exit 2; }; REPORT_JSON="$2"; shift 2 ;;
@@ -143,6 +157,8 @@ require_pos_int "--l1-vcpus" "$L1_VCPUS"
 require_pos_int "--l2-vcpus" "$L2_VCPUS"
 require_pos_int "--duration" "$DURATION"
 require_nonneg_int "--churn-cycles" "$CHURN_CYCLES"
+require_pos_int "--flap-interval" "$FLAP_INTERVAL"
+require_pos_int "--reload-cycles" "$RELOAD_CYCLES"
 require_nonneg_int "--pcp-high-fraction" "$PCP_HIGH_FRACTION"
 if [ "$PCP_HIGH_FRACTION" -ne 0 ] && [ "$PCP_HIGH_FRACTION" -lt 8 ]; then
     echo "run-qemu-airlock-stress: --pcp-high-fraction must be 0 or >= 8" >&2
@@ -275,6 +291,7 @@ export L1_KERNEL AIRLOCK_KO SWAP_IMG REPORT_JSON
 export NET_VMS CHURN_VMS BG_VMS TOTAL_PT_VMS TOTAL_VMS
 export L1_VCPUS L1_RAM_MIB L1_SWAP_MIB L2_VCPUS L2_NET_RAM_MIB L2_BG_RAM_MIB
 export IOMMU_MODE BALLOON DEBUG_KERNEL DURATION CHURN_CYCLES PCP_HIGH_FRACTION
+export FLAP_INTERVAL MID_BOOT_KILL OOM_PROTECT_NET RELOAD_CYCLES
 
 python3 - <<'PY'
 import gzip
@@ -316,6 +333,10 @@ BALLOON = int(os.environ["BALLOON"])
 DEBUG_KERNEL = int(os.environ["DEBUG_KERNEL"])
 DURATION = int(os.environ["DURATION"])
 CHURN_CYCLES = int(os.environ["CHURN_CYCLES"])
+FLAP_INTERVAL = int(os.environ["FLAP_INTERVAL"])
+MID_BOOT_KILL = int(os.environ["MID_BOOT_KILL"])
+OOM_PROTECT_NET = int(os.environ["OOM_PROTECT_NET"])
+RELOAD_CYCLES = int(os.environ["RELOAD_CYCLES"])
 PCP_HIGH_FRACTION = int(os.environ["PCP_HIGH_FRACTION"])
 
 # ---------------------------------------------------------------------------
@@ -639,7 +660,84 @@ churn_worker_blocks = []
 for s in churn_specs:
     idx = s["id"]
     mem_churn_mb = max(8, min(32, L2_NET_RAM_MIB // 6))
-    churn_worker_blocks.append(f"""
+    if MID_BOOT_KILL:
+        churn_worker_blocks.append(f"""
+run_churn_worker_{idx}() {{
+    cyc=0
+    while [ "$cyc" -lt "{CHURN_CYCLES}" ] && [ ! -f /tmp/l1_stop ]; do
+        cyc=$((cyc + 1))
+        out1="/tmp/churn-{idx}-a.out"
+        log1="/tmp/vmm-churn-{idx}-a.log"
+        toml1="/tmp/vm-churn-{idx}-a.toml"
+        out2="/tmp/churn-{idx}-b.out"
+        log2="/tmp/vmm-churn-{idx}-b.log"
+        toml2="/tmp/vm-churn-{idx}-b.toml"
+        rm -f "$out1" "$log1" "$out2" "$log2"
+        cat > "$toml1" <<EOF
+log_file = "$log1"
+log_level = "warn"
+kernel = "/opt/airlock/bzImage"
+initramfs = "/opt/airlock/l2-net.cpio"
+cmd_line = "console=ttyS0 rdinit=/init quiet stress_id={idx} stress_kind=churn stress_ip={s['ip']} stress_gw={s['gw']} stress_mem_mb={mem_churn_mb}"
+num_cpus = {L2_VCPUS}
+mem_size = "{L2_NET_RAM_MIB}M"
+pci = ["{s['bdf']}"]
+blk = []
+EOF
+        cat > "$toml2" <<EOF
+log_file = "$log2"
+log_level = "warn"
+kernel = "/opt/airlock/bzImage"
+initramfs = "/opt/airlock/l2-net.cpio"
+cmd_line = "console=ttyS0 rdinit=/init quiet stress_id={idx} stress_kind=churn stress_ip={s['ip']} stress_gw={s['gw']} stress_mem_mb={mem_churn_mb}"
+num_cpus = {L2_VCPUS}
+mem_size = "{L2_NET_RAM_MIB}M"
+pci = ["{s['bdf']}"]
+blk = []
+EOF
+        r16=$(od -An -N2 -tu2 /dev/urandom | tr -d ' ')
+        if [ $((cyc % 3)) -eq 1 ]; then
+            delay_ms=$(( 50 + (r16 % 251) ))
+        else
+            delay_ms=$(( 50 + (r16 % 1451) ))
+        fi
+        is_dup=$(( cyc % 2 == 0 ? 1 : 0 ))
+        cpid2=""
+        /opt/airlock/vmm-io-host-cwasm --airlock -c "$toml1" < /dev/null > "$out1" 2>&1 &
+        cpid1=$!
+        if [ "$is_dup" -eq 1 ]; then
+            /opt/airlock/vmm-io-host-cwasm --airlock -c "$toml2" < /dev/null > "$out2" 2>&1 &
+            cpid2=$!
+            echo "DUP_BDF_RACE id={idx} cycle=$cyc bdf={s['bdf']} delay_ms=$delay_ms"
+        fi
+        sec=$(( delay_ms / 1000 ))
+        rem_us=$(( (delay_ms % 1000) * 1000 ))
+        if [ "$sec" -gt 0 ] && [ ! -f /tmp/l1_stop ]; then
+            sleep "$sec"
+        fi
+        if [ "$rem_us" -gt 0 ] && [ ! -f /tmp/l1_stop ]; then
+            usleep "$rem_us"
+        fi
+        if grep -q "L2_NET_READY" "$out1" 2>/dev/null || grep -q "L2_NET_READY" "$out2" 2>/dev/null; then
+            echo "CHURN_VM_UP id={idx} cycle=$cyc bdf={s['bdf']}"
+        fi
+        kill -9 "$cpid1" 2>/dev/null || true
+        if [ -n "$cpid2" ]; then
+            kill -9 "$cpid2" 2>/dev/null || true
+        fi
+        wait "$cpid1" 2>/dev/null || true
+        if [ -n "$cpid2" ]; then
+            wait "$cpid2" 2>/dev/null || true
+        fi
+        echo "CHURN_VM_KILLED id={idx} cycle=$cyc bdf={s['bdf']} delay_ms=$delay_ms dup=$is_dup"
+        usleep 50000
+    done
+}}
+run_churn_worker_{idx} &
+CHURN_PIDS="$CHURN_PIDS $!"
+""")
+    else:
+        churn_worker_blocks.append(f"""
 run_churn_worker_{idx}() {{
     cyc=0
     while [ "$cyc" -lt "{CHURN_CYCLES}" ] && [ ! -f /tmp/l1_stop ]; do
@@ -774,13 +872,55 @@ mem_size = "$mem"
 $pci_line
 blk = []
 EOF
-    (
-        exec 3<>"$fifo"
-        /opt/airlock/vmm-io-host-cwasm --airlock -c "$toml" <&3 > "$out" 2>&1 &
-        cpid=$!
-        echo "$cpid" > "/tmp/vm-${{kind}}-${{vid}}.pid"
-        wait "$cpid"
-    ) &
+    if [ "{OOM_PROTECT_NET}" -eq 1 ] && [ "$kind" = "net" ]; then
+        (
+            echo -1000 > /proc/self/oom_score_adj 2>/dev/null || true
+            exec 3<>"$fifo"
+            (
+                echo -500 > /proc/self/oom_score_adj 2>/dev/null || true
+                exec /opt/airlock/vmm-io-host-cwasm --airlock -c "$toml"
+            ) <&3 > "$out" 2>&1 &
+            cpid=$!
+            echo "$cpid" > "/tmp/vm-${{kind}}-${{vid}}.pid"
+            wait "$cpid"
+        ) &
+    elif [ "{OOM_PROTECT_NET}" -eq 1 ] && [ "$kind" = "bg" ]; then
+        (
+            echo -1000 > /proc/self/oom_score_adj 2>/dev/null || true
+            exec 3<>"$fifo"
+            gen=0
+            while [ ! -f /tmp/l1_stop ]; do
+                gen=$((gen + 1))
+                cur_out="$out"
+                if [ "$gen" -gt 1 ]; then
+                    cur_out="/tmp/vm-bg-${{vid}}-g${{gen}}.out"
+                fi
+                (
+                    echo 800 > /proc/self/oom_score_adj 2>/dev/null || true
+                    exec /opt/airlock/vmm-io-host-cwasm --airlock -c "$toml"
+                ) <&3 > "$cur_out" 2>&1 &
+                cpid=$!
+                echo "$cpid" > "/tmp/vm-${{kind}}-${{vid}}.pid"
+                wait "$cpid"
+                rc=$?
+                rm -f "/tmp/vm-${{kind}}-${{vid}}.pid"
+                if [ -f /tmp/l1_stop ]; then
+                    break
+                fi
+                echo "BG_VM_RESPAWN id=${{vid}} gen=$gen exit_rc=$rc"
+                usleep 200000
+            done
+        ) &
+    else
+        (
+            echo -1000 > /proc/self/oom_score_adj 2>/dev/null || true
+            exec 3<>"$fifo"
+            /opt/airlock/vmm-io-host-cwasm --airlock -c "$toml" <&3 > "$out" 2>&1 &
+            cpid=$!
+            echo "$cpid" > "/tmp/vm-${{kind}}-${{vid}}.pid"
+            wait "$cpid"
+        ) &
+    fi
     STEADY_PIDS="$STEADY_PIDS $!"
     STEADY_FIFOS="$STEADY_FIFOS $fifo"
     STEADY_OUTS="$STEADY_OUTS $out"
@@ -831,6 +971,17 @@ while [ "$watchdog" -lt "$max_watch" ]; do
     watchdog=$((watchdog + 1))
 done
 
+if [ "{OOM_PROTECT_NET}" -eq 1 ]; then
+    for pfile in /tmp/vm-net-*.pid; do
+        [ -f "$pfile" ] || continue
+        vpid=$(cat "$pfile" 2>/dev/null || true)
+        if [ -n "$vpid" ] && kill -0 "$vpid" 2>/dev/null; then
+            echo "NET_VM_ALIVE file=$pfile pid=$vpid"
+        else
+            echo "NET_VM_DEAD file=$pfile pid=$vpid"
+        fi
+    done
+fi
 touch /tmp/l1_stop
 echo "L1_TEARDOWN_START"
 
@@ -838,9 +989,18 @@ for cpid in $CHURN_PIDS; do
     wait "$cpid" 2>/dev/null || true
 done
 
-# Ask steady L2 VMs to exit cleanly via Ctrl-b q escape (falling back to TERM/KILL if stuck)
-for fifo in $STEADY_FIFOS; do
-    printf '\\002q' > "$fifo" 2>/dev/null || true
+# Non-blocking FIFO write (O_RDWR via exec <>) guarded on live pid so dead children never hang PID 1
+for pfile in /tmp/vm-*.pid; do
+    [ -f "$pfile" ] || continue
+    vpid=$(cat "$pfile" 2>/dev/null || true)
+    fifo="${{pfile%.pid}}.in"
+    if [ -n "$vpid" ] && kill -0 "$vpid" 2>/dev/null && [ -p "$fifo" ]; then
+        (
+            exec 4<>"$fifo"
+            printf '\\002q' >&4
+            exec 4>&-
+        ) 2>/dev/null || true
+    fi
 done
 
 for pfile in /tmp/vm-*.pid; do
@@ -870,7 +1030,83 @@ for param in /sys/module/airlock/parameters/*; do
     [ -r "$param" ] && echo "$(basename "$param")=$(cat "$param")" || true
 done
 
-rmmod airlock && echo "L1_RMMOD_OK" || echo "L1_RMMOD_FAIL"
+reload_all_ok=1
+if rmmod airlock; then
+    echo "L1_RMMOD_STEP cycle=1 ok=1"
+else
+    echo "L1_RMMOD_STEP cycle=1 ok=0"
+    reload_all_ok=0
+fi
+
+rcyc=2
+while [ "$rcyc" -le "{RELOAD_CYCLES}" ]; do
+    if insmod /opt/airlock/airlock.ko; then
+        echo "L1_RELOAD_INSMOD cycle=$rcyc ok=1 taint=$(cat /proc/sys/kernel/tainted)"
+    else
+        echo "L1_RELOAD_INSMOD cycle=$rcyc ok=0"
+        reload_all_ok=0
+        break
+    fi
+    cat > /tmp/vm-reload-smoke.toml <<EOF
+log_file = "/tmp/vmm-reload-smoke.log"
+log_level = "warn"
+kernel = "/opt/airlock/bzImage"
+initramfs = "/opt/airlock/l2-bg.cpio"
+cmd_line = "console=ttyS0 rdinit=/init quiet stress_id=99 stress_mem_mb=32"
+num_cpus = 1
+mem_size = "128M"
+blk = []
+EOF
+    rm -f /tmp/vm-reload-smoke.out /tmp/vm-reload-smoke.in /tmp/vm-reload-smoke.pid
+    mkfifo /tmp/vm-reload-smoke.in
+    (
+        exec 3<>"/tmp/vm-reload-smoke.in"
+        /opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/vm-reload-smoke.toml <&3 > /tmp/vm-reload-smoke.out 2>&1 &
+        spid=$!
+        echo "$spid" > /tmp/vm-reload-smoke.pid
+        wait "$spid"
+    ) &
+    sm_shell=$!
+    sm_wait=0
+    sm_ok=0
+    while [ "$sm_wait" -lt 100 ]; do
+        if grep -q "L2_BG_READY" /tmp/vm-reload-smoke.out 2>/dev/null; then
+            sm_ok=1
+            break
+        fi
+        usleep 100000
+        sm_wait=$((sm_wait + 1))
+    done
+    echo "RELOAD_SMOKE cycle=$rcyc ok=$sm_ok"
+    [ "$sm_ok" -eq 1 ] || reload_all_ok=0
+    if [ -p /tmp/vm-reload-smoke.in ]; then
+        (
+            exec 4<>"/tmp/vm-reload-smoke.in"
+            printf '\\002q' >&4
+            exec 4>&-
+        ) 2>/dev/null || true
+    fi
+    sm_pid=$(cat /tmp/vm-reload-smoke.pid 2>/dev/null || true)
+    w=0
+    while [ -n "$sm_pid" ] && kill -0 "$sm_pid" 2>/dev/null && [ "$w" -lt 40 ]; do
+        usleep 100000
+        w=$((w + 1))
+    done
+    [ -n "$sm_pid" ] && kill -0 "$sm_pid" 2>/dev/null && kill -9 "$sm_pid" 2>/dev/null || true
+    wait "$sm_shell" 2>/dev/null || true
+    for param in /sys/module/airlock/parameters/*; do
+        [ -r "$param" ] && echo "$(basename "$param")=$(cat "$param")" || true
+    done
+    if rmmod airlock; then
+        echo "L1_RMMOD_STEP cycle=$rcyc ok=1"
+    else
+        echo "L1_RMMOD_STEP cycle=$rcyc ok=0"
+        reload_all_ok=0
+        break
+    fi
+    rcyc=$((rcyc + 1))
+done
+[ "$reload_all_ok" -eq 1 ] && echo "L1_RMMOD_OK" || echo "L1_RMMOD_FAIL"
 echo "L1_TAINT_FINAL=$(cat /proc/sys/kernel/tainted)"
 free -m
 echo "=== L1 DMESG SUMMARY ==="
@@ -961,7 +1197,7 @@ CRASH_PATTERNS = [
     ("ATOMIC_SLEEP", re.compile(r"sleeping function called from invalid context|scheduling while atomic")),
     ("SOFT_LOCKUP", re.compile(r"watchdog: BUG: soft lockup|soft lockup - CPU#")),
     ("RCU_STALL", re.compile(r"rcu_.*detected stalls?|rcu_.*kthread starved")),
-    ("HUNG_TASK", re.compile(r"INFO: task .* blocked for more than")),
+    ("HUNG_TASK", re.compile(r"INFO: task .* blocked (?:in I/O wait )?for more than")),
     ("RUST_PANIC", re.compile(r"RUST PANIC in airlock\.ko")),
     ("KERNEL_WARNING", re.compile(r"\bWARNING:\s+CPU:\s|\bWARNING:\s+at\s")),
     ("IOMMU_FAULT", re.compile(r"virtio_iommu.*fault|DMAR:.*FAULT|AMD-Vi:.*Event logged")),
@@ -1072,6 +1308,8 @@ def build_and_write_report(boot_secs_val: float | None, init_ok_val: bool, rc: i
         and rc == 0
         and stats["l1_insmod_ok"]
         and stats["l1_rmmod_ok"]
+        and stats["reload_smoke_fails"] == 0
+        and (not OOM_PROTECT_NET or stats["net_vms_dead"] == 0)
         and (stats["linmem_committed_kib"] in (None, "0"))
         and len(stats["crash_hits"]) == 0
         and len(stats["net_sha_mismatches"]) == 0
@@ -1096,6 +1334,10 @@ def build_and_write_report(boot_secs_val: float | None, init_ok_val: bool, rc: i
             "mem_oversub_ratio": round(total_ram_l2_mib / L1_RAM_MIB, 2),
             "duration_secs": DURATION,
             "churn_cycles": CHURN_CYCLES,
+            "flap_interval_secs": FLAP_INTERVAL,
+            "mid_boot_kill": bool(MID_BOOT_KILL),
+            "oom_protect_net": bool(OOM_PROTECT_NET),
+            "reload_cycles": RELOAD_CYCLES,
         },
         "boot_ready_secs": boot_secs_val,
         "qemu_returncode": rc,
@@ -1107,9 +1349,11 @@ def build_and_write_report(boot_secs_val: float | None, init_ok_val: bool, rc: i
     print("\n=== QEMU AIRLOCK STRESS REPORT ===")
     print(f"Status:            {report['status']}")
     print(f"Topology:          {NET_VMS} net + {CHURN_VMS} churn + {BG_VMS} bg ({total_vcpus_l2} L2 vCPUs on {L1_VCPUS} L1 vCPUs = {report['config']['cpu_oversub_ratio']}x CPU; {total_ram_l2_mib} MiB / {L1_RAM_MIB} MiB = {report['config']['mem_oversub_ratio']}x RAM)")
-    print(f"L1 Kernel/Module:  insmod={stats['l1_insmod_ok']} rmmod={stats['l1_rmmod_ok']} taint={stats['l1_taint_final']} linmem_kib={stats['linmem_committed_kib']}")
+    print(f"L1 Kernel/Module:  insmod={stats['l1_insmod_ok']} rmmod={stats['l1_rmmod_ok']} reload_cycles={stats['reload_cycles_ok']}/{RELOAD_CYCLES} smoke_fails={stats['reload_smoke_fails']} taint={stats['l1_taint_final']} linmem_kib={stats['linmem_committed_kib']}")
     print(f"Networking:        streams_ok={stats['net_stream_ok']} tx_mib={stats['net_bytes_tx_to_guest'] / (1024*1024):.2f} rx_mib={stats['net_bytes_rx_from_guest'] / (1024*1024):.2f} sha_mismatches={len(stats['net_sha_mismatches'])} flaps={stats['flaps_triggered']}")
-    print(f"Churn VMs:         up={stats['churn_up_events']} killed={stats['churn_killed_events']} early_fails={stats['churn_early_fails']}")
+    print(f"Churn VMs:         up={stats['churn_up_events']} killed={stats['churn_killed_events']} dup_bdf_races={stats['dup_bdf_races']} early_fails={stats['churn_early_fails']}")
+    if OOM_PROTECT_NET:
+        print(f"OOM Protection:    net_alive={stats['net_vms_alive']} net_dead={stats['net_vms_dead']} bg_respawns={stats['bg_respawns']}")
     print(f"QEMU VmRSS (MiB):  min={stats['qemu_rss_mib_min']} max={stats['qemu_rss_mib_max']} (balloon samples={len(stats['balloon_samples'])})")
     print(f"Kernel Alerts:     {len(stats['crash_hits'])}")
     print(f"JSON report:       {REPORT_JSON}")
@@ -1120,11 +1364,17 @@ stats = {
     "crash_hits": [],
     "l1_insmod_ok": False,
     "l1_rmmod_ok": False,
+    "reload_cycles_ok": 0,
+    "reload_smoke_fails": 0,
     "l1_taint_final": None,
     "linmem_committed_kib": None,
     "churn_up_events": 0,
     "churn_killed_events": 0,
     "churn_early_fails": 0,
+    "dup_bdf_races": 0,
+    "net_vms_alive": 0,
+    "net_vms_dead": 0,
+    "bg_respawns": 0,
     "net_initial_validation": {},
     "net_http_ok": 0,
     "net_http_err": 0,
@@ -1139,7 +1389,7 @@ stats = {
     "qemu_rss_mib_min": None,
     "qemu_rss_mib_max": None,
 }
-active_flapping = set()
+active_flapping = {}
 active_churn_ports = set()
 
 def serial_reader():
@@ -1181,6 +1431,18 @@ def serial_reader():
                                 active_churn_ports.discard(int(m.group(1)))
                         elif line.startswith("CHURN_VM_EARLY_FAIL"):
                             stats["churn_early_fails"] += 1
+                        elif line.startswith("DUP_BDF_RACE"):
+                            stats["dup_bdf_races"] += 1
+                        elif line.startswith("NET_VM_ALIVE "):
+                            stats["net_vms_alive"] += 1
+                        elif line.startswith("NET_VM_DEAD "):
+                            stats["net_vms_dead"] += 1
+                        elif line.startswith("BG_VM_RESPAWN "):
+                            stats["bg_respawns"] += 1
+                        elif line.startswith("RELOAD_SMOKE ") and "ok=0" in line:
+                            stats["reload_smoke_fails"] += 1
+                        elif line.startswith("L1_RMMOD_STEP ") and "ok=1" in line:
+                            stats["reload_cycles_ok"] += 1
                         elif "L1_RMMOD_OK" in line:
                             stats["l1_rmmod_ok"] = True
                         elif line.startswith("L1_TAINT_FINAL="):
@@ -1382,7 +1644,7 @@ def net_hammer_vm(spec: dict):
             print(f"[SHA256 ERROR] {e}", flush=True)
         except Exception:
             with state_lock:
-                if is_churn or (vid in active_flapping):
+                if is_churn or (active_flapping.get(vid, 0.0) > time.monotonic()):
                     stats["net_stream_err_flap_or_churn"] += 1
                 else:
                     stats["net_stream_err_persistent"] += 1
@@ -1392,29 +1654,43 @@ def net_hammer_vm(spec: dict):
 def flap_loop():
     if not net_specs:
         return
-    # Periodically flap odd persistent net VMs (or vm 0 if only 1 net VM) to stress MSI-X teardown/reprogram
-    targets = [s for s in net_specs if s["id"] % 2 == 1] or [net_specs[0]]
     idx = 0
-    while not stop_threads.is_set():
-        for _ in range(12):
-            if stop_threads.is_set():
+    if FLAP_INTERVAL <= 4:
+        targets = list(net_specs)
+        step_sleep = max(0.25, FLAP_INTERVAL / len(targets))
+        grace = max(2.0, FLAP_INTERVAL / 2.0 + 1.0)
+        while not stop_threads.is_set():
+            s = targets[idx % len(targets)]
+            idx += 1
+            vid = s["id"]
+            with state_lock:
+                active_flapping[vid] = time.monotonic() + grace
+            try:
+                resp = http_get_local(s["http_port"], path="/flap", timeout=2.5)
+                if "FLAP_SCHEDULED" in resp:
+                    with state_lock:
+                        stats["flaps_triggered"] += 1
+            except Exception:
+                pass
+            stop_threads.wait(timeout=step_sleep)
+    else:
+        targets = [s for s in net_specs if s["id"] % 2 == 1] or [net_specs[0]]
+        while not stop_threads.is_set():
+            if stop_threads.wait(timeout=float(FLAP_INTERVAL)):
                 return
-            time.sleep(1.0)
-        s = targets[idx % len(targets)]
-        idx += 1
-        vid = s["id"]
-        with state_lock:
-            active_flapping.add(vid)
-        try:
-            resp = http_get_local(s["http_port"], path="/flap", timeout=2.5)
-            if "FLAP_SCHEDULED" in resp:
-                with state_lock:
-                    stats["flaps_triggered"] += 1
-        except Exception:
-            pass
-        time.sleep(4.0)
-        with state_lock:
-            active_flapping.discard(vid)
+            s = targets[idx % len(targets)]
+            idx += 1
+            vid = s["id"]
+            with state_lock:
+                active_flapping[vid] = time.monotonic() + 4.5
+            try:
+                resp = http_get_local(s["http_port"], path="/flap", timeout=2.5)
+                if "FLAP_SCHEDULED" in resp:
+                    with state_lock:
+                        stats["flaps_triggered"] += 1
+            except Exception:
+                pass
+            stop_threads.wait(timeout=4.0)
 
 
 workers = []
