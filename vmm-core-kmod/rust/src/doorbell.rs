@@ -5,23 +5,17 @@ use alloc::vec::Vec;
 
 use vmm_core::host::{DoorbellSpec, HvError, HvResult, IoSpace};
 
-use crate::kapi::SpinLock;
+use crate::kapi::{KernelSpinLock, LockClass};
 
 pub struct DoorbellTable {
-    entries: SpinLock<Vec<DoorbellSpec>>,
-}
-
-impl Default for DoorbellTable {
-    fn default() -> Self {
-        Self::new()
-    }
+    entries: KernelSpinLock<Vec<DoorbellSpec>>,
 }
 
 impl DoorbellTable {
-    pub const fn new() -> Self {
-        Self {
-            entries: SpinLock::new(Vec::new()),
-        }
+    pub fn new() -> HvResult<Self> {
+        let entries = KernelSpinLock::new(LockClass::DoorbellEntries, Vec::new())
+            .map_err(|_| HvError::NoMemory)?;
+        Ok(Self { entries })
     }
 
     pub fn register(&self, spec: DoorbellSpec) -> HvResult<()> {
@@ -29,16 +23,53 @@ impl DoorbellTable {
         if !matches!(spec.size, 1 | 2 | 4 | 8) {
             return Err(HvError::InvalidParam);
         }
-        let mut entries = self.entries.lock();
-        let pos = entries.partition_point(|e| (e.space, e.addr) < (sp as u32, spec.addr));
-        entries.insert(pos, spec);
-        Ok(())
+        let mut cap = 16usize;
+        loop {
+            let mut new_vec = Vec::new();
+            new_vec
+                .try_reserve_exact(cap)
+                .map_err(|_| HvError::NoMemory)?;
+            let old_vec = {
+                let mut entries = self.entries.lock();
+                let needed = entries.len() + 1;
+                if new_vec.capacity() < needed {
+                    cap = needed;
+                    continue;
+                }
+                new_vec.extend_from_slice(&entries);
+                let pos = new_vec.partition_point(|e| (e.space, e.addr) < (sp as u32, spec.addr));
+                new_vec.insert(pos, spec);
+                core::mem::replace(&mut *entries, new_vec)
+            };
+            drop(old_vec);
+            return Ok(());
+        }
     }
 
     pub fn unregister(&self, space: IoSpace, addr: u64, size: u8) -> HvResult<()> {
-        let mut entries = self.entries.lock();
-        entries.retain(|e| !(e.space == (space as u32) && e.addr == addr && e.size == size));
-        Ok(())
+        let mut cap = 16usize;
+        loop {
+            let mut new_vec = Vec::new();
+            new_vec
+                .try_reserve_exact(cap)
+                .map_err(|_| HvError::NoMemory)?;
+            let old_vec = {
+                let mut entries = self.entries.lock();
+                let needed = entries.len();
+                if new_vec.capacity() < needed {
+                    cap = needed;
+                    continue;
+                }
+                for &e in entries.iter() {
+                    if !(e.space == (space as u32) && e.addr == addr && e.size == size) {
+                        new_vec.push(e);
+                    }
+                }
+                core::mem::replace(&mut *entries, new_vec)
+            };
+            drop(old_vec);
+            return Ok(());
+        }
     }
 
     pub fn match_pio(&self, port: u16, size: u8, val: u64) -> Option<(u32, u16)> {

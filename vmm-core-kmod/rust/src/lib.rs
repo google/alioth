@@ -178,7 +178,9 @@ impl VmInstance {
         })?;
         let hv = Arc::new(hv);
         hv.pci.set_self_hv(&hv);
-        let bridge = Arc::new(LinuxCoreBridge::new(shm_mem, payload, hv.clone()));
+        let bridge = Arc::new(
+            LinuxCoreBridge::new(shm_mem, payload, hv.clone()).map_err(|_| -12)?,
+        );
 
         let (wasm, vcpu_workers) =
             LinuxWasmRuntime::instantiate(cached_cwasm, hv.clone(), bridge.clone()).map_err(
@@ -213,14 +215,17 @@ impl VmInstance {
         for (idx, worker) in vcpu_workers.into_iter().enumerate() {
             let vcpu_id = idx as u32;
             let slot = hv.get_or_create_vcpu(vcpu_id).map_err(|_| -12)?;
-            let runner = Arc::new(VcpuRunner::new(
-                vcpu_id,
-                slot,
-                hv.clone(),
-                bridge.clone(),
-                worker,
-                wasm.clone(),
-            ));
+            let runner = Arc::new(
+                VcpuRunner::new(
+                    vcpu_id,
+                    slot,
+                    hv.clone(),
+                    bridge.clone(),
+                    worker,
+                    wasm.clone(),
+                )
+                .map_err(|_| -12)?,
+            );
             vm.vcpu_runners.push(runner);
         }
 

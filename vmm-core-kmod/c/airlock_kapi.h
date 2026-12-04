@@ -40,6 +40,23 @@ int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **ou
 void airlock_kapi_free_contig_pages(u64 phys, u32 order);
 void *airlock_kapi_phys_to_virt(u64 phys);
 
+/* Real Linux mutex & spinlock primitives with per-class Lockdep keys */
+#define AIRLOCK_LOCK_CLASS_MAX 16
+
+struct airlock_mutex;
+struct airlock_mutex *airlock_kapi_mutex_alloc(u32 lock_class, const char *name);
+u64 airlock_kapi_mutex_lock(struct airlock_mutex *m);
+void airlock_kapi_mutex_unlock(struct airlock_mutex *m, u64 wasm_saved);
+void airlock_kapi_mutex_free(struct airlock_mutex *m);
+
+struct airlock_spinlock;
+struct airlock_spinlock *airlock_kapi_spin_alloc(u32 lock_class, const char *name);
+void airlock_kapi_spin_lock(struct airlock_spinlock *s);
+void airlock_kapi_spin_unlock(struct airlock_spinlock *s);
+u64 airlock_kapi_spin_lock_irqsave(struct airlock_spinlock *s);
+void airlock_kapi_spin_unlock_irqrestore(struct airlock_spinlock *s, u64 flags);
+void airlock_kapi_spin_free(struct airlock_spinlock *s);
+
 /* Waitqueue + nanosecond hrtimer sleep (for blocking guest `HLT`, AP pre-SIPI, and RX worker) */
 struct airlock_wq;
 struct airlock_wq *airlock_kapi_wq_alloc(void);

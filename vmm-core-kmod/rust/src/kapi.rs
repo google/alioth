@@ -5,6 +5,8 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::marker::PhantomData;
+use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -176,6 +178,16 @@ pub struct AirlockWq {
 }
 
 #[repr(C)]
+pub struct AirlockMutex {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+pub struct AirlockSpinlock {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
 pub struct AirlockKthread {
     _opaque: [u8; 0],
 }
@@ -243,6 +255,18 @@ unsafe extern "C" {
     ) -> i32;
     pub fn airlock_kapi_free_contig_pages(phys: u64, order: u32);
     pub fn airlock_kapi_phys_to_virt(phys: u64) -> *mut u8;
+
+    pub fn airlock_kapi_mutex_alloc(lock_class: u32, name: *const u8) -> *mut AirlockMutex;
+    pub fn airlock_kapi_mutex_lock(m: *mut AirlockMutex) -> u64;
+    pub fn airlock_kapi_mutex_unlock(m: *mut AirlockMutex, wasm_saved: u64);
+    pub fn airlock_kapi_mutex_free(m: *mut AirlockMutex);
+
+    pub fn airlock_kapi_spin_alloc(lock_class: u32, name: *const u8) -> *mut AirlockSpinlock;
+    pub fn airlock_kapi_spin_lock(s: *mut AirlockSpinlock);
+    pub fn airlock_kapi_spin_unlock(s: *mut AirlockSpinlock);
+    pub fn airlock_kapi_spin_lock_irqsave(s: *mut AirlockSpinlock) -> u64;
+    pub fn airlock_kapi_spin_unlock_irqrestore(s: *mut AirlockSpinlock, flags: u64);
+    pub fn airlock_kapi_spin_free(s: *mut AirlockSpinlock);
 
     pub fn airlock_kapi_wq_alloc() -> *mut AirlockWq;
     pub fn airlock_kapi_wq_wake(wq: *mut AirlockWq);
@@ -898,58 +922,232 @@ unsafe impl GlobalAlloc for LinuxKernelAllocator {
 static GLOBAL_ALLOCATOR: LinuxKernelAllocator = LinuxKernelAllocator;
 
 // ============================================================================
-// Atomic SpinLock
+// Real Linux Kernel Mutexes & Spinlocks with Per-Class Lockdep Keys
 // ============================================================================
 
-pub struct SpinLock<T> {
-    locked: AtomicUsize,
-    data: UnsafeCell<T>,
+#[repr(u32)]
+#[derive(Clone, Copy)]
+pub enum LockClass {
+    Stage2Inner = 0,
+    HvVcpus = 1,
+    VcpuArch = 2,
+    DoorbellEntries = 3,
+    PciDefaultIommu = 4,
+    PciDomains = 5,
+    PciDevs = 6,
+    IommuDomainState = 7,
+    PciDevIommu = 8,
+    VcpuWasm = 9,
+    RxWorker = 10,
+    CtrlRxQueue = 11,
+    PvEoi = 12,
 }
 
-unsafe impl<T: Send> Send for SpinLock<T> {}
-unsafe impl<T: Send> Sync for SpinLock<T> {}
-
-impl<T> SpinLock<T> {
-    pub const fn new(val: T) -> Self {
-        Self {
-            locked: AtomicUsize::new(0),
-            data: UnsafeCell::new(val),
+impl LockClass {
+    #[inline]
+    const fn c_name(self) -> *const u8 {
+        match self {
+            Self::Stage2Inner => b"airlock:stage2_inner\0".as_ptr(),
+            Self::HvVcpus => b"airlock:hv_vcpus\0".as_ptr(),
+            Self::VcpuArch => b"airlock:vcpu_arch\0".as_ptr(),
+            Self::DoorbellEntries => b"airlock:doorbells\0".as_ptr(),
+            Self::PciDefaultIommu => b"airlock:pci_def_iommu\0".as_ptr(),
+            Self::PciDomains => b"airlock:pci_domains\0".as_ptr(),
+            Self::PciDevs => b"airlock:pci_devs\0".as_ptr(),
+            Self::IommuDomainState => b"airlock:iommu_dom\0".as_ptr(),
+            Self::PciDevIommu => b"airlock:pci_dev_iommu\0".as_ptr(),
+            Self::VcpuWasm => b"airlock:vcpu_wasm\0".as_ptr(),
+            Self::RxWorker => b"airlock:rx_worker\0".as_ptr(),
+            Self::CtrlRxQueue => b"airlock:ctrl_rx\0".as_ptr(),
+            Self::PvEoi => b"airlock:pv_eoi\0".as_ptr(),
         }
+    }
+}
+
+macro_rules! impl_lock_guard_deref {
+    ($guard:ident) => {
+        impl<T> Deref for $guard<'_, T> {
+            type Target = T;
+            fn deref(&self) -> &T {
+                unsafe { &*self.lock.data.get() }
+            }
+        }
+
+        impl<T> DerefMut for $guard<'_, T> {
+            fn deref_mut(&mut self) -> &mut T {
+                unsafe { &mut *self.lock.data.get() }
+            }
+        }
+    };
+}
+
+/// Sleepable Linux `struct mutex` wrapper. Automatically suspends active CET IBT
+/// `WasmCallGuard` preemption-disable across lock acquisition so Wasm host imports can sleep.
+/// When nested under `WasmCallGuard`, guards must be dropped in LIFO order.
+pub struct KernelMutex<T> {
+    raw: *mut AirlockMutex,
+    data: ManuallyDrop<UnsafeCell<T>>,
+}
+
+unsafe impl<T: Send> Send for KernelMutex<T> {}
+unsafe impl<T: Send> Sync for KernelMutex<T> {}
+
+impl<T> KernelMutex<T> {
+    pub fn new(class: LockClass, val: T) -> Result<Self, i32> {
+        let raw = unsafe { airlock_kapi_mutex_alloc(class as u32, class.c_name()) };
+        if raw.is_null() {
+            return Err(-12); // -ENOMEM
+        }
+        Ok(Self {
+            raw,
+            data: ManuallyDrop::new(UnsafeCell::new(val)),
+        })
     }
 
     #[inline]
-    pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
+    pub fn lock(&self) -> KernelMutexGuard<'_, T> {
+        let wasm_saved = unsafe { airlock_kapi_mutex_lock(self.raw) };
+        KernelMutexGuard {
+            lock: self,
+            wasm_saved,
+            _not_send: PhantomData,
         }
-        SpinLockGuard { lock: self }
     }
 }
 
-pub struct SpinLockGuard<'a, T> {
-    lock: &'a SpinLock<T>,
-}
-
-impl<T> Deref for SpinLockGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T {
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T> DerefMut for SpinLockGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<T> Drop for SpinLockGuard<'_, T> {
+impl<T> Drop for KernelMutex<T> {
     fn drop(&mut self) {
-        self.lock.locked.store(0, Ordering::Release);
+        unsafe { ManuallyDrop::drop(&mut self.data) };
+        if !self.raw.is_null() {
+            unsafe { airlock_kapi_mutex_free(self.raw) };
+            self.raw = null_mut();
+        }
+    }
+}
+
+pub struct KernelMutexGuard<'a, T> {
+    lock: &'a KernelMutex<T>,
+    wasm_saved: u64,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl_lock_guard_deref!(KernelMutexGuard);
+
+impl<T> Drop for KernelMutexGuard<'_, T> {
+    fn drop(&mut self) {
+        unsafe { airlock_kapi_mutex_unlock(self.lock.raw, self.wasm_saved) };
+    }
+}
+
+/// Non-sleeping Linux `spinlock_t` wrapper for short task-context critical sections
+/// (including `kernel_fpu_begin_mask(0)` / `fpregs_lock()` sessions). Must never allocate/sleep.
+pub struct KernelSpinLock<T> {
+    raw: *mut AirlockSpinlock,
+    data: ManuallyDrop<UnsafeCell<T>>,
+}
+
+unsafe impl<T: Send> Send for KernelSpinLock<T> {}
+unsafe impl<T: Send> Sync for KernelSpinLock<T> {}
+
+impl<T> KernelSpinLock<T> {
+    pub fn new(class: LockClass, val: T) -> Result<Self, i32> {
+        let raw = unsafe { airlock_kapi_spin_alloc(class as u32, class.c_name()) };
+        if raw.is_null() {
+            return Err(-12); // -ENOMEM
+        }
+        Ok(Self {
+            raw,
+            data: ManuallyDrop::new(UnsafeCell::new(val)),
+        })
+    }
+
+    #[inline]
+    pub fn lock(&self) -> KernelSpinLockGuard<'_, T> {
+        unsafe { airlock_kapi_spin_lock(self.raw) };
+        KernelSpinLockGuard {
+            lock: self,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for KernelSpinLock<T> {
+    fn drop(&mut self) {
+        unsafe { ManuallyDrop::drop(&mut self.data) };
+        if !self.raw.is_null() {
+            unsafe { airlock_kapi_spin_free(self.raw) };
+            self.raw = null_mut();
+        }
+    }
+}
+
+pub struct KernelSpinLockGuard<'a, T> {
+    lock: &'a KernelSpinLock<T>,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl_lock_guard_deref!(KernelSpinLockGuard);
+
+impl<T> Drop for KernelSpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        unsafe { airlock_kapi_spin_unlock(self.lock.raw) };
+    }
+}
+
+/// IRQ-safe `spin_lock_irqsave` wrapper for locks shared between task context and
+/// waitqueue/eventfd wakeup callbacks (`eventfd_signal`).
+pub struct KernelIrqSpinLock<T> {
+    raw: *mut AirlockSpinlock,
+    data: ManuallyDrop<UnsafeCell<T>>,
+}
+
+unsafe impl<T: Send> Send for KernelIrqSpinLock<T> {}
+unsafe impl<T: Send> Sync for KernelIrqSpinLock<T> {}
+
+impl<T> KernelIrqSpinLock<T> {
+    pub fn new(class: LockClass, val: T) -> Result<Self, i32> {
+        let raw = unsafe { airlock_kapi_spin_alloc(class as u32, class.c_name()) };
+        if raw.is_null() {
+            return Err(-12); // -ENOMEM
+        }
+        Ok(Self {
+            raw,
+            data: ManuallyDrop::new(UnsafeCell::new(val)),
+        })
+    }
+
+    #[inline]
+    pub fn lock(&self) -> KernelIrqSpinLockGuard<'_, T> {
+        let flags = unsafe { airlock_kapi_spin_lock_irqsave(self.raw) };
+        KernelIrqSpinLockGuard {
+            lock: self,
+            flags,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for KernelIrqSpinLock<T> {
+    fn drop(&mut self) {
+        unsafe { ManuallyDrop::drop(&mut self.data) };
+        if !self.raw.is_null() {
+            unsafe { airlock_kapi_spin_free(self.raw) };
+            self.raw = null_mut();
+        }
+    }
+}
+
+pub struct KernelIrqSpinLockGuard<'a, T> {
+    lock: &'a KernelIrqSpinLock<T>,
+    flags: u64,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl_lock_guard_deref!(KernelIrqSpinLockGuard);
+
+impl<T> Drop for KernelIrqSpinLockGuard<'_, T> {
+    fn drop(&mut self) {
+        unsafe { airlock_kapi_spin_unlock_irqrestore(self.lock.raw, self.flags) };
     }
 }
 

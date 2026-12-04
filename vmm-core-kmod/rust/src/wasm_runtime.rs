@@ -28,7 +28,7 @@ use crate::kapi::{
     airlock_kapi_exec_alloc_from_user, airlock_kapi_exec_free, airlock_kapi_exec_set_rx,
     airlock_kapi_linmem_alloc, airlock_kapi_linmem_free, airlock_kapi_linmem_grow, copy_from_user,
     inc_cwasm_cache, AirlockExecBuf, AirlockFileId, AirlockLinmem, CwasmCacheGuard, KernelFile,
-    SpinLock, WasmCallGuard, PAGE_SIZE_4K,
+    KernelMutex, LockClass, WasmCallGuard, PAGE_SIZE_4K,
 };
 
 // ============================================================================
@@ -620,7 +620,7 @@ pub struct RxWasmWorker<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
 /// Per-VM Wasmtime linear memory and bridge-RX worker, holding an `Arc` to [`CachedCwasm`].
 /// Field drop order is load-bearing: `rx_worker` (`Store` + `Instance`) drops BEFORE `cached`.
 pub struct LinuxWasmRuntime<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
-    pub rx_worker: SpinLock<RxWasmWorker<H, B>>,
+    pub rx_worker: KernelMutex<RxWasmWorker<H, B>>,
     pub shared_memory: SharedMemory,
     pub num_cpus: u32,
     pub cached: Arc<CachedCwasm>,
@@ -867,12 +867,18 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
 
         drop(init_store);
 
-        let rt = Arc::new(Self {
-            rx_worker: SpinLock::new(RxWasmWorker {
+        let rx_worker = KernelMutex::new(
+            LockClass::RxWorker,
+            RxWasmWorker {
                 store: rx_store,
                 _instance: rx_instance,
                 on_bridge_rx,
-            }),
+            },
+        )
+        .map_err(|_| "failed allocating rx_worker mutex".to_string())?;
+
+        let rt = Arc::new(Self {
+            rx_worker,
             shared_memory,
             num_cpus,
             cached,

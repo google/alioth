@@ -4,8 +4,10 @@
 pub mod svm;
 pub mod vmx;
 
+use alloc::vec::Vec;
+
 use vmm_core::host::abi::VcpuCommPage;
-use vmm_core::host::{HvError, HvResult, RegEntry, VcpuConfig};
+use vmm_core::host::{HvArchFeature, HvError, HvResult, RegEntry};
 
 use crate::lapic::VcpuLapic;
 use crate::stage2::{Stage2Format, Stage2Mmu};
@@ -77,10 +79,10 @@ impl ArchVcpu {
         }
     }
 
-    pub fn configure_vcpu(&mut self, cfg: &VcpuConfig<'_>) -> HvResult<()> {
+    pub fn configure_vcpu(&mut self, cpuids: &mut Vec<HvArchFeature>) -> HvResult<()> {
         match self {
-            Self::Svm(v) => v.configure_vcpu(cfg),
-            Self::Vmx(v) => v.configure_vcpu(cfg),
+            Self::Svm(v) => v.configure_vcpu(cpuids),
+            Self::Vmx(v) => v.configure_vcpu(cpuids),
         }
     }
 

@@ -28,6 +28,7 @@
 #include <linux/iversion.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/lockdep.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mmap_lock.h>
@@ -46,6 +47,7 @@
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
@@ -1624,6 +1626,110 @@ static void airlock_wasm_sleep_end(u64 saved)
 #else
     (void)saved;
 #endif
+}
+
+/* =========================================================================
+ * Real Linux Mutexes & Spinlocks with Per-Class Lockdep Keys
+ * ========================================================================= */
+
+#ifdef CONFIG_LOCKDEP
+static struct lock_class_key airlock_lock_keys[AIRLOCK_LOCK_CLASS_MAX];
+#endif
+
+struct airlock_mutex {
+    struct mutex m;
+};
+
+struct airlock_mutex *airlock_kapi_mutex_alloc(u32 lock_class, const char *name)
+{
+    struct airlock_mutex *m;
+
+    if (lock_class >= AIRLOCK_LOCK_CLASS_MAX)
+        return NULL;
+    m = kzalloc(sizeof(*m), GFP_KERNEL);
+    if (!m)
+        return NULL;
+    mutex_init(&m->m);
+#ifdef CONFIG_LOCKDEP
+    if (name)
+        lockdep_set_class_and_name(&m->m, &airlock_lock_keys[lock_class], name);
+#else
+    (void)name;
+#endif
+    return m;
+}
+
+u64 airlock_kapi_mutex_lock(struct airlock_mutex *m)
+{
+    u64 wasm_saved = airlock_wasm_sleep_begin();
+
+    mutex_lock(&m->m);
+    return wasm_saved;
+}
+
+void airlock_kapi_mutex_unlock(struct airlock_mutex *m, u64 wasm_saved)
+{
+    mutex_unlock(&m->m);
+    airlock_wasm_sleep_end(wasm_saved);
+}
+
+void airlock_kapi_mutex_free(struct airlock_mutex *m)
+{
+    if (m) {
+        mutex_destroy(&m->m);
+        kfree(m);
+    }
+}
+
+struct airlock_spinlock {
+    spinlock_t s;
+};
+
+struct airlock_spinlock *airlock_kapi_spin_alloc(u32 lock_class, const char *name)
+{
+    struct airlock_spinlock *s;
+
+    if (lock_class >= AIRLOCK_LOCK_CLASS_MAX)
+        return NULL;
+    s = kzalloc(sizeof(*s), GFP_KERNEL);
+    if (!s)
+        return NULL;
+    spin_lock_init(&s->s);
+#ifdef CONFIG_LOCKDEP
+    if (name)
+        lockdep_set_class_and_name(&s->s, &airlock_lock_keys[lock_class], name);
+#else
+    (void)name;
+#endif
+    return s;
+}
+
+void airlock_kapi_spin_lock(struct airlock_spinlock *s)
+{
+    spin_lock(&s->s);
+}
+
+void airlock_kapi_spin_unlock(struct airlock_spinlock *s)
+{
+    spin_unlock(&s->s);
+}
+
+u64 airlock_kapi_spin_lock_irqsave(struct airlock_spinlock *s)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&s->s, flags);
+    return (u64)flags;
+}
+
+void airlock_kapi_spin_unlock_irqrestore(struct airlock_spinlock *s, u64 flags)
+{
+    spin_unlock_irqrestore(&s->s, (unsigned long)flags);
+}
+
+void airlock_kapi_spin_free(struct airlock_spinlock *s)
+{
+    kfree(s);
 }
 
 /* =========================================================================

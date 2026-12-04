@@ -13,7 +13,7 @@ use vmm_core::host::abi::{
 };
 use vmm_core::host::{
     DtReg, DtRegVal, HvArchFeature, HvError, HvResult, Reg, RegEntry, RegId, RegVal, SReg, SegReg,
-    SegRegVal, VcpuConfig, VmEntry, VmExit,
+    SegRegVal, VmEntry, VmExit,
 };
 use vmm_core::hw::reg::SegAccess;
 
@@ -519,12 +519,8 @@ impl VmxVcpu {
         ((self.state.cs.ar >> 5) & 0x3) as u8
     }
 
-    pub fn configure_vcpu(&mut self, cfg: &VcpuConfig<'_>) -> HvResult<()> {
-        self.cpuids.clear();
-        self.cpuids
-            .try_reserve_exact(cfg.features.len())
-            .map_err(|_| HvError::NoMemory)?;
-        self.cpuids.extend_from_slice(cfg.features);
+    pub fn configure_vcpu(&mut self, cpuids: &mut Vec<HvArchFeature>) -> HvResult<()> {
+        core::mem::swap(&mut self.cpuids, cpuids);
         Ok(())
     }
 

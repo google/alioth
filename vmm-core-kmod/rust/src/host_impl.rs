@@ -26,7 +26,10 @@ use zerocopy::{AsBytes, FromBytes};
 
 use crate::arch::{ArchSharedTables, ArchVcpu};
 use crate::doorbell::DoorbellTable;
-use crate::kapi::{tsc_khz, EventfdBinding, KernelFile, PinnedUserMem, SpinLock, WaitQueue};
+use crate::kapi::{
+    tsc_khz, EventfdBinding, KernelFile, KernelIrqSpinLock, KernelMutex, KernelSpinLock,
+    LockClass, PinnedUserMem, WaitQueue,
+};
 use crate::lapic::{IpiAction, VcpuLapic};
 use crate::pci_host::PciHostManager;
 use crate::pvclock::PvClockState;
@@ -36,15 +39,17 @@ pub const MAX_VM_VCPUS: usize = 64;
 
 pub struct VcpuSlot {
     pub vcpu_id: u32,
-    pub arch: SpinLock<ArchVcpu>,
+    pub arch: KernelSpinLock<ArchVcpu>,
     pub lapic: VcpuLapic,
 }
 
 impl VcpuSlot {
     pub fn new(vcpu_id: u32, shared: &ArchSharedTables, npt_root_pa: u64) -> HvResult<Self> {
+        let arch = KernelSpinLock::new(LockClass::VcpuArch, ArchVcpu::new(shared, npt_root_pa)?)
+            .map_err(|_| HvError::NoMemory)?;
         Ok(Self {
             vcpu_id,
-            arch: SpinLock::new(ArchVcpu::new(shared, npt_root_pa)?),
+            arch,
             lapic: VcpuLapic::new(vcpu_id)?,
         })
     }
@@ -56,7 +61,7 @@ pub struct LinuxHvCore {
     pub stage2: Stage2Mmu,
     pub doorbells: DoorbellTable,
     pub pvclock: PvClockState,
-    pub vcpus: SpinLock<Vec<Arc<VcpuSlot>>>,
+    pub vcpus: KernelMutex<Vec<Arc<VcpuSlot>>>,
     vcpu_ptrs: Box<[AtomicUsize; MAX_VM_VCPUS]>,
     vcpu_count: AtomicU32,
     pub c2i_efd: EventfdBinding,
@@ -79,18 +84,22 @@ impl LinuxHvCore {
     ) -> HvResult<Self> {
         let arch_tables = ArchSharedTables::new()?;
         let stage2 = Stage2Mmu::new(shared_ram, shm_ptr, arch_tables.stage2_format())?;
+        let pci = PciHostManager::new()?;
+        let doorbells = DoorbellTable::new()?;
+        let vcpus =
+            KernelMutex::new(LockClass::HvVcpus, Vec::new()).map_err(|_| HvError::NoMemory)?;
         let vcpu_ptrs: Box<[AtomicUsize; MAX_VM_VCPUS]> = (0..MAX_VM_VCPUS)
             .map(|_| AtomicUsize::new(0))
             .collect::<Vec<_>>()
             .try_into()
             .unwrap();
         Ok(Self {
-            pci: PciHostManager::new(),
+            pci,
             arch_tables,
             stage2,
-            doorbells: DoorbellTable::new(),
+            doorbells,
             pvclock: PvClockState::new(),
-            vcpus: SpinLock::new(Vec::new()),
+            vcpus,
             vcpu_ptrs,
             vcpu_count: AtomicU32::new(0),
             c2i_efd,
@@ -126,11 +135,11 @@ impl LinuxHvCore {
         self.vcpus.lock().get(id as usize).cloned()
     }
 
+    /// Lock-free cross-vCPU IPI delivery over `vcpu_count`/`vcpu_ptrs` (append-only until `Drop`).
     pub fn dispatch_ipi(&self, sender_id: u32, action: IpiAction) {
         if matches!(action, IpiAction::None) {
             return;
         }
-        let vcpus = self.vcpus.lock();
         let targets = |target_id: u32, dest: u32, shorthand: u8| -> bool {
             match shorthand {
                 0b00 => dest == 0xffff_ffff || dest == target_id,
@@ -141,32 +150,34 @@ impl LinuxHvCore {
             }
         };
 
-        match action {
-            IpiAction::None => {}
-            IpiAction::Fixed {
-                dest,
-                shorthand,
-                vector,
-            } => {
-                for slot in vcpus.iter() {
+        let count = (self.vcpu_count.load(Ordering::Acquire) as usize).min(MAX_VM_VCPUS);
+        for idx in 0..count {
+            let raw = self.vcpu_ptrs[idx].load(Ordering::Acquire);
+            if raw == 0 {
+                continue;
+            }
+            let slot = unsafe { &*(raw as *const VcpuSlot) };
+            match action {
+                IpiAction::None => {}
+                IpiAction::Fixed {
+                    dest,
+                    shorthand,
+                    vector,
+                } => {
                     if targets(slot.vcpu_id, dest, shorthand) {
                         slot.lapic.set_irr(vector);
                     }
                 }
-            }
-            IpiAction::Init { dest, shorthand } => {
-                for slot in vcpus.iter() {
+                IpiAction::Init { dest, shorthand } => {
                     if targets(slot.vcpu_id, dest, shorthand) {
                         slot.lapic.receive_init();
                     }
                 }
-            }
-            IpiAction::Sipi {
-                dest,
-                shorthand,
-                start_page,
-            } => {
-                for slot in vcpus.iter() {
+                IpiAction::Sipi {
+                    dest,
+                    shorthand,
+                    start_page,
+                } => {
                     if targets(slot.vcpu_id, dest, shorthand) {
                         slot.lapic.receive_sipi(start_page);
                     }
@@ -408,8 +419,17 @@ impl VmmHostCore for LinuxHvCore {
 
     fn vcpu_configure(&self, vcpu: VcpuId, cfg: &VcpuConfig<'_>) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
-        let mut arch = slot.arch.lock();
-        arch.configure_vcpu(cfg)
+        let mut cpuids = Vec::new();
+        cpuids
+            .try_reserve_exact(cfg.features.len())
+            .map_err(|_| HvError::NoMemory)?;
+        cpuids.extend_from_slice(cfg.features);
+        {
+            let mut arch = slot.arch.lock();
+            arch.configure_vcpu(&mut cpuids)?;
+        }
+        drop(cpuids);
+        Ok(())
     }
 
     fn vcpu_get_regs(&self, vcpu: VcpuId, regs: &mut [RegEntry]) -> HvResult<()> {
@@ -601,18 +621,24 @@ pub enum PayloadBacking {
 pub struct LinuxCoreBridge {
     shm_mem: PinnedUserMem,
     payload: PayloadBacking,
-    ctrl_rx: SpinLock<VecDeque<IoToCoreEntry>>,
+    ctrl_rx: KernelIrqSpinLock<VecDeque<IoToCoreEntry>>,
     hv: Arc<LinuxHvCore>,
 }
 
 impl LinuxCoreBridge {
-    pub fn new(shm_mem: PinnedUserMem, payload: PayloadBacking, hv: Arc<LinuxHvCore>) -> Self {
-        Self {
+    pub fn new(
+        shm_mem: PinnedUserMem,
+        payload: PayloadBacking,
+        hv: Arc<LinuxHvCore>,
+    ) -> HvResult<Self> {
+        let ctrl_rx = KernelIrqSpinLock::new(LockClass::CtrlRxQueue, VecDeque::with_capacity(64))
+            .map_err(|_| HvError::NoMemory)?;
+        Ok(Self {
             shm_mem,
             payload,
-            ctrl_rx: SpinLock::new(VecDeque::new()),
+            ctrl_rx,
             hv,
-        }
+        })
     }
 
     #[inline]

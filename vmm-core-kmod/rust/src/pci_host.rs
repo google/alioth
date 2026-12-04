@@ -19,7 +19,7 @@ use crate::kapi::{
     airlock_kapi_iommu_unmap, airlock_kapi_pci_bar_io, airlock_kapi_pci_close,
     airlock_kapi_pci_configure_msix, airlock_kapi_pci_open, airlock_kapi_pci_read_config,
     airlock_kapi_pci_reset, airlock_kapi_pci_set_iommu, airlock_kapi_pci_write_config,
-    AirlockIommuCtx, AirlockKapiBarDesc, AirlockPciDev, SpinLock,
+    AirlockIommuCtx, AirlockKapiBarDesc, AirlockPciDev, KernelMutex, LockClass,
 };
 use crate::stage2::{Stage2IommuOps, Stage2Mmu};
 
@@ -93,14 +93,14 @@ struct IommuDomainState {
 
 struct IommuDomainSlot {
     flags: IommuDomainFlags,
-    state: SpinLock<IommuDomainState>,
+    state: KernelMutex<IommuDomainState>,
 }
 
 struct RawPciDevHandle {
     raw: *mut AirlockPciDev,
     bdf: u16,
     // Kept alive until after `airlock_kapi_pci_close` detaches the group from `domain`.
-    iommu: SpinLock<Arc<LinuxIommuDomain>>,
+    iommu: KernelMutex<Arc<LinuxIommuDomain>>,
 }
 
 unsafe impl Send for RawPciDevHandle {}
@@ -122,29 +122,26 @@ struct AttachedPciEntry {
 
 pub struct PciHostManager {
     self_hv: AtomicUsize,
-    default_stage2_iommu: SpinLock<Option<Arc<LinuxIommuDomain>>>,
-    domains: SpinLock<Vec<Option<Arc<IommuDomainSlot>>>>,
-    devs: SpinLock<Vec<Option<AttachedPciEntry>>>,
-}
-
-impl Default for PciHostManager {
-    fn default() -> Self {
-        Self::new()
-    }
+    default_stage2_iommu: KernelMutex<Option<Arc<LinuxIommuDomain>>>,
+    domains: KernelMutex<Vec<Option<Arc<IommuDomainSlot>>>>,
+    devs: KernelMutex<Vec<Option<AttachedPciEntry>>>,
 }
 
 impl PciHostManager {
-    pub fn new() -> Self {
+    pub fn new() -> HvResult<Self> {
         let mut dom_slots = Vec::with_capacity(MAX_IOMMU_DOMAINS);
         dom_slots.resize_with(MAX_IOMMU_DOMAINS, || None);
         let mut dev_slots = Vec::with_capacity(MAX_PASSTHROUGH_DEVS);
         dev_slots.resize_with(MAX_PASSTHROUGH_DEVS, || None);
-        Self {
+        Ok(Self {
             self_hv: AtomicUsize::new(0),
-            default_stage2_iommu: SpinLock::new(None),
-            domains: SpinLock::new(dom_slots),
-            devs: SpinLock::new(dev_slots),
-        }
+            default_stage2_iommu: KernelMutex::new(LockClass::PciDefaultIommu, None)
+                .map_err(|_| HvError::NoMemory)?,
+            domains: KernelMutex::new(LockClass::PciDomains, dom_slots)
+                .map_err(|_| HvError::NoMemory)?,
+            devs: KernelMutex::new(LockClass::PciDevs, dev_slots)
+                .map_err(|_| HvError::NoMemory)?,
+        })
     }
 
     pub fn set_self_hv(&self, hv: &LinuxHvCore) {
@@ -156,17 +153,22 @@ impl PciHostManager {
         if flags.contains(IommuDomainFlags::NESTED_STAGE1) {
             return Err(HvError::Unsupported);
         }
+        let slot = Arc::new(IommuDomainSlot {
+            flags,
+            state: KernelMutex::new(
+                LockClass::IommuDomainState,
+                IommuDomainState {
+                    hw_dom: None,
+                    mappings: Vec::new(),
+                },
+            )
+            .map_err(|_| HvError::NoMemory)?,
+        });
         let mut doms = self.domains.lock();
         let Some(id) = doms.iter().position(Option::is_none) else {
             return Err(HvError::NoMemory);
         };
-        doms[id] = Some(Arc::new(IommuDomainSlot {
-            flags,
-            state: SpinLock::new(IommuDomainState {
-                hw_dom: None,
-                mappings: Vec::new(),
-            }),
-        }));
+        doms[id] = Some(slot);
         Ok(id as IommuDomainId)
     }
 
@@ -372,10 +374,12 @@ impl PciHostManager {
             return Err(errno_to_hv(rc));
         }
 
+        let iommu = KernelMutex::new(LockClass::PciDevIommu, hw_dom)
+            .map_err(|_| HvError::NoMemory)?;
         let handle = Arc::new(RawPciDevHandle {
             raw: raw_dev,
             bdf: host_bdf,
-            iommu: SpinLock::new(hw_dom),
+            iommu,
         });
 
         let mut bars = [PciBarInfo::default(); 6];

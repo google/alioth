@@ -11,14 +11,14 @@ use vmm_core::host::abi::{
     VmExitAbi, CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY, IO_MSG_REQUEST_SHUTDOWN,
     IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ, IRQ_KIND_CONFIG, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
 };
-use vmm_core::host::{HvError, MpState, VmAction, VmEntry, VmExit};
+use vmm_core::host::{HvError, HvResult, MpState, VmAction, VmEntry, VmExit};
 
 use crate::arch::FastExit;
 use crate::host_impl::{LinuxCoreBridge, LinuxHvCore, VcpuSlot};
 use crate::kapi::{
     airlock_kapi_cond_resched, airlock_kapi_guest_fpu_load, airlock_kapi_guest_fpu_put,
-    airlock_kapi_kthread_should_stop, airlock_kapi_need_resched, SpinLock, WaitQueue,
-    WasmCallGuard,
+    airlock_kapi_kthread_should_stop, airlock_kapi_need_resched, KernelMutex, LockClass,
+    WaitQueue, WasmCallGuard,
 };
 use crate::kerr;
 use crate::lapic::IpiAction;
@@ -72,6 +72,11 @@ impl GuestFpuSession {
     }
 
     #[inline]
+    fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    #[inline]
     fn put(&mut self) {
         if !self.loaded {
             return;
@@ -100,7 +105,7 @@ pub struct VcpuRunner {
     slot: Arc<VcpuSlot>,
     hv: Arc<LinuxHvCore>,
     bridge: Arc<LinuxCoreBridge>,
-    vcpu_wasm: SpinLock<VcpuWasmWorker<LinuxHvCore, LinuxCoreBridge>>,
+    vcpu_wasm: KernelMutex<VcpuWasmWorker<LinuxHvCore, LinuxCoreBridge>>,
     wasm: Arc<LinuxWasmRuntime<LinuxHvCore, LinuxCoreBridge>>,
 }
 
@@ -112,15 +117,17 @@ impl VcpuRunner {
         bridge: Arc<LinuxCoreBridge>,
         vcpu_wasm: VcpuWasmWorker<LinuxHvCore, LinuxCoreBridge>,
         wasm: Arc<LinuxWasmRuntime<LinuxHvCore, LinuxCoreBridge>>,
-    ) -> Self {
-        Self {
+    ) -> HvResult<Self> {
+        let vcpu_wasm = KernelMutex::new(LockClass::VcpuWasm, vcpu_wasm)
+            .map_err(|_| HvError::NoMemory)?;
+        Ok(Self {
             vcpu_id,
             slot,
             hv,
             bridge,
-            vcpu_wasm: SpinLock::new(vcpu_wasm),
+            vcpu_wasm,
             wasm,
-        }
+        })
     }
 
     fn terminate_vm(&self) {
@@ -244,6 +251,11 @@ impl VcpuRunner {
                 }
             }
 
+            if self.slot.lapic.needs_pv_eoi_refresh(&self.hv.stage2) {
+                fpu.put();
+                self.slot.lapic.refresh_pv_eoi_cache(&self.hv.stage2);
+            }
+
             fpu.ensure_loaded(&self.slot);
 
             let comm = unsafe {
@@ -267,11 +279,7 @@ impl VcpuRunner {
             };
 
             match fast_exit {
-                FastExit::HostIntr => {
-                    if unsafe { airlock_kapi_need_resched() } {
-                        fpu.put();
-                    }
-                }
+                FastExit::HostIntr => {}
                 FastExit::Cpuid | FastExit::EmulateHandled => {}
                 FastExit::ReloadGuestFpu => {
                     fpu.put();
@@ -456,6 +464,11 @@ impl VcpuRunner {
                         }
                     }
                 }
+            }
+
+            if fpu.is_loaded() && unsafe { airlock_kapi_need_resched() } {
+                fpu.put();
+                unsafe { airlock_kapi_cond_resched() };
             }
         }
     }

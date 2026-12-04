@@ -11,7 +11,7 @@ use vmm_core::host::{GpaMapFlags, HvError, HvResult, IommuProt, MemAllocFlags, M
 
 use crate::kapi::{
     airlock_kapi_alloc_contig_pages, airlock_kapi_free_contig_pages, airlock_kapi_phys_to_virt,
-    PinnedUserMem, SpinLock, PAGE_SIZE_4K,
+    KernelMutex, LockClass, PinnedUserMem, PAGE_SIZE_4K,
 };
 
 const MAX_MEM_OBJS: usize = 64;
@@ -248,9 +248,9 @@ enum Map2mResult {
 pub struct Stage2Mmu {
     format: Stage2Format,
     allow_2m: bool,
-    eptp_attrs: u64,
+    root_phys: u64,
     shared_ram: PinnedUserMem,
-    inner: SpinLock<Stage2Inner>,
+    inner: KernelMutex<Stage2Inner>,
     tlb_gen: AtomicU64,
     shm_ptr: usize,
 }
@@ -285,16 +285,23 @@ impl Stage2Mmu {
                 (0, has_2m, mt | pwl_4)
             }
         };
+        let root_phys = match format {
+            Stage2Format::Npt => {
+                if l5_phys != 0 {
+                    l5_phys
+                } else {
+                    l4_phys
+                }
+            }
+            Stage2Format::Ept => (l4_phys & ADDR_MASK) | eptp_attrs,
+        };
         let mut objs = Vec::with_capacity(MAX_MEM_OBJS);
         objs.resize_with(MAX_MEM_OBJS, || None);
         let mut slots = Vec::with_capacity(MAX_RAM_SLOTS);
         slots.resize_with(MAX_RAM_SLOTS, || None);
-        Ok(Self {
-            format,
-            allow_2m,
-            eptp_attrs,
-            shared_ram,
-            inner: SpinLock::new(Stage2Inner {
+        let inner = match KernelMutex::new(
+            LockClass::Stage2Inner,
+            Stage2Inner {
                 l5_phys,
                 l4_phys,
                 free_shared: Vec::new(),
@@ -302,24 +309,31 @@ impl Stage2Mmu {
                 objs,
                 slots,
                 iommu_ops: None,
-            }),
+            },
+        ) {
+            Ok(m) => m,
+            Err(_) => {
+                if l5_phys != 0 {
+                    unsafe { airlock_kapi_free_contig_pages(l5_phys, 0) };
+                }
+                unsafe { airlock_kapi_free_contig_pages(l4_phys, 0) };
+                return Err(HvError::NoMemory);
+            }
+        };
+        Ok(Self {
+            format,
+            allow_2m,
+            root_phys,
+            shared_ram,
+            inner,
             tlb_gen: AtomicU64::new(1),
             shm_ptr,
         })
     }
 
+    #[inline]
     pub fn root_phys(&self) -> u64 {
-        let inner = self.inner.lock();
-        match self.format {
-            Stage2Format::Npt => {
-                if inner.l5_phys != 0 {
-                    inner.l5_phys
-                } else {
-                    inner.l4_phys
-                }
-            }
-            Stage2Format::Ept => (inner.l4_phys & ADDR_MASK) | self.eptp_attrs,
-        }
+        self.root_phys
     }
 
     pub fn tlb_gen(&self) -> u64 {
