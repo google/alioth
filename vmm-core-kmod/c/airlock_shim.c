@@ -2021,6 +2021,7 @@ struct airlock_pinned_mem {
     struct mutex fault_lock;
     struct file *shmem_file;
     pgoff_t shmem_base_pgoff;
+    bool marked_unevictable;
     struct mm_struct *mm;
 };
 
@@ -2131,8 +2132,14 @@ int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
         loff_t req_end = ((loff_t)base_pgoff + (loff_t)nr_pages) << PAGE_SHIFT;
 
         if (i_size_read(file_inode(vma->vm_file)) >= req_end) {
+            struct address_space *mapping = vma->vm_file->f_mapping;
+
             mem->shmem_file = get_file(vma->vm_file);
             mem->shmem_base_pgoff = base_pgoff;
+            if (!mapping_unevictable(mapping)) {
+                mapping_set_unevictable(mapping);
+                mem->marked_unevictable = true;
+            }
             have_shmem = true;
         }
     }
@@ -2469,6 +2476,8 @@ void airlock_kapi_unpin_user_mem(struct airlock_pinned_mem *mem)
                 if ((i & 4095UL) == 4095UL)
                     cond_resched();
             }
+            if (mem->marked_unevictable)
+                mapping_clear_unevictable(mem->shmem_file->f_mapping);
             fput(mem->shmem_file);
         } else {
             for (i = 0; i < mem->nr_pages; i++) {
