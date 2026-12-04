@@ -14,7 +14,7 @@ use vmm_core::host::{GpaMapFlags, HvError, HvResult, IommuProt, MemAllocFlags, M
 
 use crate::kapi::{
     airlock_kapi_alloc_contig_pages, airlock_kapi_free_contig_pages, airlock_kapi_phys_to_virt,
-    KernelMutex, LockClass, PinnedUserMem, PAGE_SIZE_4K,
+    try_vec_none, try_vec_with_capacity, KernelMutex, LockClass, PinnedUserMem, PAGE_SIZE_4K,
 };
 
 const MAX_MEM_OBJS: usize = 64;
@@ -298,10 +298,20 @@ impl Stage2Mmu {
             }
             Stage2Format::Ept => (l4_phys & ADDR_MASK) | eptp_attrs,
         };
-        let mut objs = Vec::with_capacity(MAX_MEM_OBJS);
-        objs.resize_with(MAX_MEM_OBJS, || None);
-        let mut slots = Vec::with_capacity(MAX_RAM_SLOTS);
-        slots.resize_with(MAX_RAM_SLOTS, || None);
+        let free_npt = || {
+            if l5_phys != 0 {
+                unsafe { airlock_kapi_free_contig_pages(l5_phys, 0) };
+            }
+            unsafe { airlock_kapi_free_contig_pages(l4_phys, 0) };
+        };
+        let Ok(objs) = try_vec_none(MAX_MEM_OBJS) else {
+            free_npt();
+            return Err(HvError::NoMemory);
+        };
+        let Ok(slots) = try_vec_none(MAX_RAM_SLOTS) else {
+            free_npt();
+            return Err(HvError::NoMemory);
+        };
         let inner = match KernelMutex::new(
             LockClass::Stage2Inner,
             Stage2Inner {
@@ -316,10 +326,7 @@ impl Stage2Mmu {
         ) {
             Ok(m) => m,
             Err(_) => {
-                if l5_phys != 0 {
-                    unsafe { airlock_kapi_free_contig_pages(l5_phys, 0) };
-                }
-                unsafe { airlock_kapi_free_contig_pages(l4_phys, 0) };
+                free_npt();
                 return Err(HvError::NoMemory);
             }
         };
@@ -447,7 +454,8 @@ impl Stage2Mmu {
             break runs;
         };
 
-        let mut mapped_so_far: Vec<(u64, u64)> = Vec::with_capacity(replay_runs.len());
+        let mut mapped_so_far: Vec<(u64, u64)> =
+            try_vec_with_capacity(replay_runs.len()).map_err(|_| HvError::NoMemory)?;
         for (rgpa, rhpa, rlen, prot) in replay_runs {
             if let Err(e) = ops.map_dma(rgpa, rhpa, rlen, prot) {
                 for (mgpa, msz) in mapped_so_far {
@@ -668,6 +676,12 @@ impl Stage2Mmu {
         if matches!(mem_obj.backing, MemObjBacking::PciBarMmio { .. }) {
             return Ok(());
         }
+        if matches!(mem_obj.backing, MemObjBacking::SharedArena { .. }) {
+            inner
+                .free_shared
+                .try_reserve(1)
+                .map_err(|_| HvError::NoMemory)?;
+        }
         let mem_obj = inner.objs[idx].take().unwrap();
         match mem_obj.backing {
             MemObjBacking::SharedArena {
@@ -684,22 +698,27 @@ impl Stage2Mmu {
                         num_pages,
                     },
                 );
-                let mut merged: Vec<FreePageRange> = Vec::with_capacity(inner.free_shared.len());
-                for r in inner.free_shared.drain(..) {
-                    match merged.last_mut() {
-                        Some(last) if last.start_page + last.num_pages == r.start_page => {
-                            last.num_pages += r.num_pages;
-                        }
-                        _ => merged.push(r),
+                let mut w = 0usize;
+                for r in 0..inner.free_shared.len() {
+                    let cur = inner.free_shared[r];
+                    if w > 0
+                        && inner.free_shared[w - 1].start_page
+                            + inner.free_shared[w - 1].num_pages
+                            == cur.start_page
+                    {
+                        inner.free_shared[w - 1].num_pages += cur.num_pages;
+                    } else {
+                        inner.free_shared[w] = cur;
+                        w += 1;
                     }
                 }
-                if let Some(last) = merged.last() {
+                inner.free_shared.truncate(w);
+                if let Some(last) = inner.free_shared.last() {
                     if last.start_page + last.num_pages == inner.next_shared_page {
                         inner.next_shared_page = last.start_page;
-                        merged.pop();
+                        inner.free_shared.pop();
                     }
                 }
-                inner.free_shared = merged;
             }
             MemObjBacking::KernelOwned { pages } => {
                 for pa in pages {
@@ -1043,7 +1062,12 @@ impl Stage2Mmu {
 
         if let Some((ops, runs)) = pending_iommu {
             let iommu_prot = gpa_flags_to_iommu_prot(flags);
-            let mut mapped_so_far: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+            let Ok(mut mapped_so_far) = try_vec_with_capacity::<(u64, u64)>(runs.len()) else {
+                let mut inner = self.inner.lock();
+                inner.slots[slot_idx] = None;
+                Self::unmap_stage2_range(fmt, inner.l4_phys, gpa, size);
+                return Err(HvError::NoMemory);
+            };
             for (rgpa, rhpa, rlen) in runs {
                 if let Err(e) = ops.map_dma(rgpa, rhpa, rlen, iommu_prot) {
                     for (mgpa, msz) in mapped_so_far {

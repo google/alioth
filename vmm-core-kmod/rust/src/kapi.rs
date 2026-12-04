@@ -2,11 +2,14 @@
 //! Safe `#![no_std] + alloc` wrappers around `airlock_shim.c` (`airlock_kapi_*`),
 //! global kernel heap allocator, logging, spinlocks, waitqueues, kthreads, and Wasmtime TLS/sync.
 
+use alloc::alloc::{alloc, alloc_zeroed};
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
+use core::mem::{size_of, ManuallyDrop};
 use core::ops::{Deref, DerefMut};
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -516,19 +519,76 @@ impl Drop for CwasmCacheGuard {
     }
 }
 
+/// Fixed-capacity stack formatter so `kinfo!`/`kerr!` never allocate heap memory
+/// (including inside OOM/panic handlers and atomic/spinlock contexts).
+pub struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        // SAFETY: `write_str` only copies valid UTF-8 character prefixes of `&str`.
+        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl<const N: usize> Default for StackBuf<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        if avail == 0 {
+            return Ok(());
+        }
+        let mut copy_len = s.len().min(avail);
+        while copy_len > 0 && !s.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
+        self.buf[self.len..self.len + copy_len].copy_from_slice(&s.as_bytes()[..copy_len]);
+        self.len += copy_len;
+        Ok(())
+    }
+}
+
+/// Format kernel log line into a single callee frame so callers (`VmInstance::create`, etc.)
+/// pay zero stack overhead for `kinfo!`/`kerr!` under KASAN stack instrumentation.
+#[inline(never)]
+pub fn log_fmt(is_err: bool, args: core::fmt::Arguments<'_>) {
+    let mut msg = StackBuf::<384>::new();
+    let _ = core::fmt::write(&mut msg, args);
+    if is_err {
+        log_err_str(msg.as_str());
+    } else {
+        log_info_str(msg.as_str());
+    }
+}
+
 #[macro_export]
 macro_rules! kinfo {
     ($($arg:tt)*) => {{
-        let msg = ::alloc::format!($($arg)*);
-        $crate::kapi::log_info_str(&msg);
+        $crate::kapi::log_fmt(false, format_args!($($arg)*));
     }};
 }
 
 #[macro_export]
 macro_rules! kerr {
     ($($arg:tt)*) => {{
-        let msg = ::alloc::format!($($arg)*);
-        $crate::kapi::log_err_str(&msg);
+        $crate::kapi::log_fmt(true, format_args!($($arg)*));
     }};
 }
 
@@ -920,6 +980,62 @@ unsafe impl GlobalAlloc for LinuxKernelAllocator {
 
 #[global_allocator]
 static GLOBAL_ALLOCATOR: LinuxKernelAllocator = LinuxKernelAllocator;
+
+/// Fallibly heap-allocate `val` on `GLOBAL_ALLOCATOR`, returning `Err(())` instead of invoking
+/// `handle_alloc_error` on OOM/`FAILSLAB`.
+#[inline]
+pub fn try_box<T>(val: T) -> Result<Box<T>, ()> {
+    if size_of::<T>() == 0 {
+        return Ok(Box::new(val));
+    }
+    let layout = Layout::new::<T>();
+    let ptr = unsafe { alloc(layout) } as *mut T;
+    if ptr.is_null() {
+        return Err(());
+    }
+    unsafe {
+        core::ptr::write(ptr, val);
+        Ok(Box::from_raw(ptr))
+    }
+}
+
+/// Fallibly allocate zeroed heap memory for `T`, avoiding placing large structs on the Ring-0 stack.
+///
+/// # Safety
+/// An all-zero bit pattern must be a valid representation for `T`.
+#[inline]
+pub unsafe fn try_box_zeroed<T>() -> Result<Box<T>, ()> {
+    if size_of::<T>() == 0 {
+        return Ok(unsafe { Box::from_raw(core::ptr::NonNull::<T>::dangling().as_ptr()) });
+    }
+    let layout = Layout::new::<T>();
+    let ptr = unsafe { alloc_zeroed(layout) } as *mut T;
+    if ptr.is_null() {
+        return Err(());
+    }
+    Ok(unsafe { Box::from_raw(ptr) })
+}
+
+/// Fallibly allocate an empty `Vec<T>` with exact capacity `cap`.
+pub fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, ()> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap).map_err(|_| ())?;
+    Ok(v)
+}
+
+/// Fallibly allocate a `Vec<T>` pre-filled with `count` clones of `val`.
+pub fn try_vec_filled<T: Clone>(val: T, count: usize) -> Result<Vec<T>, ()> {
+    let mut v = try_vec_with_capacity(count)?;
+    v.resize(count, val);
+    Ok(v)
+}
+
+/// Fallibly allocate a `Vec<Option<T>>` pre-filled with `count` `None` entries.
+pub fn try_vec_none<T>(count: usize) -> Result<Vec<Option<T>>, ()> {
+    let mut v = try_vec_with_capacity(count)?;
+    v.resize_with(count, || None);
+    Ok(v)
+}
 
 // ============================================================================
 // Real Linux Kernel Mutexes & Spinlocks with Per-Class Lockdep Keys

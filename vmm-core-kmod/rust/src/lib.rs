@@ -30,9 +30,10 @@ use vmm_core::host::abi::BridgeShm;
 
 use host_impl::{LinuxCoreBridge, LinuxHvCore, PayloadBacking};
 use kapi::{
-    airlock_kapi_kthread_spawn, airlock_kapi_kthread_stop, AirlockCreateVmReq, AirlockKthread,
-    EventfdBinding, KernelFile, PinnedUserMem, WaitQueue, AIRLOCK_CAP_EPT, AIRLOCK_CAP_IOMMU,
-    AIRLOCK_CAP_NPT, AIRLOCK_CAP_SVM, AIRLOCK_CAP_VMX, PAGE_SIZE_4K,
+    airlock_kapi_kthread_spawn, airlock_kapi_kthread_stop, try_box, try_vec_with_capacity,
+    AirlockCreateVmReq, AirlockKthread, EventfdBinding, KernelFile, PinnedUserMem, StackBuf,
+    WaitQueue, AIRLOCK_CAP_EPT, AIRLOCK_CAP_IOMMU, AIRLOCK_CAP_NPT, AIRLOCK_CAP_SVM,
+    AIRLOCK_CAP_VMX, PAGE_SIZE_4K,
 };
 use vcpu_thread::{
     on_i2c_eventfd_wakeup, rx_kthread_main, vcpu_kthread_main, RxRouterCtx, VcpuRunner,
@@ -202,16 +203,19 @@ impl VmInstance {
             rx_pending: AtomicBool::new(false),
         });
 
-        let mut vm = Box::new(Self {
+        let vcpu_kthreads = try_vec_with_capacity(num_cpus as usize).map_err(|_| -12)?;
+        let vcpu_runners = try_vec_with_capacity(num_cpus as usize).map_err(|_| -12)?;
+        let mut vm = try_box(Self {
             i2c_efd: None,
-            vcpu_kthreads: Vec::with_capacity(num_cpus as usize),
+            vcpu_kthreads,
             rx_kthread: null_mut(),
-            vcpu_runners: Vec::with_capacity(num_cpus as usize),
+            vcpu_runners,
             rx_ctx: Some(rx_ctx.clone()),
             wasm: Some(wasm.clone()),
             _bridge: bridge.clone(),
             hv: hv.clone(),
-        });
+        })
+        .map_err(|_| -12)?;
 
         for (idx, worker) in vcpu_workers.into_iter().enumerate() {
             let vcpu_id = idx as u32;
@@ -230,19 +234,21 @@ impl VmInstance {
             vm.vcpu_runners.push(runner);
         }
 
-        let rx_name = format!("airlock-rx/{vm_id}");
+        let mut rx_name = StackBuf::<32>::new();
+        let _ = core::fmt::write(&mut rx_name, format_args!("airlock-rx/{vm_id}"));
+        let rx_str = rx_name.as_str();
         let mut rx_kt = null_mut();
         let rc = unsafe {
             airlock_kapi_kthread_spawn(
                 rx_kthread_main,
                 Arc::as_ptr(&rx_ctx) as *mut c_void,
-                rx_name.as_ptr(),
-                rx_name.len(),
+                rx_str.as_ptr(),
+                rx_str.len(),
                 &mut rx_kt,
             )
         };
         if rc < 0 {
-            kerr!("failed spawning {rx_name}: {rc}");
+            kerr!("failed spawning {rx_str}: {rc}");
             return Err(rc);
         }
         vm.rx_kthread = rx_kt;
@@ -255,19 +261,21 @@ impl VmInstance {
         vm.i2c_efd = Some(i2c_efd);
 
         for (idx, runner) in vm.vcpu_runners.iter().enumerate() {
-            let name = format!("airlock-vcpu/{vm_id}-{idx}");
+            let mut name = StackBuf::<32>::new();
+            let _ = core::fmt::write(&mut name, format_args!("airlock-vcpu/{vm_id}-{idx}"));
+            let name_str = name.as_str();
             let mut kt = null_mut();
             let rc = unsafe {
                 airlock_kapi_kthread_spawn(
                     vcpu_kthread_main,
                     Arc::as_ptr(runner) as *mut c_void,
-                    name.as_ptr(),
-                    name.len(),
+                    name_str.as_ptr(),
+                    name_str.len(),
                     &mut kt,
                 )
             };
             if rc < 0 {
-                kerr!("failed spawning {name}: {rc}");
+                kerr!("failed spawning {name_str}: {rc}");
                 return Err(rc);
             }
             vm.vcpu_kthreads.push(kt);

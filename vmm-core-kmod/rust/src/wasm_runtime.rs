@@ -27,8 +27,9 @@ use crate::kapi::{
     airlock_kapi_exec_alloc_from_file, airlock_kapi_exec_alloc_from_kernel,
     airlock_kapi_exec_alloc_from_user, airlock_kapi_exec_free, airlock_kapi_exec_set_rx,
     airlock_kapi_linmem_alloc, airlock_kapi_linmem_free, airlock_kapi_linmem_grow, copy_from_user,
-    inc_cwasm_cache, AirlockExecBuf, AirlockFileId, AirlockLinmem, CwasmCacheGuard, KernelFile,
-    KernelMutex, LockClass, WasmCallGuard, PAGE_SIZE_4K,
+    inc_cwasm_cache, try_box, try_vec_with_capacity, AirlockExecBuf, AirlockFileId,
+    AirlockLinmem, CwasmCacheGuard, KernelFile, KernelMutex, LockClass, WasmCallGuard,
+    PAGE_SIZE_4K,
 };
 
 // ============================================================================
@@ -126,12 +127,14 @@ unsafe impl MemoryCreator for LinuxMemoryCreator {
             unsafe { airlock_kapi_linmem_free(raw) };
             wasmtime::OutOfMemory::new(aligned_min)
         })?;
-        Ok(Box::new(LinuxLinearMemory {
+        let boxed = try_box(LinuxLinearMemory {
             raw,
             base_ptr,
             byte_len: minimum,
             byte_cap: aligned_cap,
-        }))
+        })
+        .map_err(|_| wasmtime::OutOfMemory::new(size_of::<LinuxLinearMemory>()))?;
+        Ok(boxed)
     }
 }
 
@@ -818,7 +821,8 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             ));
         }
 
-        let mut vcpu_workers = Vec::with_capacity(num_cpus as usize);
+        let mut vcpu_workers = try_vec_with_capacity(num_cpus as usize)
+            .map_err(|_| "failed allocating vcpu_workers vec".to_string())?;
         for vcpu_id in 0..num_cpus {
             let stack_top = (stacks_base + ((vcpu_id as usize) + 1) * stack_size) as u32;
             let mut store = Store::new(

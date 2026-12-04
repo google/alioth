@@ -19,7 +19,8 @@ use crate::kapi::{
     airlock_kapi_iommu_unmap, airlock_kapi_pci_bar_io, airlock_kapi_pci_close,
     airlock_kapi_pci_configure_msix, airlock_kapi_pci_open, airlock_kapi_pci_read_config,
     airlock_kapi_pci_reset, airlock_kapi_pci_set_iommu, airlock_kapi_pci_write_config,
-    AirlockIommuCtx, AirlockKapiBarDesc, AirlockPciDev, KernelMutex, LockClass,
+    try_vec_none, try_vec_with_capacity, AirlockIommuCtx, AirlockKapiBarDesc, AirlockPciDev,
+    KernelMutex, LockClass,
 };
 use crate::stage2::{Stage2IommuOps, Stage2Mmu};
 
@@ -129,10 +130,8 @@ pub struct PciHostManager {
 
 impl PciHostManager {
     pub fn new() -> HvResult<Self> {
-        let mut dom_slots = Vec::with_capacity(MAX_IOMMU_DOMAINS);
-        dom_slots.resize_with(MAX_IOMMU_DOMAINS, || None);
-        let mut dev_slots = Vec::with_capacity(MAX_PASSTHROUGH_DEVS);
-        dev_slots.resize_with(MAX_PASSTHROUGH_DEVS, || None);
+        let dom_slots = try_vec_none(MAX_IOMMU_DOMAINS).map_err(|_| HvError::NoMemory)?;
+        let dev_slots = try_vec_none(MAX_PASSTHROUGH_DEVS).map_err(|_| HvError::NoMemory)?;
         Ok(Self {
             self_hv: AtomicUsize::new(0),
             default_stage2_iommu: KernelMutex::new(LockClass::PciDefaultIommu, None)
@@ -319,7 +318,8 @@ impl PciHostManager {
         if let Some(existing) = st.hw_dom.as_ref() {
             return Ok(existing.clone());
         }
-        let mut replayed: Vec<(u64, u64)> = Vec::with_capacity(st.mappings.len());
+        let mut replayed: Vec<(u64, u64)> =
+            try_vec_with_capacity(st.mappings.len()).map_err(|_| HvError::NoMemory)?;
         for m in &st.mappings {
             let runs = match stage2.collect_gpa_hpa_runs(
                 m.gpa,
@@ -473,31 +473,30 @@ impl PciHostManager {
     }
 
     pub fn teardown_all(&self, stage2: &Stage2Mmu) {
-        let mut taken = Vec::with_capacity(MAX_PASSTHROUGH_DEVS);
+        let mut taken: [Option<AttachedPciEntry>; MAX_PASSTHROUGH_DEVS] =
+            [const { None }; MAX_PASSTHROUGH_DEVS];
         {
             let mut devs = self.devs.lock();
-            for slot in devs.iter_mut() {
-                if let Some(e) = slot.take() {
-                    taken.push(e);
-                }
+            for (dst, slot) in taken.iter_mut().zip(devs.iter_mut()) {
+                *dst = slot.take();
             }
         }
         stage2.clear_iommu_ops();
-        let mut taken_doms = Vec::new();
-        {
-            let mut doms = self.domains.lock();
-            for slot in doms.iter_mut() {
-                if let Some(d) = slot.take() {
-                    taken_doms.push(d);
-                }
-            }
-        }
-        let cached_dom = self.default_stage2_iommu.lock().take();
-        for entry in taken {
+        for entry in taken.into_iter().flatten() {
             Self::cleanup_bar_objs(stage2, &entry.bars);
             drop(entry);
         }
-        drop(taken_doms);
+        loop {
+            let next = {
+                let mut doms = self.domains.lock();
+                doms.iter_mut().find_map(Option::take)
+            };
+            match next {
+                Some(d) => drop(d),
+                None => break,
+            }
+        }
+        let cached_dom = self.default_stage2_iommu.lock().take();
         drop(cached_dom);
     }
 

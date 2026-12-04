@@ -5,7 +5,6 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -28,8 +27,9 @@ use zerocopy::{AsBytes, FromBytes};
 use crate::arch::{ArchSharedTables, ArchVcpu};
 use crate::doorbell::DoorbellTable;
 use crate::kapi::{
-    tsc_khz, EventfdBinding, KernelFile, KernelIrqSpinLock, KernelMutex, KernelSpinLock,
-    LockClass, PinnedUserMem, WaitQueue,
+    try_box, try_box_zeroed, try_vec_filled, try_vec_with_capacity, tsc_khz, EventfdBinding,
+    KernelFile, KernelIrqSpinLock, KernelMutex, KernelSpinLock, LockClass, PinnedUserMem,
+    WaitQueue,
 };
 use crate::lapic::{IpiAction, VcpuLapic};
 use crate::pci_host::PciHostManager;
@@ -63,7 +63,7 @@ pub struct LinuxHvCore {
     pub doorbells: DoorbellTable,
     pub pvclock: PvClockState,
     pub vcpus: KernelMutex<Vec<Arc<VcpuSlot>>>,
-    vcpu_ptrs: Box<[AtomicUsize; MAX_VM_VCPUS]>,
+    vcpu_ptrs: Vec<AtomicUsize>,
     vcpu_count: AtomicU32,
     pub c2i_efd: EventfdBinding,
     pub rx_wq: Arc<WaitQueue>,
@@ -89,11 +89,10 @@ impl LinuxHvCore {
         let doorbells = DoorbellTable::new()?;
         let vcpus =
             KernelMutex::new(LockClass::HvVcpus, Vec::new()).map_err(|_| HvError::NoMemory)?;
-        let vcpu_ptrs: Box<[AtomicUsize; MAX_VM_VCPUS]> = (0..MAX_VM_VCPUS)
-            .map(|_| AtomicUsize::new(0))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
+        let mut vcpu_ptrs = try_vec_with_capacity(MAX_VM_VCPUS).map_err(|_| HvError::NoMemory)?;
+        for _ in 0..MAX_VM_VCPUS {
+            vcpu_ptrs.push(AtomicUsize::new(0));
+        }
         Ok(Self {
             pci,
             arch_tables,
@@ -255,7 +254,7 @@ impl VmmHostCore for LinuxHvCore {
     }
 
     fn arch_caps(&self, out_hdr: &mut HvArchHeader, dst: &mut [HvArchFeature]) -> HvResult<usize> {
-        let mut leaves = Vec::with_capacity(32);
+        let mut leaves = try_vec_with_capacity(32).map_err(|_| HvError::NoMemory)?;
 
         let l0 = core::arch::x86_64::__cpuid(0x0);
         push_cpuid(
@@ -620,7 +619,7 @@ pub enum PayloadBacking {
 }
 
 struct BootSnapshot {
-    boot_info: ShmBootInfo,
+    boot_info: Box<ShmBootInfo>,
     virtio_devs: Vec<ShmVirtioDeviceSpec>,
 }
 
@@ -640,11 +639,18 @@ impl LinuxCoreBridge {
     ) -> HvResult<Self> {
         let shm_ptr = shm_mem.kva() as *const BridgeShm;
         // SAFETY: `shm_mem` pins `BridgeShm` for the lifetime of `LinuxCoreBridge`.
-        // Snapshotting config fields once via volatile reads prevents Ring-3 TOCTOU.
+        // Snapshotting config fields once via volatile reads prevents Ring-3 TOCTOU
+        // while writing directly into heap storage (keeping `ShmBootInfo` off the Ring-0 stack).
         let boot_snapshot = unsafe {
             let ready = (*core::ptr::addr_of!((*shm_ptr).config_ready)).load(Ordering::Acquire);
             if ready != 0 {
-                let boot_info = core::ptr::read_volatile(core::ptr::addr_of!((*shm_ptr).boot_info));
+                let mut boot_info =
+                    try_box_zeroed::<ShmBootInfo>().map_err(|_| HvError::NoMemory)?;
+                let src_bytes = core::ptr::addr_of!((*shm_ptr).boot_info) as *const u8;
+                let dst_bytes = boot_info.as_bytes_mut();
+                for (i, dst_byte) in dst_bytes.iter_mut().enumerate() {
+                    *dst_byte = core::ptr::read_volatile(src_bytes.add(i));
+                }
                 let ndevs = (boot_info.num_virtio_devs as usize).min(MAX_VIRTIO_DEVS);
                 let mut virtio_devs = Vec::new();
                 virtio_devs
@@ -655,16 +661,22 @@ impl LinuxCoreBridge {
                         (*shm_ptr).virtio_devs[i]
                     )));
                 }
-                Some(Box::new(BootSnapshot {
+                let snap = try_box(BootSnapshot {
                     boot_info,
                     virtio_devs,
-                }))
+                })
+                .map_err(|_| HvError::NoMemory)?;
+                Some(snap)
             } else {
                 None
             }
         };
-        let ctrl_rx = KernelIrqSpinLock::new(LockClass::CtrlRxQueue, VecDeque::with_capacity(64))
+        let mut rx_queue = VecDeque::new();
+        rx_queue
+            .try_reserve_exact(64)
             .map_err(|_| HvError::NoMemory)?;
+        let ctrl_rx =
+            KernelIrqSpinLock::new(LockClass::CtrlRxQueue, rx_queue).map_err(|_| HvError::NoMemory)?;
         Ok(Self {
             shm_mem,
             payload,
@@ -693,7 +705,7 @@ impl VmmCoreBridge for LinuxCoreBridge {
         let Some(snap) = &self.boot_snapshot else {
             return Err(HvError::WouldBlock);
         };
-        *out_info = snap.boot_info;
+        *out_info = *snap.boot_info;
         let count = snap.virtio_devs.len().min(out_devs.len());
         out_devs[..count].copy_from_slice(&snap.virtio_devs[..count]);
         Ok(count)
@@ -939,7 +951,10 @@ where
             let ctx = get_ctx(caller.data_mut());
             let mut hdr = HvArchHeader::default();
             let cap = (max_feats as usize).min(256);
-            let mut buf = vec![HvArchFeature::default(); cap];
+            let mut buf = match try_vec_filled(HvArchFeature::default(), cap) {
+                Ok(v) => v,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             let count = match ctx.host.arch_caps(&mut hdr, &mut buf) {
                 Ok(n) => n.min(cap),
                 Err(e) => return e.code(),
@@ -969,7 +984,10 @@ where
             if n > 256 {
                 return HvError::InvalidParam.code();
             }
-            let mut feats = vec![HvArchFeature::default(); n];
+            let mut feats = match try_vec_filled(HvArchFeature::default(), n) {
+                Ok(v) => v,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             if n > 0 {
                 if let Err(e) = read_slice(&ctx.memory, abi.features_ptr, &mut feats) {
                     return e.code();
@@ -994,7 +1012,10 @@ where
             if n > 64 {
                 return HvError::InvalidParam.code();
             }
-            let mut regs = vec![RegEntry::default(); n];
+            let mut regs = match try_vec_filled(RegEntry::default(), n) {
+                Ok(v) => v,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             if let Err(e) = read_slice(&ctx.memory, regs_ptr, &mut regs) {
                 return e.code();
             }
@@ -1014,7 +1035,10 @@ where
             if n > 64 {
                 return HvError::InvalidParam.code();
             }
-            let mut regs = vec![RegEntry::default(); n];
+            let mut regs = match try_vec_filled(RegEntry::default(), n) {
+                Ok(v) => v,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             if let Err(e) = read_slice(&ctx.memory, regs_ptr, &mut regs) {
                 return e.code();
             }
@@ -1425,9 +1449,18 @@ where
               max_devs: u32|
               -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let mut info = Box::new(ShmBootInfo::default());
+            let mut info = match unsafe { try_box_zeroed::<ShmBootInfo>() } {
+                Ok(mut b) => {
+                    b.guest_arch = ARCH_X86_64;
+                    b
+                }
+                Err(_) => return HvError::NoMemory.code(),
+            };
             let cap = (max_devs as usize).min(MAX_VIRTIO_DEVS);
-            let mut devs = vec![ShmVirtioDeviceSpec::default(); cap];
+            let mut devs = match try_vec_filled(ShmVirtioDeviceSpec::default(), cap) {
+                Ok(v) => v,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             let count = match ctx.bridge.boot_info(&mut info, &mut devs) {
                 Ok(n) => n.min(cap),
                 Err(e) => return e.code(),
@@ -1483,7 +1516,10 @@ where
             if n > MAX_QUEUES_PER_DEV {
                 return HvError::InvalidParam.code();
             }
-            let mut queues = vec![ShmVirtioQueueConfig::default(); n];
+            let mut queues = match try_vec_filled(ShmVirtioQueueConfig::default(), n) {
+                Ok(v) => v,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             if let Err(e) = read_slice(&ctx.memory, queues_ptr, &mut queues) {
                 return e.code();
             }
@@ -1496,7 +1532,10 @@ where
         "io_update_irq_route",
         move |mut caller: Caller<'_, T>, dev: u32, routing_ptr: u32| -> i32 {
             let ctx = get_ctx(caller.data_mut());
-            let mut routing = Box::new(ShmDeviceMsixRouting::default());
+            let mut routing = match unsafe { try_box_zeroed::<ShmDeviceMsixRouting>() } {
+                Ok(b) => b,
+                Err(_) => return HvError::NoMemory.code(),
+            };
             if let Err(e) = read_bytes(&ctx.memory, routing_ptr, routing.as_bytes_mut()) {
                 return e.code();
             }
