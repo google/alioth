@@ -396,7 +396,7 @@ static int airlock_kthread_entry(void *arg)
     struct airlock_kthread *kt = (struct airlock_kthread *)arg;
 
     current->timer_slack_ns = 0;
-    kt->fn(kt->opaque);
+    airlock_abi_call_kthread(kt->fn, kt->opaque);
 
     /*
      * Park cleanly if the guest exited autonomously so `kthread_stop()` in
@@ -2635,7 +2635,7 @@ static int airlock_eventfd_wakeup(wait_queue_entry_t *wait, unsigned int mode,
 
         eventfd_ctx_do_read(efd->ctx, &cnt);
         if (efd->cb)
-            efd->cb(efd->opaque);
+            airlock_abi_call_eventfd_cb(efd->cb, efd->opaque);
     }
     return 0;
 }
@@ -2693,7 +2693,7 @@ int airlock_kapi_eventfd_bind(int fd, airlock_eventfd_cb_t cb, void *opaque,
         init_poll_funcptr(&efd->pt, airlock_eventfd_ptable_queue);
         events = vfs_poll(file, &efd->pt);
         if (events & EPOLLIN)
-            cb(opaque);
+            airlock_abi_call_eventfd_cb(cb, opaque);
     }
 
     *out_efd = efd;
@@ -2893,7 +2893,7 @@ static irqreturn_t airlock_msix_isr(int irq, void *opaque)
     spin_unlock_irqrestore(&slot->lock, flags);
 
     if (likely(hv_ptr != 0))
-        airlock_rust_on_msix_irq(hv_ptr, addr, data);
+        airlock_abi_rust_on_msix_irq(hv_ptr, addr, data);
     return IRQ_HANDLED;
 }
 
@@ -3530,7 +3530,7 @@ static int airlock_vm_release(struct inode *inode, struct file *filp)
     (void)inode;
     filp->private_data = NULL;
     if (vm)
-        airlock_rust_vm_destroy(vm);
+        airlock_abi_rust_vm_destroy(vm);
     module_put(THIS_MODULE);
     return 0;
 }
@@ -3552,7 +3552,7 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
         return 0;
     }
     case AIRLOCK_IOC_GET_CAPS: {
-        u32 caps = airlock_rust_get_caps();
+        u32 caps = airlock_abi_rust_get_caps();
 
         if (copy_to_user((void __user *)arg, &caps, sizeof(caps)))
             return -EFAULT;
@@ -3569,7 +3569,7 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
         if (!try_module_get(THIS_MODULE))
             return -ENODEV;
 
-        ret = airlock_rust_vm_create(&req, &vm);
+        ret = airlock_abi_rust_vm_create(&req, &vm);
         if (ret < 0) {
             module_put(THIS_MODULE);
             return ret;
@@ -3577,7 +3577,7 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
 
         vm_fd = anon_inode_getfd("airlock-vm", &airlock_vm_fops, vm, O_RDWR | O_CLOEXEC);
         if (vm_fd < 0) {
-            airlock_rust_vm_destroy(vm);
+            airlock_abi_rust_vm_destroy(vm);
             module_put(THIS_MODULE);
             return vm_fd;
         }
@@ -3633,7 +3633,7 @@ static int __init airlock_mod_init(void)
         airlock_svm_cpuhp_state = ret;
     }
 
-    ret = airlock_rust_init();
+    ret = airlock_abi_rust_init();
     if (ret)
         goto err_unreg_cpuhp;
 
@@ -3645,13 +3645,13 @@ static int __init airlock_mod_init(void)
     if (ret)
         goto err_unreg_reboot;
 
-    pr_info("loaded (/dev/airlock ready, caps=0x%x)\n", airlock_rust_get_caps());
+    pr_info("loaded (/dev/airlock ready, caps=0x%x)\n", airlock_abi_rust_get_caps());
     return 0;
 
 err_unreg_reboot:
     unregister_reboot_notifier(&airlock_reboot_nb);
 err_rust_exit:
-    airlock_rust_exit();
+    airlock_abi_rust_exit();
 err_unreg_cpuhp:
     if (airlock_svm_cpuhp_state >= 0) {
         cpuhp_remove_state(airlock_svm_cpuhp_state);
@@ -3665,7 +3665,7 @@ static void __exit airlock_mod_exit(void)
 {
     misc_deregister(&airlock_miscdev);
     unregister_reboot_notifier(&airlock_reboot_nb);
-    airlock_rust_exit();
+    airlock_abi_rust_exit();
     if (airlock_svm_cpuhp_state >= 0) {
         cpuhp_remove_state(airlock_svm_cpuhp_state);
         airlock_svm_cpuhp_state = -1;

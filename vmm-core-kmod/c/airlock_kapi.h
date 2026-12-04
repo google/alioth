@@ -305,12 +305,22 @@ int airlock_kapi_pci_bar_io(struct airlock_pci_dev *adev, u8 bar_idx, u64 offset
 int airlock_kapi_pci_configure_msix(struct airlock_pci_dev *adev, u16 entry_idx,
                                     bool enabled, u64 guest_addr, u32 guest_data);
 
-/* Rust entrypoints called from `airlock_shim.c` */
+/* Rust entrypoints called exclusively via `c/airlock_abi_bridge.c` */
 int airlock_rust_init(void);
 void airlock_rust_exit(void);
 u32 airlock_rust_get_caps(void);
 int airlock_rust_vm_create(const struct airlock_create_vm *req, void **out_vm);
 void airlock_rust_vm_destroy(void *vm);
 void airlock_rust_on_msix_irq(uintptr_t hv_ptr, u64 guest_addr, u32 guest_data);
+
+/* 16-byte SysV ABI stack-realigning bridge wrappers (`c/airlock_abi_bridge.c`) */
+int airlock_abi_rust_init(void);
+void airlock_abi_rust_exit(void);
+u32 airlock_abi_rust_get_caps(void);
+int airlock_abi_rust_vm_create(const struct airlock_create_vm *req, void **out_vm);
+void airlock_abi_rust_vm_destroy(void *vm);
+void airlock_abi_rust_on_msix_irq(uintptr_t hv_ptr, u64 guest_addr, u32 guest_data);
+void airlock_abi_call_kthread(airlock_kthread_fn_t fn, void *opaque);
+void airlock_abi_call_eventfd_cb(airlock_eventfd_cb_t cb, void *opaque);
 
 #endif /* _AIRLOCK_KAPI_H_ */

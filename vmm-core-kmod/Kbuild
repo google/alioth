@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-m := airlock.o
-airlock-y := c/airlock_shim.o c/svm_enter.o c/vmx_enter.o airlock_rust.o
+airlock-y := c/airlock_shim.o c/airlock_abi_bridge.o c/svm_enter.o c/vmx_enter.o airlock_rust.o
+
+CFLAGS_REMOVE_c/airlock_abi_bridge.o := -mpreferred-stack-boundary=3
+CFLAGS_c/airlock_abi_bridge.o += -mpreferred-stack-boundary=4 -mincoming-stack-boundary=3
 
 quiet_cmd_shipped_rust = SHIPPED $@
       cmd_shipped_rust = cp -f $< $@
