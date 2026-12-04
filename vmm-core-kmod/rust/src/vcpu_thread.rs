@@ -7,9 +7,10 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use vmm_core::host::abi::{
-    spin_lock, spin_unlock, BridgeShm, CoreToIoEntry, ShmMsiEntry, VcpuCommPage, VmEntryAbi,
-    VmExitAbi, CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY, IO_MSG_REQUEST_SHUTDOWN,
-    IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ, IRQ_KIND_CONFIG, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
+    spin_unlock, try_spin_lock, BridgeShm, CoreToIoEntry, ShmMsiEntry, VcpuCommPage, VmEntryAbi,
+    VmExitAbi, BRIDGE_SHM_MAX_LOCK_SPINS, CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY,
+    IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ, IRQ_KIND_CONFIG,
+    MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
 };
 use vmm_core::host::{HvError, HvResult, MpState, VmAction, VmEntry, VmExit};
 
@@ -506,14 +507,24 @@ impl RxRouterCtx {
                         continue;
                     }
                     let msi: ShmMsiEntry = {
-                        let lock = unsafe { &(*shm).msix_lock };
-                        spin_lock(lock);
+                        let lock = unsafe { &*core::ptr::addr_of!((*shm).msix_lock) };
+                        if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                            kerr!(
+                                "vcpu_thread: msix_lock timed out in drain_i2c_ring (dev={}); dropping remaining IRQ events",
+                                dev_idx
+                            );
+                            break;
+                        }
                         let m = unsafe {
-                            let routing = &(*shm).msix_routing[dev_idx];
                             if entry.irq_kind as u32 == IRQ_KIND_CONFIG {
-                                routing.config_msi
+                                core::ptr::read_volatile(core::ptr::addr_of!(
+                                    (*shm).msix_routing[dev_idx].config_msi
+                                ))
                             } else if (entry.queue_index as usize) < MAX_QUEUES_PER_DEV {
-                                routing.queue_msis[entry.queue_index as usize]
+                                core::ptr::read_volatile(core::ptr::addr_of!(
+                                    (*shm).msix_routing[dev_idx].queue_msis
+                                        [entry.queue_index as usize]
+                                ))
                             } else {
                                 ShmMsiEntry::default()
                             }

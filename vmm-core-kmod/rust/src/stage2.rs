@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use vmm_core::host::abi::{spin_lock, spin_unlock, BridgeShm, ShmGuestRamSlot, MAX_RAM_SLOTS};
+use vmm_core::host::abi::{
+    spin_unlock, try_spin_lock, BridgeShm, ShmGuestRamSlot, BRIDGE_SHM_MAX_LOCK_SPINS,
+    MAX_RAM_SLOTS,
+};
 use vmm_core::host::{GpaMapFlags, HvError, HvResult, IommuProt, MemAllocFlags, MemObjId};
 
 use crate::kapi::{
@@ -1057,18 +1060,28 @@ impl Stage2Mmu {
 
         if let Some(shm_offset) = shm_off {
             let shm = self.shm_ptr as *mut BridgeShm;
-            let lock = unsafe { &(*shm).ram_slots_lock };
-            spin_lock(lock);
-            unsafe {
-                (*shm).ram_slots[slot_idx] = ShmGuestRamSlot {
-                    gpa,
-                    size,
-                    shm_offset,
-                    active: 1,
-                    _pad: 0,
-                };
+            let lock = unsafe { &*core::ptr::addr_of!((*shm).ram_slots_lock) };
+            if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                crate::kerr!(
+                    "stage2: ram_slots_lock timed out in gpa_map (slot={}, gpa={:#x})",
+                    slot_idx,
+                    gpa
+                );
+            } else {
+                unsafe {
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!((*shm).ram_slots[slot_idx]),
+                        ShmGuestRamSlot {
+                            gpa,
+                            size,
+                            shm_offset,
+                            active: 1,
+                            _pad: 0,
+                        },
+                    );
+                }
+                spin_unlock(lock);
             }
-            spin_unlock(lock);
         }
 
         self.tlb_gen.fetch_add(1, Ordering::AcqRel);
@@ -1107,12 +1120,21 @@ impl Stage2Mmu {
 
         if mapping.in_shm_slots {
             let shm = self.shm_ptr as *mut BridgeShm;
-            let lock = unsafe { &(*shm).ram_slots_lock };
-            spin_lock(lock);
-            unsafe {
-                (*shm).ram_slots[slot_idx].active = 0;
+            let lock = unsafe { &*core::ptr::addr_of!((*shm).ram_slots_lock) };
+            if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                crate::kerr!(
+                    "stage2: ram_slots_lock timed out in gpa_unmap (slot={})",
+                    slot_idx
+                );
+            } else {
+                unsafe {
+                    core::ptr::write_volatile(
+                        core::ptr::addr_of_mut!((*shm).ram_slots[slot_idx].active),
+                        0,
+                    );
+                }
+                spin_unlock(lock);
             }
-            spin_unlock(lock);
         }
 
         self.tlb_gen.fetch_add(1, Ordering::AcqRel);

@@ -1885,6 +1885,23 @@ pub mod abi {
         pub i2c_entries: [IoToCoreEntry; RING_CAPACITY],
     }
 
+    pub const BRIDGE_SHM_MAX_LOCK_SPINS: u32 = 2_000_000;
+    pub const BRIDGE_SHM_MAX_FULL_SPINS: u32 = 1_000_000;
+
+    #[inline]
+    pub fn try_spin_lock(lock: &AtomicU32, max_spins: u32) -> bool {
+        for _ in 0..max_spins {
+            if lock
+                .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        false
+    }
+
     #[inline]
     pub fn spin_lock(lock: &AtomicU32) {
         while lock
@@ -1907,64 +1924,97 @@ pub mod abi {
         /// Returns `true` if the consumer (`vmm-io-host`) should be woken.
         pub unsafe fn push_core_to_io(shm: *mut BridgeShm, entry: CoreToIoEntry) -> bool {
             let lock = unsafe { &(*shm).c2i_lock };
+            let mut full_spins = 0u32;
             loop {
-                spin_lock(lock);
+                if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                    return false;
+                }
                 let head = unsafe { (*shm).c2i_head.load(Ordering::Relaxed) };
                 let tail = unsafe { (*shm).c2i_tail.load(Ordering::Acquire) };
+                let used = head.wrapping_sub(tail) as usize;
 
-                if entry.msg_type == CORE_MSG_VIRTIO_NOTIFY {
-                    let mut idx = tail;
-                    while idx != head {
-                        let existing =
-                            unsafe { &(*shm).c2i_entries[(idx as usize) & (RING_CAPACITY - 1)] };
-                        if existing.msg_type == CORE_MSG_VIRTIO_NOTIFY
-                            && existing.dev == entry.dev
-                            && existing.aux_u16 == entry.aux_u16
+                if used < RING_CAPACITY {
+                    if entry.msg_type == CORE_MSG_VIRTIO_NOTIFY {
+                        for off in 0..used {
+                            let slot =
+                                (tail.wrapping_add(off as u32) as usize) & (RING_CAPACITY - 1);
+                            let existing = unsafe {
+                                core::ptr::read_volatile(core::ptr::addr_of!(
+                                    (*shm).c2i_entries[slot]
+                                ))
+                            };
+                            if existing.msg_type == CORE_MSG_VIRTIO_NOTIFY
+                                && existing.dev == entry.dev
+                                && existing.aux_u16 == entry.aux_u16
+                            {
+                                spin_unlock(lock);
+                                return false;
+                            }
+                        }
+                    } else if entry.msg_type == CORE_MSG_SERIAL_TX && used > 0 {
+                        let last_slot = (head.wrapping_sub(1) as usize) & (RING_CAPACITY - 1);
+                        let last_type = unsafe {
+                            core::ptr::read_volatile(core::ptr::addr_of!(
+                                (*shm).c2i_entries[last_slot].msg_type
+                            ))
+                        };
+                        let cur_len = unsafe {
+                            core::ptr::read_volatile(core::ptr::addr_of!(
+                                (*shm).c2i_entries[last_slot].aux_u16
+                            ))
+                        } as usize;
+                        let add_len = entry.aux_u16 as usize;
+                        let last_len = entry.data.len();
+                        if last_type == CORE_MSG_SERIAL_TX
+                            && add_len <= last_len
+                            && cur_len <= last_len
+                            && add_len <= last_len - cur_len
                         {
+                            unsafe {
+                                let dst = core::ptr::addr_of_mut!(
+                                    (*shm).c2i_entries[last_slot].data
+                                )
+                                .cast::<u8>()
+                                .add(cur_len);
+                                core::ptr::copy_nonoverlapping(entry.data.as_ptr(), dst, add_len);
+                                core::ptr::write_volatile(
+                                    core::ptr::addr_of_mut!(
+                                        (*shm).c2i_entries[last_slot].aux_u16
+                                    ),
+                                    (cur_len + add_len) as u16,
+                                );
+                            }
                             spin_unlock(lock);
                             return false;
                         }
-                        idx = idx.wrapping_add(1);
                     }
-                } else if entry.msg_type == CORE_MSG_SERIAL_TX && head != tail {
-                    let last_slot = (head.wrapping_sub(1) as usize) & (RING_CAPACITY - 1);
-                    let last = unsafe { &mut (*shm).c2i_entries[last_slot] };
-                    let cur_len = last.aux_u16 as usize;
-                    let add_len = entry.aux_u16 as usize;
-                    if last.msg_type == CORE_MSG_SERIAL_TX && cur_len + add_len <= last.data.len() {
-                        last.data[cur_len..cur_len + add_len]
-                            .copy_from_slice(&entry.data[..add_len]);
-                        last.aux_u16 = (cur_len + add_len) as u16;
-                        spin_unlock(lock);
-                        return false;
-                    }
-                }
 
-                if head.wrapping_sub(tail) as usize >= RING_CAPACITY {
-                    let shutting_down =
-                        unsafe { (*shm).shutdown_requested.load(Ordering::Relaxed) != 0 };
+                    let was_empty = used == 0;
+                    let slot = (head as usize) & (RING_CAPACITY - 1);
+                    unsafe {
+                        (*shm).c2i_entries[slot] = entry;
+                        (*shm).c2i_head.store(head.wrapping_add(1), Ordering::Release);
+                    }
                     spin_unlock(lock);
-                    if shutting_down {
-                        return false;
-                    }
-                    core::hint::spin_loop();
-                    continue;
+                    return was_empty || entry.msg_type != CORE_MSG_VIRTIO_NOTIFY;
                 }
 
-                let was_empty = head == tail;
-                let slot = (head as usize) & (RING_CAPACITY - 1);
-                unsafe {
-                    (*shm).c2i_entries[slot] = entry;
-                    (*shm).c2i_head.store(head.wrapping_add(1), Ordering::Release);
-                }
+                let shutting_down =
+                    unsafe { (*shm).shutdown_requested.load(Ordering::Relaxed) != 0 };
                 spin_unlock(lock);
-                return was_empty || entry.msg_type != CORE_MSG_VIRTIO_NOTIFY;
+                full_spins = full_spins.saturating_add(1);
+                if shutting_down || full_spins >= BRIDGE_SHM_MAX_FULL_SPINS {
+                    return false;
+                }
+                core::hint::spin_loop();
             }
         }
 
         pub unsafe fn pop_core_to_io(shm: *mut BridgeShm) -> Option<CoreToIoEntry> {
             let lock = unsafe { &(*shm).c2i_lock };
-            spin_lock(lock);
+            if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                return None;
+            }
             let head = unsafe { (*shm).c2i_head.load(Ordering::Acquire) };
             let tail = unsafe { (*shm).c2i_tail.load(Ordering::Relaxed) };
             if head == tail {
@@ -1972,7 +2022,8 @@ pub mod abi {
                 return None;
             }
             let slot = (tail as usize) & (RING_CAPACITY - 1);
-            let entry = unsafe { (*shm).c2i_entries[slot] };
+            let entry =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*shm).c2i_entries[slot])) };
             unsafe {
                 (*shm).c2i_tail.store(tail.wrapping_add(1), Ordering::Release);
             }
@@ -1984,15 +2035,20 @@ pub mod abi {
         /// Coalesces duplicate pending `IO_MSG_VIRTIO_IRQ` entries for `(dev, irq_kind, queue_index)`.
         pub unsafe fn push_io_to_core(shm: *mut BridgeShm, entry: IoToCoreEntry) -> bool {
             let lock = unsafe { &(*shm).i2c_lock };
-            spin_lock(lock);
+            if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                return false;
+            }
             let head = unsafe { (*shm).i2c_head.load(Ordering::Relaxed) };
             let tail = unsafe { (*shm).i2c_tail.load(Ordering::Acquire) };
+            let used = head.wrapping_sub(tail) as usize;
+            let pending = used.min(RING_CAPACITY);
 
             if entry.msg_type == IO_MSG_VIRTIO_IRQ {
-                let mut idx = tail;
-                while idx != head {
-                    let existing =
-                        unsafe { &(*shm).i2c_entries[(idx as usize) & (RING_CAPACITY - 1)] };
+                for off in 0..pending {
+                    let slot = (tail.wrapping_add(off as u32) as usize) & (RING_CAPACITY - 1);
+                    let existing = unsafe {
+                        core::ptr::read_volatile(core::ptr::addr_of!((*shm).i2c_entries[slot]))
+                    };
                     if existing.msg_type == IO_MSG_VIRTIO_IRQ
                         && existing.dev == entry.dev
                         && existing.irq_kind == entry.irq_kind
@@ -2001,16 +2057,15 @@ pub mod abi {
                         spin_unlock(lock);
                         return false;
                     }
-                    idx = idx.wrapping_add(1);
                 }
             }
 
-            if head.wrapping_sub(tail) as usize >= RING_CAPACITY {
+            if used >= RING_CAPACITY {
                 spin_unlock(lock);
                 return true;
             }
 
-            let was_empty = head == tail;
+            let was_empty = used == 0;
             let slot = (head as usize) & (RING_CAPACITY - 1);
             unsafe {
                 (*shm).i2c_entries[slot] = entry;
@@ -2022,7 +2077,9 @@ pub mod abi {
 
         pub unsafe fn pop_io_to_core(shm: *mut BridgeShm) -> Option<IoToCoreEntry> {
             let lock = unsafe { &(*shm).i2c_lock };
-            spin_lock(lock);
+            if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                return None;
+            }
             let head = unsafe { (*shm).i2c_head.load(Ordering::Acquire) };
             let tail = unsafe { (*shm).i2c_tail.load(Ordering::Relaxed) };
             if head == tail {
@@ -2030,7 +2087,8 @@ pub mod abi {
                 return None;
             }
             let slot = (tail as usize) & (RING_CAPACITY - 1);
-            let entry = unsafe { (*shm).i2c_entries[slot] };
+            let entry =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*shm).i2c_entries[slot])) };
             unsafe {
                 (*shm).i2c_tail.store(tail.wrapping_add(1), Ordering::Release);
             }
@@ -2533,6 +2591,79 @@ pub mod test {
             assert_eq!(popped_irq.msg_type, IO_MSG_VIRTIO_IRQ);
             assert_eq!(popped_irq.dev, 2);
             assert!(BridgeShm::pop_io_to_core(shm).is_none());
+
+            dealloc(shm as *mut u8, layout);
+        }
+    }
+
+    #[test]
+    fn test_bridge_shm_adversarial_corruption() {
+        use super::abi::{
+            BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_VIRTIO_NOTIFY, CoreToIoEntry,
+            IO_MSG_VIRTIO_IRQ, IRQ_KIND_QUEUE, IoToCoreEntry, RING_CAPACITY, try_spin_lock,
+        };
+
+        let layout = Layout::new::<BridgeShm>();
+        let shm = unsafe { alloc_zeroed(layout) as *mut BridgeShm };
+        assert!(!shm.is_null());
+
+        unsafe {
+            // 1. Bounded `try_spin_lock` and poisoned lock bits return cleanly without hanging.
+            let poisoned = AtomicU32::new(1);
+            assert!(!try_spin_lock(&poisoned, 32));
+
+            (*shm).c2i_lock.store(1, Ordering::Relaxed);
+            let notify_ev = CoreToIoEntry {
+                msg_type: CORE_MSG_VIRTIO_NOTIFY,
+                aux_u16: 1,
+                dev: 3,
+                ..Default::default()
+            };
+            assert!(!BridgeShm::push_core_to_io(shm, notify_ev));
+            assert!(BridgeShm::pop_core_to_io(shm).is_none());
+            (*shm).c2i_lock.store(0, Ordering::Relaxed);
+
+            (*shm).i2c_lock.store(1, Ordering::Relaxed);
+            let irq_ev = IoToCoreEntry {
+                msg_type: IO_MSG_VIRTIO_IRQ,
+                irq_kind: IRQ_KIND_QUEUE as u16,
+                queue_index: 0,
+                dev: 2,
+                ..Default::default()
+            };
+            assert!(!BridgeShm::push_io_to_core(shm, irq_ev));
+            assert!(BridgeShm::pop_io_to_core(shm).is_none());
+            (*shm).i2c_lock.store(0, Ordering::Relaxed);
+
+            // 2. Corrupted head/tail indices (`0x8000_0000` ahead) complete in bounded iterations.
+            (*shm).c2i_head.store(0x8000_0000, Ordering::Relaxed);
+            (*shm).c2i_tail.store(0, Ordering::Relaxed);
+            assert!(!BridgeShm::push_core_to_io(shm, notify_ev));
+
+            (*shm).i2c_head.store(0x8000_0000, Ordering::Relaxed);
+            (*shm).i2c_tail.store(0, Ordering::Relaxed);
+            assert!(BridgeShm::push_io_to_core(shm, irq_ev));
+
+            // 3. Corrupted `last.aux_u16 = 0xffff` on `CORE_MSG_SERIAL_TX` does not panic or OOB.
+            (*shm).c2i_head.store(1, Ordering::Relaxed);
+            (*shm).c2i_tail.store(0, Ordering::Relaxed);
+            (*shm).c2i_entries[0] = CoreToIoEntry {
+                msg_type: CORE_MSG_SERIAL_TX,
+                aux_u16: 0xffff,
+                ..Default::default()
+            };
+            let mut tx = CoreToIoEntry {
+                msg_type: CORE_MSG_SERIAL_TX,
+                aux_u16: 4,
+                ..Default::default()
+            };
+            tx.data[..4].copy_from_slice(b"test");
+            assert!(BridgeShm::push_core_to_io(shm, tx));
+            assert_eq!((*shm).c2i_head.load(Ordering::Relaxed), 2);
+            let second_slot = 1usize & (RING_CAPACITY - 1);
+            let second = core::ptr::read_volatile(core::ptr::addr_of!((*shm).c2i_entries[second_slot]));
+            assert_eq!(second.aux_u16, 4);
+            assert_eq!(&second.data[..4], b"test");
 
             dealloc(shm as *mut u8, layout);
         }

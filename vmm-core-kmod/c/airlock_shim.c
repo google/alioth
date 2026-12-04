@@ -11,6 +11,7 @@
 
 #include <linux/anon_inodes.h>
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/cpufeature.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
@@ -3562,6 +3563,9 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
         struct airlock_create_vm req;
         void *vm = NULL;
         int ret, vm_fd;
+
+        if (!capable(CAP_SYS_ADMIN))
+            return -EPERM;
 
         if (copy_from_user(&req, (const void __user *)arg, sizeof(req)))
             return -EFAULT;

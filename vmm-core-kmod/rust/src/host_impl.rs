@@ -11,9 +11,10 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use vmm_core::host::abi::{
-    spin_lock, spin_unlock, BridgeShm, CoreToIoEntry, IoToCoreEntry, ShmBootInfo,
+    spin_unlock, try_spin_lock, BridgeShm, CoreToIoEntry, IoToCoreEntry, ShmBootInfo,
     ShmDeviceMsixRouting, ShmVirtioDeviceSpec, ShmVirtioQueueConfig, ARCH_X86_64,
-    CORE_MSG_SHUTDOWN, IRQCHIP_MSI_ONLY, MAX_QUEUES_PER_DEV, MAX_VIRTIO_DEVS,
+    BRIDGE_SHM_MAX_LOCK_SPINS, CORE_MSG_SHUTDOWN, IRQCHIP_MSI_ONLY, MAX_QUEUES_PER_DEV,
+    MAX_VIRTIO_DEVS,
 };
 use vmm_core::host::{
     DoorbellSpec, GpaMapFlags, HostCaps, HvArchFeature, HvArchHeader, HvError, HvResult,
@@ -618,9 +619,15 @@ pub enum PayloadBacking {
     },
 }
 
+struct BootSnapshot {
+    boot_info: ShmBootInfo,
+    virtio_devs: Vec<ShmVirtioDeviceSpec>,
+}
+
 pub struct LinuxCoreBridge {
     shm_mem: PinnedUserMem,
     payload: PayloadBacking,
+    boot_snapshot: Option<Box<BootSnapshot>>,
     ctrl_rx: KernelIrqSpinLock<VecDeque<IoToCoreEntry>>,
     hv: Arc<LinuxHvCore>,
 }
@@ -631,11 +638,37 @@ impl LinuxCoreBridge {
         payload: PayloadBacking,
         hv: Arc<LinuxHvCore>,
     ) -> HvResult<Self> {
+        let shm_ptr = shm_mem.kva() as *const BridgeShm;
+        // SAFETY: `shm_mem` pins `BridgeShm` for the lifetime of `LinuxCoreBridge`.
+        // Snapshotting config fields once via volatile reads prevents Ring-3 TOCTOU.
+        let boot_snapshot = unsafe {
+            let ready = (*core::ptr::addr_of!((*shm_ptr).config_ready)).load(Ordering::Acquire);
+            if ready != 0 {
+                let boot_info = core::ptr::read_volatile(core::ptr::addr_of!((*shm_ptr).boot_info));
+                let ndevs = (boot_info.num_virtio_devs as usize).min(MAX_VIRTIO_DEVS);
+                let mut virtio_devs = Vec::new();
+                virtio_devs
+                    .try_reserve_exact(ndevs)
+                    .map_err(|_| HvError::NoMemory)?;
+                for i in 0..ndevs {
+                    virtio_devs.push(core::ptr::read_volatile(core::ptr::addr_of!(
+                        (*shm_ptr).virtio_devs[i]
+                    )));
+                }
+                Some(Box::new(BootSnapshot {
+                    boot_info,
+                    virtio_devs,
+                }))
+            } else {
+                None
+            }
+        };
         let ctrl_rx = KernelIrqSpinLock::new(LockClass::CtrlRxQueue, VecDeque::with_capacity(64))
             .map_err(|_| HvError::NoMemory)?;
         Ok(Self {
             shm_mem,
             payload,
+            boot_snapshot,
             ctrl_rx,
             hv,
         })
@@ -657,14 +690,12 @@ impl VmmCoreBridge for LinuxCoreBridge {
         out_info: &mut ShmBootInfo,
         out_devs: &mut [ShmVirtioDeviceSpec],
     ) -> HvResult<usize> {
-        let shm = unsafe { &*(self.shm_ptr() as *const BridgeShm) };
-        if shm.config_ready.load(Ordering::Acquire) == 0 {
+        let Some(snap) = &self.boot_snapshot else {
             return Err(HvError::WouldBlock);
-        }
-        *out_info = shm.boot_info;
-        let total = (out_info.num_virtio_devs as usize).min(MAX_VIRTIO_DEVS);
-        let count = total.min(out_devs.len());
-        out_devs[..count].copy_from_slice(&shm.virtio_devs[..count]);
+        };
+        *out_info = snap.boot_info;
+        let count = snap.virtio_devs.len().min(out_devs.len());
+        out_devs[..count].copy_from_slice(&snap.virtio_devs[..count]);
         Ok(count)
     }
 
@@ -675,9 +706,11 @@ impl VmmCoreBridge for LinuxCoreBridge {
         match &self.payload {
             PayloadBacking::None => Err(HvError::InvalidParam),
             PayloadBacking::Pinned(payload) => {
-                let shm = unsafe { &*(self.shm_ptr() as *const BridgeShm) };
-                let kernel_size = shm.boot_info.kernel_size;
-                let initramfs_size = shm.boot_info.initramfs_size;
+                let Some(snap) = &self.boot_snapshot else {
+                    return Err(HvError::InvalidParam);
+                };
+                let kernel_size = snap.boot_info.kernel_size;
+                let initramfs_size = snap.boot_info.initramfs_size;
                 let (base_off, kind_len) = match kind {
                     PayloadKind::Kernel => (0u64, kernel_size),
                     PayloadKind::Initramfs => (kernel_size, initramfs_size),
@@ -743,10 +776,19 @@ impl VmmCoreBridge for LinuxCoreBridge {
             return Err(HvError::InvalidParam);
         }
         let shm = self.shm_ptr();
-        let lock = unsafe { &(*shm).msix_lock };
-        spin_lock(lock);
+        let lock = unsafe { &*core::ptr::addr_of!((*shm).msix_lock) };
+        if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+            crate::kerr!(
+                "host_impl: msix_lock timed out in update_irq_route (dev={})",
+                dev_idx
+            );
+            return Err(HvError::WouldBlock);
+        }
         unsafe {
-            (*shm).msix_routing[dev_idx] = *routing;
+            core::ptr::write_volatile(
+                core::ptr::addr_of_mut!((*shm).msix_routing[dev_idx]),
+                *routing,
+            );
         }
         spin_unlock(lock);
         Ok(())
