@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::fs::{File, OpenOptions};
-use std::io::{IoSlice, IoSliceMut, Read};
+use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -66,7 +66,7 @@ consts! {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes)]
+#[derive(Debug, FromBytes, Immutable, IntoBytes)]
 pub struct Request {
     type_: RequestType,
     reserved: u32,
@@ -151,6 +151,41 @@ impl DevSpec for BlkFileSpec {
     }
 }
 
+/// Completes reading `buf.len()` bytes at `offset`, assuming `filled` bytes
+/// have already been read into `buf[..filled]`, and zero-pads an unaligned
+/// trailing sector past EOF.
+///
+/// The device capacity is the file size rounded up to whole 512-byte
+/// sectors, so an in-bounds sector-aligned read covering an unaligned tail
+/// legitimately extends up to `SECTOR_SIZE - 1` bytes past EOF. EOF at the
+/// start of the request or with a full sector or more unread remains an
+/// [`ErrorKind::UnexpectedEof`] error.
+fn read_exact_zero_tail(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+    mut filled: usize,
+) -> io::Result<()> {
+    while filled < buf.len() {
+        let Some(cur_offset) = offset.checked_add(filled as u64) else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        match file.read_at(&mut buf[filled..], cur_offset) {
+            Ok(0) => {
+                if filled == 0 || buf.len() - filled >= SECTOR_SIZE {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                buf[filled..].fill(0);
+                return Ok(());
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 enum BlkRequest<'d, 'm> {
     Done {
         written: u32,
@@ -201,7 +236,12 @@ impl Block {
 
         let len = disk.metadata().context(access_disk)?.len();
         let config = BlockConfig {
-            capacity: len / SECTOR_SIZE as u64,
+            // The device capacity is the file size rounded up to whole
+            // 512-byte sectors, so an unaligned tail (e.g. a 461-byte file)
+            // still appears as a full, NUL-padded sector instead of silently
+            // truncating the last bytes. `read_exact_zero_tail` serves the
+            // bytes beyond EOF as zeroes.
+            capacity: len.div_ceil(SECTOR_SIZE as u64),
             num_queues: 1,
             ..Default::default()
         };
@@ -219,6 +259,17 @@ impl Block {
         })
     }
 
+    fn check_range(&self, sector: u64, len: usize) -> Option<u64> {
+        if !len.is_multiple_of(SECTOR_SIZE) {
+            return None;
+        }
+        let nb_sectors = (len / SECTOR_SIZE) as u64;
+        if sector > self.config.capacity || nb_sectors > self.config.capacity - sector {
+            return None;
+        }
+        sector.checked_mul(SECTOR_SIZE as u64)
+    }
+
     fn handle_desc<'d, 'm>(&self, desc: &'d mut DescChain<'m>) -> Result<BlkRequest<'d, 'm>> {
         let [hdr, data_out @ ..] = &desc.readable[..] else {
             return error::InvalidBuffer.fail();
@@ -232,11 +283,21 @@ impl Block {
         let [status] = &mut status_buf[..] else {
             return error::InvalidBuffer.fail();
         };
-        let offset = request.sector * SECTOR_SIZE as u64;
         match request.type_ {
             RequestType::IN => {
                 let [data] = data_in else {
                     return error::InvalidBuffer.fail();
+                };
+                let Some(offset) = self.check_range(request.sector, data.len()) else {
+                    log::error!(
+                        "{}: read out of range: sector={:#x}, len={:#x}, capacity={:#x}",
+                        self.name,
+                        request.sector,
+                        data.len(),
+                        self.config.capacity
+                    );
+                    *status = Status::IOERR.into();
+                    return Ok(BlkRequest::Done { written: 1 });
                 };
                 Ok(BlkRequest::In {
                     data,
@@ -252,6 +313,17 @@ impl Block {
                 }
                 let [data] = data_out else {
                     return error::InvalidBuffer.fail();
+                };
+                let Some(offset) = self.check_range(request.sector, data.len()) else {
+                    log::error!(
+                        "{}: write out of range: sector={:#x}, len={:#x}, capacity={:#x}",
+                        self.name,
+                        request.sector,
+                        data.len(),
+                        self.config.capacity
+                    );
+                    *status = Status::IOERR.into();
+                    return Ok(BlkRequest::Done { written: 1 });
                 };
                 Ok(BlkRequest::Out {
                     data,
@@ -358,7 +430,7 @@ impl VirtioMio for Block {
                     data,
                     offset,
                     status,
-                }) => match self.disk.read_exact_at(data, offset) {
+                }) => match read_exact_zero_tail(&self.disk, data, offset, 0) {
                     Ok(_) => {
                         *status = Status::OK.into();
                         data.len() as u32 + 1
@@ -438,8 +510,8 @@ impl VirtioIoUring for Block {
         let status_code = if result >= 0 {
             Status::OK
         } else {
-            let err = std::io::Error::from_raw_os_error(-result);
-            log::error!("{}: queue-{q_index} io error: {err}", self.name,);
+            let err = io::Error::from_raw_os_error(-result);
+            log::error!("{}: queue-{q_index} io error: {err}", self.name);
             Status::IOERR
         };
         match Block::handle_desc(self, chain)? {
@@ -448,8 +520,23 @@ impl VirtioIoUring for Block {
                 *status = status_code.into();
                 Ok(1)
             }
-            BlkRequest::In { data, status, .. } => {
-                *status = status_code.into();
+            BlkRequest::In {
+                data,
+                offset,
+                status,
+            } => {
+                let Ok(read) = usize::try_from(result) else {
+                    *status = status_code.into();
+                    return Ok(1);
+                };
+                if read < data.len()
+                    && let Err(e) = read_exact_zero_tail(&self.disk, data, offset, read)
+                {
+                    log::error!("{}: queue-{q_index} read: {e}", self.name);
+                    *status = Status::IOERR.into();
+                    return Ok(1);
+                }
+                *status = Status::OK.into();
                 Ok(data.len() as u32 + 1)
             }
             BlkRequest::Out { status, .. } => {
@@ -459,3 +546,7 @@ impl VirtioIoUring for Block {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "blk_test.rs"]
+mod tests;
