@@ -5,31 +5,26 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 
+fn read_le<const N: usize>(buf: &[u8], off: usize, kind: &str) -> Result<[u8; N], String> {
+    let end = off
+        .checked_add(N)
+        .ok_or_else(|| format!("offset overflow reading {kind}"))?;
+    let slice = buf
+        .get(off..end)
+        .ok_or_else(|| format!("unexpected EOF reading {kind}"))?;
+    Ok(slice.try_into().unwrap())
+}
+
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
-    let bytes: [u8; 2] = buf
-        .get(off..off + 2)
-        .ok_or_else(|| "unexpected EOF reading u16".to_string())?
-        .try_into()
-        .unwrap();
-    Ok(u16::from_le_bytes(bytes))
+    Ok(u16::from_le_bytes(read_le(buf, off, "u16")?))
 }
 
 fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
-    let bytes: [u8; 4] = buf
-        .get(off..off + 4)
-        .ok_or_else(|| "unexpected EOF reading u32".to_string())?
-        .try_into()
-        .unwrap();
-    Ok(u32::from_le_bytes(bytes))
+    Ok(u32::from_le_bytes(read_le(buf, off, "u32")?))
 }
 
 fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
-    let bytes: [u8; 8] = buf
-        .get(off..off + 8)
-        .ok_or_else(|| "unexpected EOF reading u64".to_string())?
-        .try_into()
-        .unwrap();
-    Ok(u64::from_le_bytes(bytes))
+    Ok(u64::from_le_bytes(read_le(buf, off, "u64")?))
 }
 
 fn decode_modrm(buf: &[u8], mut pos: usize) -> Result<usize, String> {
@@ -277,10 +272,16 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
                 pos = decode_modrm(fn_bytes, pos)? + 1;
             }
             0xf6 => {
+                if pos >= code_end {
+                    return Err(format!("truncated 0xf6 opcode in {fn_name}"));
+                }
                 let reg = (fn_bytes[pos] >> 3) & 7;
                 pos = decode_modrm(fn_bytes, pos)? + if reg <= 1 { 1 } else { 0 };
             }
             0xf7 => {
+                if pos >= code_end {
+                    return Err(format!("truncated 0xf7 opcode in {fn_name}"));
+                }
                 let reg = (fn_bytes[pos] >> 3) & 7;
                 pos = decode_modrm(fn_bytes, pos)? + if reg <= 1 { imm_size } else { 0 };
             }
@@ -348,6 +349,37 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
     Ok(insns)
 }
 
+fn checked_subslice<'a>(
+    buf: &'a [u8],
+    off: usize,
+    len: usize,
+    what: &str,
+) -> Result<&'a [u8], String> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| format!("{what} range overflow"))?;
+    buf.get(off..end)
+        .ok_or_else(|| format!("{what} out of bounds"))
+}
+
+fn section_hdr_offset(e_shoff: usize, idx: usize, e_shentsize: usize) -> Result<usize, String> {
+    idx.checked_mul(e_shentsize)
+        .and_then(|delta| e_shoff.checked_add(delta))
+        .ok_or_else(|| "section header offset overflow".to_string())
+}
+
+fn read_cstr(strtab: &[u8], off: usize) -> Option<&str> {
+    let tail = strtab.get(off..)?;
+    let end = tail
+        .iter()
+        .position(|&b| b == 0)
+        .and_then(|p| off.checked_add(p))
+        .unwrap_or(strtab.len());
+    strtab
+        .get(off..end)
+        .and_then(|s| core::str::from_utf8(s).ok())
+}
+
 pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
     if cwasm_bytes.len() < 64 || &cwasm_bytes[0..4] != b"\x7fELF" || cwasm_bytes[4] != 2 {
         return Err("invalid 64-bit ELF header in .cwasm".to_string());
@@ -362,34 +394,41 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
         return Err("invalid e_shstrndx in .cwasm ELF".to_string());
     }
 
-    let shstr_hdr = e_shoff
-        .checked_add(e_shstrndx.saturating_mul(e_shentsize))
-        .ok_or_else(|| "shstr_hdr overflow".to_string())?;
-    let shstr_off = read_u64_le(cwasm_bytes, shstr_hdr + 24)? as usize;
-    let shstr_size = read_u64_le(cwasm_bytes, shstr_hdr + 32)? as usize;
-    let shstr = cwasm_bytes
-        .get(shstr_off..shstr_off.saturating_add(shstr_size))
-        .ok_or_else(|| "shstrtab out of bounds".to_string())?;
+    let shstr_hdr = section_hdr_offset(e_shoff, e_shstrndx, e_shentsize)?;
+    let shstr_off = read_u64_le(
+        cwasm_bytes,
+        shstr_hdr
+            .checked_add(24)
+            .ok_or_else(|| "shstr_off offset overflow".to_string())?,
+    )? as usize;
+    let shstr_size = read_u64_le(
+        cwasm_bytes,
+        shstr_hdr
+            .checked_add(32)
+            .ok_or_else(|| "shstr_size offset overflow".to_string())?,
+    )? as usize;
+    let shstr = checked_subslice(cwasm_bytes, shstr_off, shstr_size, "shstrtab")?;
 
     let mut text_sec: Option<(usize, usize, usize)> = None;
     let mut symtab_sec: Option<(usize, usize)> = None;
     let mut strtab_sec: Option<(usize, usize)> = None;
 
     for idx in 0..e_shnum {
-        let off = e_shoff + idx * e_shentsize;
+        let off = section_hdr_offset(e_shoff, idx, e_shentsize)?;
         let sh_name = read_u32_le(cwasm_bytes, off)? as usize;
-        let sh_offset = read_u64_le(cwasm_bytes, off + 24)? as usize;
-        let sh_size = read_u64_le(cwasm_bytes, off + 32)? as usize;
+        let sh_offset = read_u64_le(
+            cwasm_bytes,
+            off.checked_add(24)
+                .ok_or_else(|| "section offset overflow".to_string())?,
+        )? as usize;
+        let sh_size = read_u64_le(
+            cwasm_bytes,
+            off.checked_add(32)
+                .ok_or_else(|| "section size offset overflow".to_string())?,
+        )? as usize;
 
-        let Some(tail) = shstr.get(sh_name..) else {
-            return Err("section name out of bounds".to_string());
-        };
-        let name_end = tail
-            .iter()
-            .position(|&b| b == 0)
-            .map(|p| sh_name + p)
-            .unwrap_or(shstr.len());
-        let name = core::str::from_utf8(&shstr[sh_name..name_end]).unwrap_or("");
+        let name = read_cstr(shstr, sh_name)
+            .ok_or_else(|| "section name out of bounds".to_string())?;
 
         match name {
             ".text" => text_sec = Some((idx, sh_offset, sh_size)),
@@ -406,39 +445,31 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
     let (strtab_off, strtab_size) =
         strtab_sec.ok_or_else(|| "missing .strtab section in .cwasm".to_string())?;
 
-    let text = cwasm_bytes
-        .get(text_off..text_off.saturating_add(text_size))
-        .ok_or_else(|| ".text section out of bounds".to_string())?;
-    let symtab = cwasm_bytes
-        .get(symtab_off..symtab_off.saturating_add(symtab_size))
-        .ok_or_else(|| ".symtab section out of bounds".to_string())?;
-    let strtab = cwasm_bytes
-        .get(strtab_off..strtab_off.saturating_add(strtab_size))
-        .ok_or_else(|| ".strtab section out of bounds".to_string())?;
+    let text = checked_subslice(cwasm_bytes, text_off, text_size, ".text section")?;
+    let symtab = checked_subslice(cwasm_bytes, symtab_off, symtab_size, ".symtab section")?;
+    let strtab = checked_subslice(cwasm_bytes, strtab_off, strtab_size, ".strtab section")?;
 
     let mut verified_fns = 0usize;
-    let mut off = 0;
-    while off + 24 <= symtab.len() {
+    let mut off = 0usize;
+    while let Some(next_off) = off.checked_add(24) {
+        if next_off > symtab.len() {
+            break;
+        }
         let st_name = read_u32_le(symtab, off)? as usize;
         let st_info = symtab[off + 4];
         let st_shndx = read_u16_le(symtab, off + 6)? as usize;
         let st_value = read_u64_le(symtab, off + 8)? as usize;
         let st_size = read_u64_le(symtab, off + 16)? as usize;
-        off += 24;
+        off = next_off;
 
         if (st_info & 0x0f) == 2 && st_shndx == text_ndx && st_size > 0 {
-            let name_end = strtab
-                .get(st_name..)
-                .and_then(|s| s.iter().position(|&b| b == 0).map(|p| st_name + p))
-                .unwrap_or(strtab.len());
-            let fn_name = strtab
-                .get(st_name..name_end)
-                .and_then(|s| core::str::from_utf8(s).ok())
-                .unwrap_or("<unknown>");
-
-            let fn_bytes = text
-                .get(st_value..st_value.saturating_add(st_size))
-                .ok_or_else(|| format!("function {fn_name} out of .text bounds"))?;
+            let fn_name = read_cstr(strtab, st_name).unwrap_or("<unknown>");
+            let fn_bytes = checked_subslice(
+                text,
+                st_value,
+                st_size,
+                &format!("function {fn_name} in .text"),
+            )?;
             verify_function_code(fn_bytes, fn_name)?;
             verified_fns += 1;
         }

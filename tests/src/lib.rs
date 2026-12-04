@@ -7860,4 +7860,73 @@ mod unit_tests {
                 .any(|w| w == b"TRAILER!!!\0")
         );
     }
+
+    mod ring0_verify_no_fp {
+        extern crate alloc;
+        include!("../../vmm-core-kmod/rust/src/verify_no_fp.rs");
+    }
+
+    #[test]
+    fn test_ring0_verify_no_fp_malformed_elf_no_panic() {
+        // Reproducer found by `fuzz_verify_no_fp` (formerly panicked with `shstr_hdr + 24` overflow).
+        let fuzz_repro: &[u8] = &[
+            0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0xc8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x29,
+            0x00, 0xff, 0xff, 0xff, 0x28, 0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0xff, 0x72, 0x6e,
+            0x67, 0x63, 0x09, 0x6f, 0x27, 0x27, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61,
+            0x70, 0x69, 0x6b, 0xad, 0x6c,
+        ];
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(fuzz_repro).is_err());
+
+        // Minimal ELF64 with `.text`, `.symtab`, `.strtab`, `.shstrtab` containing truncated
+        // `0xf6` / `0xf7` functions (formerly panicked indexing `fn_bytes[pos]`) and overflow
+        // `st_value + st_size`.
+        for opcode in [0xf6u8, 0xf7u8] {
+            let shstr = b"\0.shstrtab\0.text\0.symtab\0.strtab\0";
+            let strtab = b"\0badfn\0";
+            let text = [opcode];
+            let mut symtab = Vec::new();
+            symtab.extend_from_slice(&1u32.to_le_bytes()); // st_name = "badfn"
+            symtab.push(0x02); // STT_FUNC
+            symtab.push(0x00);
+            symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (.text)
+            symtab.extend_from_slice(&0u64.to_le_bytes()); // st_value = 0
+            symtab.extend_from_slice(&(text.len() as u64).to_le_bytes());
+
+            let mut elf = vec![0u8; 64];
+            elf[0..4].copy_from_slice(b"\x7fELF");
+            elf[4] = 2;
+            elf[5] = 1;
+            let shstr_off = elf.len() as u64;
+            elf.extend_from_slice(shstr);
+            let text_off = elf.len() as u64;
+            elf.extend_from_slice(&text);
+            let symtab_off = elf.len() as u64;
+            elf.extend_from_slice(&symtab);
+            let strtab_off = elf.len() as u64;
+            elf.extend_from_slice(strtab);
+
+            let e_shoff = elf.len() as u64;
+            let push_shdr = |buf: &mut Vec<u8>, sh_name: u32, sh_offset: u64, sh_size: u64| {
+                let start = buf.len();
+                buf.resize(start + 64, 0);
+                buf[start..start + 4].copy_from_slice(&sh_name.to_le_bytes());
+                buf[start + 24..start + 32].copy_from_slice(&sh_offset.to_le_bytes());
+                buf[start + 32..start + 40].copy_from_slice(&sh_size.to_le_bytes());
+            };
+            push_shdr(&mut elf, 0, 0, 0); // 0: NULL
+            push_shdr(&mut elf, 11, text_off, text.len() as u64); // 1: .text
+            push_shdr(&mut elf, 17, symtab_off, symtab.len() as u64); // 2: .symtab
+            push_shdr(&mut elf, 25, strtab_off, strtab.len() as u64); // 3: .strtab
+            push_shdr(&mut elf, 1, shstr_off, shstr.len() as u64); // 4: .shstrtab
+
+            elf[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+            elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+            elf[60..62].copy_from_slice(&5u16.to_le_bytes());
+            elf[62..64].copy_from_slice(&4u16.to_le_bytes());
+
+            assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf).is_err());
+        }
+    }
 }
