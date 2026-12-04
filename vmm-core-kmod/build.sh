@@ -75,19 +75,18 @@ if [[ "$KMOD_ONLY" -eq 0 ]]; then
     echo "[airlock-build] Building L1 bzImage & optional kvm modules (-j$JOBS) ..."
     make -C "$LINUX_SRC" O="$KDIR" -j"$JOBS" bzImage modules >/dev/null
 
+    rm -f "$OUT_DIR/irqbypass.ko" "$OUT_DIR/kvm.ko" "$OUT_DIR/kvm-amd.ko" "$OUT_DIR/kvm-intel.ko"
     cp -f "$KDIR/arch/x86/boot/bzImage" "$OUT_DIR/bzImage"
-    if [[ -f "$KDIR/virt/lib/irqbypass.ko" ]]; then
-        cp -f "$KDIR/virt/lib/irqbypass.ko" "$OUT_DIR/irqbypass.ko"
-    fi
-    if [[ -f "$KDIR/arch/x86/kvm/kvm.ko" ]]; then
-        cp -f "$KDIR/arch/x86/kvm/kvm.ko" "$OUT_DIR/kvm.ko"
-    fi
-    if [[ -f "$KDIR/arch/x86/kvm/kvm-amd.ko" ]]; then
-        cp -f "$KDIR/arch/x86/kvm/kvm-amd.ko" "$OUT_DIR/kvm-amd.ko"
-    fi
-    if [[ -f "$KDIR/arch/x86/kvm/kvm-intel.ko" ]]; then
-        cp -f "$KDIR/arch/x86/kvm/kvm-intel.ko" "$OUT_DIR/kvm-intel.ko"
-    fi
+    for mod_spec in \
+        "CONFIG_IRQ_BYPASS_MANAGER:virt/lib/irqbypass.ko:irqbypass.ko" \
+        "CONFIG_KVM:arch/x86/kvm/kvm.ko:kvm.ko" \
+        "CONFIG_KVM_AMD:arch/x86/kvm/kvm-amd.ko:kvm-amd.ko" \
+        "CONFIG_KVM_INTEL:arch/x86/kvm/kvm-intel.ko:kvm-intel.ko"; do
+        IFS=':' read -r ksym relpath dstname <<< "$mod_spec"
+        if grep -Eq "^${ksym}=m$" "$KDIR/include/config/auto.conf" && [[ -f "$KDIR/$relpath" ]]; then
+            cp -f "$KDIR/$relpath" "$OUT_DIR/$dstname"
+        fi
+    done
 else
     KDIR="${KDIR:-/lib/modules/$(uname -r)/build}"
 fi

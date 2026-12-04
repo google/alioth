@@ -12,6 +12,7 @@
 #include <linux/anon_inodes.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/cpu.h>
 #include <linux/cpufeature.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
@@ -49,6 +50,7 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
@@ -130,7 +132,10 @@ static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_vmx_vpid_owners);
 static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
 static DEFINE_PER_CPU(bool, airlock_svm_owned);
-static DEFINE_PER_CPU(bool, airlock_orig_svme);
+static DEFINE_MUTEX(airlock_svm_lock);
+static unsigned int airlock_svm_active_vms;
+static bool airlock_svm_kvm_present;
+static bool airlock_svm_claim_enabled;
 static int airlock_svm_cpuhp_state = -1;
 
 u32 airlock_kapi_num_possible_cpus(void)
@@ -287,40 +292,102 @@ static void airlock_free_percpu_svm_areas(void)
     }
 }
 
-static int airlock_svm_cpu_online(unsigned int cpu)
+static void airlock_svm_claim_this_cpu(void *unused)
 {
+    unsigned int cpu = smp_processor_id();
     u64 orig_efer = 0, orig_hsave = 0;
+
+    (void)unused;
+    if (per_cpu(airlock_svm_owned, cpu))
+        return;
 
     rdmsrq(MSR_EFER, orig_efer);
     rdmsrq(MSR_VM_HSAVE_PA, orig_hsave);
-    if (orig_hsave == 0) {
-        per_cpu(airlock_orig_svme, cpu) = (orig_efer & EFER_SVME) != 0;
-        if (!(orig_efer & EFER_SVME))
-            wrmsrq(MSR_EFER, orig_efer | EFER_SVME);
+    if (orig_hsave == 0 && !(orig_efer & EFER_SVME)) {
+        wrmsrq(MSR_EFER, orig_efer | EFER_SVME);
         wrmsrq(MSR_VM_HSAVE_PA, per_cpu(airlock_hsave_pa, cpu));
         per_cpu(airlock_svm_owned, cpu) = true;
-    } else {
-        per_cpu(airlock_orig_svme, cpu) = false;
-        per_cpu(airlock_svm_owned, cpu) = false;
     }
+}
+
+static void airlock_svm_release_this_cpu(void *unused)
+{
+    unsigned int cpu = smp_processor_id();
+    u64 efer = 0;
+
+    (void)unused;
+    if (!per_cpu(airlock_svm_owned, cpu))
+        return;
+
+    wrmsrq(MSR_VM_HSAVE_PA, 0);
+    rdmsrq(MSR_EFER, efer);
+    if (efer & EFER_SVME)
+        wrmsrq(MSR_EFER, efer & ~EFER_SVME);
+    per_cpu(airlock_svm_owned, cpu) = false;
+}
+
+static void airlock_svm_claim_locked(void)
+{
+    lockdep_assert_held(&airlock_svm_lock);
+    WRITE_ONCE(airlock_svm_claim_enabled, true);
+    on_each_cpu(airlock_svm_claim_this_cpu, NULL, 1);
+}
+
+static void airlock_svm_release_locked(void)
+{
+    lockdep_assert_held(&airlock_svm_lock);
+    WRITE_ONCE(airlock_svm_claim_enabled, false);
+    on_each_cpu(airlock_svm_release_this_cpu, NULL, 1);
+}
+
+static int airlock_svm_cpu_online(unsigned int cpu)
+{
+    unsigned long flags;
+
+    (void)cpu;
+    local_irq_save(flags);
+    if (READ_ONCE(airlock_svm_claim_enabled))
+        airlock_svm_claim_this_cpu(NULL);
+    local_irq_restore(flags);
     return 0;
 }
 
 static int airlock_svm_cpu_offline(unsigned int cpu)
 {
-    if (per_cpu(airlock_svm_owned, cpu)) {
-        u64 efer = 0;
+    unsigned long flags;
 
-        wrmsrq(MSR_VM_HSAVE_PA, 0);
-        if (!per_cpu(airlock_orig_svme, cpu)) {
-            rdmsrq(MSR_EFER, efer);
-            if (efer & EFER_SVME)
-                wrmsrq(MSR_EFER, efer & ~EFER_SVME);
-        }
-        per_cpu(airlock_svm_owned, cpu) = false;
-        per_cpu(airlock_orig_svme, cpu) = false;
-    }
+    (void)cpu;
+    local_irq_save(flags);
+    airlock_svm_release_this_cpu(NULL);
+    local_irq_restore(flags);
     return 0;
+}
+
+static void airlock_svm_vm_get(void)
+{
+    if (!boot_cpu_has(X86_FEATURE_SVM))
+        return;
+
+    cpus_read_lock();
+    mutex_lock(&airlock_svm_lock);
+    airlock_svm_active_vms++;
+    if (airlock_svm_active_vms == 1 && !airlock_svm_kvm_present)
+        airlock_svm_claim_locked();
+    mutex_unlock(&airlock_svm_lock);
+    cpus_read_unlock();
+}
+
+static void airlock_svm_vm_put(void)
+{
+    if (!boot_cpu_has(X86_FEATURE_SVM))
+        return;
+
+    cpus_read_lock();
+    mutex_lock(&airlock_svm_lock);
+    if (airlock_svm_active_vms > 0 && --airlock_svm_active_vms == 0)
+        airlock_svm_release_locked();
+    mutex_unlock(&airlock_svm_lock);
+    cpus_read_unlock();
 }
 
 /* =========================================================================
@@ -3532,6 +3599,7 @@ static int airlock_vm_release(struct inode *inode, struct file *filp)
     filp->private_data = NULL;
     if (vm)
         airlock_abi_rust_vm_destroy(vm);
+    airlock_svm_vm_put();
     module_put(THIS_MODULE);
     return 0;
 }
@@ -3573,8 +3641,11 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
         if (!try_module_get(THIS_MODULE))
             return -ENODEV;
 
+        airlock_svm_vm_get();
+
         ret = airlock_abi_rust_vm_create(&req, &vm);
         if (ret < 0) {
+            airlock_svm_vm_put();
             module_put(THIS_MODULE);
             return ret;
         }
@@ -3582,6 +3653,7 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
         vm_fd = anon_inode_getfd("airlock-vm", &airlock_vm_fops, vm, O_RDWR | O_CLOEXEC);
         if (vm_fd < 0) {
             airlock_abi_rust_vm_destroy(vm);
+            airlock_svm_vm_put();
             module_put(THIS_MODULE);
             return vm_fd;
         }
@@ -3610,11 +3682,54 @@ static int airlock_reboot_notify(struct notifier_block *nb, unsigned long code, 
     (void)nb;
     (void)code;
     (void)unused;
+    if (boot_cpu_has(X86_FEATURE_SVM)) {
+        cpus_read_lock();
+        mutex_lock(&airlock_svm_lock);
+        airlock_svm_release_locked();
+        mutex_unlock(&airlock_svm_lock);
+        cpus_read_unlock();
+    }
     return NOTIFY_DONE;
 }
 
 static struct notifier_block airlock_reboot_nb = {
     .notifier_call = airlock_reboot_notify,
+};
+
+static int airlock_module_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+    struct module *mod = data;
+
+    (void)nb;
+    if (!boot_cpu_has(X86_FEATURE_SVM) || !mod || strcmp(mod->name, "kvm_amd") != 0)
+        return NOTIFY_DONE;
+
+    switch (action) {
+    case MODULE_STATE_COMING:
+        cpus_read_lock();
+        mutex_lock(&airlock_svm_lock);
+        airlock_svm_kvm_present = true;
+        airlock_svm_release_locked();
+        mutex_unlock(&airlock_svm_lock);
+        cpus_read_unlock();
+        break;
+    case MODULE_STATE_GOING:
+        cpus_read_lock();
+        mutex_lock(&airlock_svm_lock);
+        airlock_svm_kvm_present = false;
+        if (airlock_svm_active_vms > 0)
+            airlock_svm_claim_locked();
+        mutex_unlock(&airlock_svm_lock);
+        cpus_read_unlock();
+        break;
+    default:
+        break;
+    }
+    return NOTIFY_DONE;
+}
+
+static struct notifier_block airlock_module_nb = {
+    .notifier_call = airlock_module_notify,
 };
 
 static int __init airlock_mod_init(void)
@@ -3645,13 +3760,19 @@ static int __init airlock_mod_init(void)
     if (ret)
         goto err_rust_exit;
 
-    ret = misc_register(&airlock_miscdev);
+    ret = register_module_notifier(&airlock_module_nb);
     if (ret)
         goto err_unreg_reboot;
+
+    ret = misc_register(&airlock_miscdev);
+    if (ret)
+        goto err_unreg_mod_nb;
 
     pr_info("loaded (/dev/airlock ready, caps=0x%x)\n", airlock_abi_rust_get_caps());
     return 0;
 
+err_unreg_mod_nb:
+    unregister_module_notifier(&airlock_module_nb);
 err_unreg_reboot:
     unregister_reboot_notifier(&airlock_reboot_nb);
 err_rust_exit:
@@ -3668,6 +3789,7 @@ err_unreg_cpuhp:
 static void __exit airlock_mod_exit(void)
 {
     misc_deregister(&airlock_miscdev);
+    unregister_module_notifier(&airlock_module_nb);
     unregister_reboot_notifier(&airlock_reboot_nb);
     airlock_abi_rust_exit();
     if (airlock_svm_cpuhp_state >= 0) {
