@@ -804,13 +804,13 @@ struct IoStoreState<H: VmmHostIo + ?Sized> {
     io: IoWasmCtx<H>,
 }
 
-#[cfg(not(feature = "compiler"))]
+#[cfg(all(unix, not(feature = "compiler")))]
 struct ReadOnlyMmap {
     ptr: *mut libc::c_void,
     len: usize,
 }
 
-#[cfg(not(feature = "compiler"))]
+#[cfg(all(unix, not(feature = "compiler")))]
 impl ReadOnlyMmap {
     fn map_file(file: &std::fs::File) -> io::Result<Option<Self>> {
         use std::os::fd::AsRawFd;
@@ -841,7 +841,7 @@ impl ReadOnlyMmap {
     }
 }
 
-#[cfg(not(feature = "compiler"))]
+#[cfg(all(unix, not(feature = "compiler")))]
 impl Drop for ReadOnlyMmap {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.len > 0 {
@@ -888,7 +888,7 @@ pub fn run_wasm_io_with_config<H: VmmHostIo + ?Sized>(
         })?;
         module
     };
-    #[cfg(not(feature = "compiler"))]
+    #[cfg(all(unix, not(feature = "compiler")))]
     let module = {
         let file = std::fs::File::open(module_path)?;
         let mmap = ReadOnlyMmap::map_file(&file)?;
@@ -898,6 +898,13 @@ pub fn run_wasm_io_with_config<H: VmmHostIo + ?Sized>(
         drop(mmap);
         drop(file);
         unsafe { Module::deserialize_file(&engine, module_path)? }
+    };
+    #[cfg(all(not(unix), not(feature = "compiler")))]
+    let module = {
+        let cwasm_bytes = std::fs::read(module_path)?;
+        crate::verify_no_fp::validate_cwasm_no_fp(&cwasm_bytes)
+            .map_err(|e| format!("cwasm FP/SIMD validation failed for {module_path:?}: {e}"))?;
+        unsafe { Module::deserialize(&engine, &cwasm_bytes)? }
     };
 
     let wasi_config = WasiIoConfig::new(config_filename);
