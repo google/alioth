@@ -22,6 +22,9 @@ L2_BG_RAM="256M"
 IOMMU_MODE="virtio"
 BALLOON=1
 DEBUG_KERNEL=1
+SANITIZER_PROFILE="kasan"
+FAULT_INJECT_SWEEP=0
+AIRLOCK_FI_FAILSLAB="${AIRLOCK_FI_FAILSLAB:-1}"
 DURATION=60
 CHURN_CYCLES=6
 FLAP_INTERVAL=12
@@ -53,8 +56,11 @@ Options:
   --iommu TYPE          L1 vIOMMU model: virtio | intel | amd (default: virtio)
   --balloon             Enable virtio-balloon-pci + free-page-reporting (default)
   --no-balloon          Disable virtio-balloon-pci
-  --debug-kernel        Use KASAN/Lockdep debug L1 kernel + airlock.ko (default)
+  --debug-kernel        Use sanitizer debug L1 kernel + airlock.ko (default)
   --normal-kernel       Use normal target/linux-kbuild L1 kernel + target/airlock/airlock.ko
+  --sanitizer-profile P Debug sanitizer profile: kasan | kcsan | kmemleak (default: kasan)
+  --fault-inject-sweep N
+                        Run deterministic FAILSLAB/FAIL_PAGE_ALLOC fail-nth=1..N sweep before stress
   --duration SECS       Active stress duration after boot validation (default: 60)
   --churn-cycles N      SIGKILL+relaunch cycles per churn VM (default: 6)
   --flap-interval SECS  Link flap interval in seconds (<=4 staggers all net VMs, default: 12)
@@ -131,6 +137,10 @@ while [ "$#" -gt 0 ]; do
         --no-balloon) BALLOON=0; shift ;;
         --debug-kernel) DEBUG_KERNEL=1; shift ;;
         --normal-kernel) DEBUG_KERNEL=0; shift ;;
+        --sanitizer-profile) [ "$#" -ge 2 ] || { usage; exit 2; }; DEBUG_KERNEL=1; SANITIZER_PROFILE="$2"; shift 2 ;;
+        --sanitizer-profile=*) DEBUG_KERNEL=1; SANITIZER_PROFILE="${1#*=}"; shift ;;
+        --fault-inject-sweep) [ "$#" -ge 2 ] || { usage; exit 2; }; FAULT_INJECT_SWEEP="$2"; shift 2 ;;
+        --fault-inject-sweep=*) FAULT_INJECT_SWEEP="${1#*=}"; shift ;;
         --duration) [ "$#" -ge 2 ] || { usage; exit 2; }; DURATION="$2"; shift 2 ;;
         --duration=*) DURATION="${1#*=}"; shift ;;
         --churn-cycles) [ "$#" -ge 2 ] || { usage; exit 2; }; CHURN_CYCLES="$2"; shift 2 ;;
@@ -160,6 +170,14 @@ require_nonneg_int "--churn-cycles" "$CHURN_CYCLES"
 require_pos_int "--flap-interval" "$FLAP_INTERVAL"
 require_pos_int "--reload-cycles" "$RELOAD_CYCLES"
 require_nonneg_int "--pcp-high-fraction" "$PCP_HIGH_FRACTION"
+require_nonneg_int "--fault-inject-sweep" "$FAULT_INJECT_SWEEP"
+case "$SANITIZER_PROFILE" in
+    kasan|kcsan|kmemleak) ;;
+    *)
+        echo "run-qemu-airlock-stress: invalid --sanitizer-profile '$SANITIZER_PROFILE' (expected kasan|kcsan|kmemleak)" >&2
+        exit 2
+        ;;
+esac
 if [ "$PCP_HIGH_FRACTION" -ne 0 ] && [ "$PCP_HIGH_FRACTION" -lt 8 ]; then
     echo "run-qemu-airlock-stress: --pcp-high-fraction must be 0 or >= 8" >&2
     exit 2
@@ -224,8 +242,26 @@ for f in \
 done
 
 if [ "$DEBUG_KERNEL" -eq 1 ]; then
-    KDIR="$REPO_ROOT/target/linux-kbuild-stress"
-    KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-stress"
+    case "$SANITIZER_PROFILE" in
+        kasan)
+            KDIR="$REPO_ROOT/target/linux-kbuild-stress"
+            KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-stress"
+            STRESS_CONFIG="$REPO_ROOT/vmm-core-kmod/l1-stress-debug.config"
+            PROFILE_DESC="KASAN/Lockdep"
+            ;;
+        kcsan)
+            KDIR="$REPO_ROOT/target/linux-kbuild-kcsan"
+            KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-kcsan"
+            STRESS_CONFIG="$REPO_ROOT/vmm-core-kmod/l1-stress-kcsan.config"
+            PROFILE_DESC="KCSAN/Lockdep"
+            ;;
+        kmemleak)
+            KDIR="$REPO_ROOT/target/linux-kbuild-kmemleak"
+            KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-kmemleak"
+            STRESS_CONFIG="$REPO_ROOT/vmm-core-kmod/l1-stress-kmemleak.config"
+            PROFILE_DESC="KMEMLEAK/SLUB_DEBUG"
+            ;;
+    esac
     L1_KERNEL="$KMOD_OUT/bzImage"
     AIRLOCK_KO="$KMOD_OUT/airlock.ko"
     mkdir -p "$KDIR" "$KMOD_OUT"
@@ -234,11 +270,11 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
         "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
         "$LINUX_SRC/kernel/configs/kvm_guest.config" \
         "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
-        "$REPO_ROOT/vmm-core-kmod/l1-stress-debug.config" | sha256sum | awk '{print $1}')"
+        "$STRESS_CONFIG" | sha256sum | awk '{print $1}')"
     KCFG_STAMP_FILE="$KDIR/.stress_config_stamp"
 
     if [ ! -f "$KDIR/.config" ] || [ ! -f "$L1_KERNEL" ] || [ "$(cat "$KCFG_STAMP_FILE" 2>/dev/null || true)" != "$KCFG_STAMP" ]; then
-        echo "[2/4] Configuring & building KASAN/Lockdep stress L1 kernel in $KDIR ..."
+        echo "[2/4] Configuring & building $PROFILE_DESC stress L1 kernel in $KDIR ..."
         [ -f "$LINUX_SRC/Makefile" ] || { echo "Missing linux-stable at $LINUX_SRC" >&2; exit 1; }
         (
             cd "$LINUX_SRC"
@@ -247,26 +283,27 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
                 "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
                 "$LINUX_SRC/kernel/configs/kvm_guest.config" \
                 "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
-                "$REPO_ROOT/vmm-core-kmod/l1-stress-debug.config" >/dev/null
+                "$STRESS_CONFIG" >/dev/null
         )
         make -C "$LINUX_SRC" O="$KDIR" olddefconfig >/dev/null
         make -C "$LINUX_SRC" O="$KDIR" -j"$(nproc)" bzImage modules >/dev/null
         cp -f "$KDIR/arch/x86/boot/bzImage" "$L1_KERNEL"
         echo "$KCFG_STAMP" > "$KCFG_STAMP_FILE"
     else
-        echo "[2/4] Reusing up-to-date KASAN/Lockdep L1 kernel ($L1_KERNEL)"
+        echo "[2/4] Reusing up-to-date $PROFILE_DESC L1 kernel ($L1_KERNEL)"
     fi
 
     KMOD_STAMP="$( (cat "$KCFG_STAMP_FILE"; find "$REPO_ROOT/vmm-core-kmod/c" "$REPO_ROOT/vmm-core-kmod/rust/src" -type f | sort | xargs sha256sum; sha256sum "$REPO_ROOT/vmm-core-kmod/build.sh" "$REPO_ROOT/vmm-core-kmod/Kbuild") | sha256sum | awk '{print $1}')"
     KMOD_STAMP_FILE="$KMOD_OUT/.stress_kmod_stamp"
     if [ ! -f "$AIRLOCK_KO" ] || [ "$(cat "$KMOD_STAMP_FILE" 2>/dev/null || true)" != "$KMOD_STAMP" ]; then
-        echo "[2/4] Building airlock.ko against debug kernel -> $AIRLOCK_KO ..."
+        echo "[2/4] Building airlock.ko against $PROFILE_DESC kernel -> $AIRLOCK_KO ..."
         OUT_DIR="$KMOD_OUT" "$REPO_ROOT/vmm-core-kmod/build.sh" --kmod-only --kdir "$KDIR"
         echo "$KMOD_STAMP" > "$KMOD_STAMP_FILE"
     else
-        echo "[2/4] Reusing up-to-date debug airlock.ko ($AIRLOCK_KO)"
+        echo "[2/4] Reusing up-to-date $PROFILE_DESC airlock.ko ($AIRLOCK_KO)"
     fi
 else
+    SANITIZER_PROFILE="none"
     L1_KERNEL="$REPO_ROOT/target/airlock/bzImage"
     AIRLOCK_KO="$REPO_ROOT/target/airlock/airlock.ko"
     if [ ! -f "$L1_KERNEL" ] || [ ! -f "$AIRLOCK_KO" ]; then
@@ -290,7 +327,8 @@ export REPO_ROOT LINUX_BLOBS_DIR QEMU_BIN HOST_TARGET_DIR RUNTIME_DIR
 export L1_KERNEL AIRLOCK_KO SWAP_IMG REPORT_JSON
 export NET_VMS CHURN_VMS BG_VMS TOTAL_PT_VMS TOTAL_VMS
 export L1_VCPUS L1_RAM_MIB L1_SWAP_MIB L2_VCPUS L2_NET_RAM_MIB L2_BG_RAM_MIB
-export IOMMU_MODE BALLOON DEBUG_KERNEL DURATION CHURN_CYCLES PCP_HIGH_FRACTION
+export IOMMU_MODE BALLOON DEBUG_KERNEL SANITIZER_PROFILE FAULT_INJECT_SWEEP AIRLOCK_FI_FAILSLAB
+export DURATION CHURN_CYCLES PCP_HIGH_FRACTION
 export FLAP_INTERVAL MID_BOOT_KILL OOM_PROTECT_NET RELOAD_CYCLES
 
 python3 - <<'PY'
@@ -331,6 +369,9 @@ L2_BG_RAM_MIB = int(os.environ["L2_BG_RAM_MIB"])
 IOMMU_MODE = os.environ["IOMMU_MODE"]
 BALLOON = int(os.environ["BALLOON"])
 DEBUG_KERNEL = int(os.environ["DEBUG_KERNEL"])
+SANITIZER_PROFILE = os.environ["SANITIZER_PROFILE"]
+FAULT_INJECT_SWEEP = int(os.environ["FAULT_INJECT_SWEEP"])
+AIRLOCK_FI_FAILSLAB = int(os.environ.get("AIRLOCK_FI_FAILSLAB", "1"))
 DURATION = int(os.environ["DURATION"])
 CHURN_CYCLES = int(os.environ["CHURN_CYCLES"])
 FLAP_INTERVAL = int(os.environ["FLAP_INTERVAL"])
@@ -804,6 +845,210 @@ pcp_cmds = ""
 if PCP_HIGH_FRACTION > 0:
     pcp_cmds = f"[ -w /proc/sys/vm/percpu_pagelist_high_fraction ] && echo {PCP_HIGH_FRACTION} > /proc/sys/vm/percpu_pagelist_high_fraction || true"
 
+def airlock_text_size_bytes(ko_path: str) -> int:
+    try:
+        out = subprocess.check_output(
+            ["readelf", "-WS", ko_path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            m = re.search(
+                r"\[\s*\d+\]\s+\.text\s+PROGBITS\s+[0-9a-f]+\s+[0-9a-f]+\s+([0-9a-f]+)\b",
+                line,
+            )
+            if m:
+                return max(0x1000, int(m.group(1), 16))
+    except Exception:
+        pass
+    return 0x500000
+
+
+fi_fdirs = (
+    "/sys/kernel/debug/failslab /sys/kernel/debug/fail_page_alloc /sys/kernel/debug/fail_usercopy"
+    if AIRLOCK_FI_FAILSLAB
+    else "/sys/kernel/debug/fail_page_alloc /sys/kernel/debug/fail_usercopy"
+)
+fi_kthread_fdirs = (
+    "/sys/kernel/debug/failslab /sys/kernel/debug/fail_page_alloc"
+    if AIRLOCK_FI_FAILSLAB
+    else "/sys/kernel/debug/fail_page_alloc"
+)
+fi_bdf = pt_specs[0]["bdf"] if pt_specs else ""
+fi_text_size = airlock_text_size_bytes(AIRLOCK_KO)
+fault_inject_block = ""
+if FAULT_INJECT_SWEEP > 0:
+    fi_pci_line = f'pci = ["{fi_bdf}"]' if fi_bdf else ""
+    disable_failslab = """
+if [ -d /sys/kernel/debug/failslab ]; then
+    [ -w /sys/kernel/debug/failslab/probability ] && echo 0 > /sys/kernel/debug/failslab/probability 2>/dev/null || true
+    [ -w /sys/kernel/debug/failslab/times ] && echo 0 > /sys/kernel/debug/failslab/times 2>/dev/null || true
+    [ -w /sys/kernel/debug/failslab/stacktrace-depth ] && echo 0 > /sys/kernel/debug/failslab/stacktrace-depth 2>/dev/null || true
+    [ -w /sys/kernel/debug/failslab/require-start ] && echo 1 > /sys/kernel/debug/failslab/require-start 2>/dev/null || true
+    [ -w /sys/kernel/debug/failslab/require-end ] && echo 2 > /sys/kernel/debug/failslab/require-end 2>/dev/null || true
+fi""" if not AIRLOCK_FI_FAILSLAB else ""
+    fault_inject_block = f"""
+mod_text="$(cat /sys/module/airlock/sections/.text 2>/dev/null || echo 0)"
+mod_text_end="0xffffffffffffffff"
+if [ "$mod_text" != "0" ]; then
+    mod_text_end="$(printf '0x%x' $(($mod_text + {fi_text_size})))"
+fi
+echo "FAULT_INJECT_SWEEP_START count={FAULT_INJECT_SWEEP} failslab={AIRLOCK_FI_FAILSLAB} bdf={fi_bdf or 'none'} text=$mod_text..$mod_text_end"
+{disable_failslab}
+for fdir in {fi_fdirs}; do
+    [ -d "$fdir" ] || continue
+    [ -w "$fdir/probability" ] && echo 0 > "$fdir/probability" 2>/dev/null || true
+    [ -w "$fdir/times" ] && echo 0 > "$fdir/times" 2>/dev/null || true
+    [ -w "$fdir/task-filter" ] && echo 1 > "$fdir/task-filter" 2>/dev/null || true
+    [ -w "$fdir/verbose" ] && echo 0 > "$fdir/verbose" 2>/dev/null || true
+    [ -w "$fdir/ignore-gfp-wait" ] && echo N > "$fdir/ignore-gfp-wait" 2>/dev/null || true
+    [ -w "$fdir/ignore-gfp-highmem" ] && echo N > "$fdir/ignore-gfp-highmem" 2>/dev/null || true
+    [ -w "$fdir/min-order" ] && echo 0 > "$fdir/min-order" 2>/dev/null || true
+    [ -w "$fdir/cache-filter" ] && echo N > "$fdir/cache-filter" 2>/dev/null || true
+    if [ "$mod_text" != "0" ]; then
+        [ -w "$fdir/stacktrace-depth" ] && echo 32 > "$fdir/stacktrace-depth" 2>/dev/null || true
+        [ -w "$fdir/require-start" ] && echo "$mod_text" > "$fdir/require-start" 2>/dev/null || true
+        [ -w "$fdir/require-end" ] && echo "$mod_text_end" > "$fdir/require-end" 2>/dev/null || true
+    fi
+done
+cat > /tmp/vm-fi.toml <<EOF
+log_file = "/tmp/vmm-fi.log"
+log_level = "warn"
+kernel = "/opt/airlock/bzImage"
+initramfs = "/opt/airlock/l2-net.cpio"
+cmd_line = "console=ttyS0 rdinit=/init quiet stress_id=0 stress_kind=net stress_ip=10.0.10.15 stress_gw=10.0.10.2 stress_mem_mb=8"
+num_cpus = 1
+mem_size = "128M"
+{fi_pci_line}
+blk = []
+EOF
+fi_ok=0
+fi_fail=0
+fi_airlock_err=0
+fi_samples=0
+fi_n=1
+while [ "$fi_n" -le "{FAULT_INJECT_SWEEP}" ]; do
+    rm -f /tmp/vm-fi.out /tmp/vmm-fi.log /tmp/vm-fi.in
+    mkfifo /tmp/vm-fi.in
+    (
+        exec 3<>"/tmp/vm-fi.in"
+        exec > /tmp/vm-fi.out 2>&1
+        echo "$fi_n" > /proc/self/fail-nth 2>/dev/null || true
+        exec /opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/vm-fi.toml <&3
+    ) &
+    fpid=$!
+    fw=0
+    fi_ready=0
+    while kill -0 "$fpid" 2>/dev/null && [ "$fw" -lt 80 ]; do
+        if grep -q "L2_NET_READY" /tmp/vm-fi.out 2>/dev/null; then
+            fi_ready=1
+            break
+        fi
+        usleep 50000
+        fw=$((fw + 1))
+    done
+    if [ "$fi_ready" -eq 1 ]; then
+        fi_ok=$((fi_ok + 1))
+        (
+            exec 4<>"/tmp/vm-fi.in"
+            printf '\\002q' >&4
+            exec 4>&-
+        ) 2>/dev/null || true
+        kw=0
+        while kill -0 "$fpid" 2>/dev/null && [ "$kw" -lt 40 ]; do
+            usleep 50000
+            kw=$((kw + 1))
+        done
+    else
+        fi_fail=$((fi_fail + 1))
+        if grep -q "AIRLOCK_IOC_CREATE_VM failed" /tmp/vm-fi.out 2>/dev/null; then
+            fi_airlock_err=$((fi_airlock_err + 1))
+        fi
+        if [ "$fi_samples" -lt 12 ]; then
+            fi_samples=$((fi_samples + 1))
+            err_line="$(grep -m1 "AIRLOCK_IOC_CREATE_VM failed" /tmp/vm-fi.out 2>/dev/null || tr '\n' ' ' < /tmp/vm-fi.out 2>/dev/null | cut -c1-140 || echo no-output)"
+            echo "FAULT_INJECT_SAMPLE n=$fi_n msg=$err_line"
+        fi
+    fi
+    if kill -0 "$fpid" 2>/dev/null; then
+        kill -9 "$fpid" 2>/dev/null || true
+    fi
+    wait "$fpid" 2>/dev/null || true
+    if [ $((fi_n % 20)) -eq 0 ] || [ "$fi_n" -eq "{FAULT_INJECT_SWEEP}" ]; then
+        echo "FAULT_INJECT_PROGRESS n=$fi_n ok=$fi_ok fail=$fi_fail airlock_ioc_err=$fi_airlock_err"
+    fi
+    fi_n=$((fi_n + 1))
+done
+if [ "$mod_text" != "0" ]; then
+    for fdir in {fi_kthread_fdirs}; do
+        [ -d "$fdir" ] || continue
+        [ -w "$fdir/task-filter" ] && echo 0 > "$fdir/task-filter" 2>/dev/null || true
+        [ -w "$fdir/times" ] && echo -1 > "$fdir/times" 2>/dev/null || true
+        [ -w "$fdir/probability" ] && echo 15 > "$fdir/probability" 2>/dev/null || true
+    done
+    kt_i=1
+    kt_ok=0
+    kt_fail=0
+    while [ "$kt_i" -le 10 ]; do
+        rm -f /tmp/vm-fi.out /tmp/vmm-fi.log /tmp/vm-fi.in
+        mkfifo /tmp/vm-fi.in
+        (
+            exec 3<>"/tmp/vm-fi.in"
+            exec /opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/vm-fi.toml <&3 > /tmp/vm-fi.out 2>&1
+        ) &
+        fpid=$!
+        fw=0
+        fi_ready=0
+        while kill -0 "$fpid" 2>/dev/null && [ "$fw" -lt 80 ]; do
+            if grep -q "L2_NET_READY" /tmp/vm-fi.out 2>/dev/null; then
+                fi_ready=1
+                break
+            fi
+            usleep 50000
+            fw=$((fw + 1))
+        done
+        if [ "$fi_ready" -eq 1 ]; then
+            kt_ok=$((kt_ok + 1))
+            (
+                exec 4<>"/tmp/vm-fi.in"
+                printf '\\002q' >&4
+                exec 4>&-
+            ) 2>/dev/null || true
+            kw=0
+            while kill -0 "$fpid" 2>/dev/null && [ "$kw" -lt 40 ]; do
+                usleep 50000
+                kw=$((kw + 1))
+            done
+        else
+            kt_fail=$((kt_fail + 1))
+        fi
+        if kill -0 "$fpid" 2>/dev/null; then
+            kill -9 "$fpid" 2>/dev/null || true
+        fi
+        wait "$fpid" 2>/dev/null || true
+        kt_i=$((kt_i + 1))
+    done
+    echo "FAULT_INJECT_KTHREAD_PHASE ok=$kt_ok fail=$kt_fail"
+fi
+for fdir in /sys/kernel/debug/failslab /sys/kernel/debug/fail_page_alloc /sys/kernel/debug/fail_usercopy; do
+    [ -d "$fdir" ] || continue
+    [ -w "$fdir/probability" ] && echo 0 > "$fdir/probability" 2>/dev/null || true
+    [ -w "$fdir/times" ] && echo 0 > "$fdir/times" 2>/dev/null || true
+    [ -w "$fdir/task-filter" ] && echo 0 > "$fdir/task-filter" 2>/dev/null || true
+    [ -w "$fdir/verbose" ] && echo 2 > "$fdir/verbose" 2>/dev/null || true
+    [ -w "$fdir/ignore-gfp-wait" ] && echo Y > "$fdir/ignore-gfp-wait" 2>/dev/null || true
+    [ -w "$fdir/ignore-gfp-highmem" ] && echo Y > "$fdir/ignore-gfp-highmem" 2>/dev/null || true
+    [ -w "$fdir/min-order" ] && echo 1 > "$fdir/min-order" 2>/dev/null || true
+    [ -w "$fdir/require-start" ] && echo 0 > "$fdir/require-start" 2>/dev/null || true
+    [ -w "$fdir/require-end" ] && echo 0xffffffffffffffff > "$fdir/require-end" 2>/dev/null || true
+    [ -w "$fdir/stacktrace-depth" ] && echo 32 > "$fdir/stacktrace-depth" 2>/dev/null || true
+done
+for param in /sys/module/airlock/parameters/*; do
+    [ -r "$param" ] && echo "fi_post_$(basename "$param")=$(cat "$param")" || true
+done
+echo "FAULT_INJECT_SWEEP_DONE count={FAULT_INJECT_SWEEP} ok=$fi_ok fail=$fi_fail airlock_ioc_err=$fi_airlock_err"
+"""
+
 l1_init_text = f"""#!/bin/sh
 mount -t proc none /proc
 mount -t sysfs none /sys
@@ -835,8 +1080,13 @@ for bdf in {pt_bdfs_space}; do
     echo "pci-stub" > "$dev/driver_override" 2>/dev/null || true
 done
 
+if [ -w /sys/kernel/debug/kmemleak ]; then
+    echo clear > /sys/kernel/debug/kmemleak 2>/dev/null || true
+fi
+
 insmod /opt/airlock/airlock.ko
 echo "L1_INSMOD_OK taint=$(cat /proc/sys/kernel/tainted)"
+{fault_inject_block}
 
 STEADY_PIDS=""
 STEADY_FIFOS=""
@@ -1030,6 +1280,14 @@ for param in /sys/module/airlock/parameters/*; do
     [ -r "$param" ] && echo "$(basename "$param")=$(cat "$param")" || true
 done
 
+if [ -r /sys/kernel/debug/kmemleak ]; then
+    echo "=== KMEMLEAK SCAN BEFORE RMMOD ==="
+    echo scan > /sys/kernel/debug/kmemleak 2>/dev/null || true
+    sleep 1
+    echo scan > /sys/kernel/debug/kmemleak 2>/dev/null || true
+    cat /sys/kernel/debug/kmemleak 2>/dev/null || true
+fi
+
 reload_all_ok=1
 if rmmod airlock; then
     echo "L1_RMMOD_STEP cycle=1 ok=1"
@@ -1108,9 +1366,16 @@ EOF
 done
 [ "$reload_all_ok" -eq 1 ] && echo "L1_RMMOD_OK" || echo "L1_RMMOD_FAIL"
 echo "L1_TAINT_FINAL=$(cat /proc/sys/kernel/tainted)"
+if [ -r /sys/kernel/debug/kmemleak ]; then
+    echo "=== KMEMLEAK SCAN AFTER RMMOD ==="
+    echo scan > /sys/kernel/debug/kmemleak 2>/dev/null || true
+    sleep 1
+    echo scan > /sys/kernel/debug/kmemleak 2>/dev/null || true
+    cat /sys/kernel/debug/kmemleak 2>/dev/null || true
+fi
 free -m
 echo "=== L1 DMESG SUMMARY ==="
-dmesg | grep -E "airlock:|BUG:|WARNING:|KASAN:|UBSAN:|DMA-API:|ODEBUG:|unreferenced object|possible circular locking|inconsistent lock state|INFO:|Call Trace|Oops|panic|soft lockup|hung_task|atomic|DMAR|virtio_iommu" | tail -n 120 || true
+dmesg | grep -E "airlock:|BUG:|WARNING:|KASAN:|KCSAN:|UBSAN:|DMA-API:|ODEBUG:|unreferenced object|possible circular locking|inconsistent lock state|INFO:|Call Trace|Oops|panic|soft lockup|hung_task|atomic|DMAR|virtio_iommu" | tail -n 120 || true
 echo "STRESS_TEARDOWN_DONE"
 poweroff -f
 """
@@ -1192,6 +1457,7 @@ CRASH_PATTERNS = [
     ("KERNEL_PANIC", re.compile(r"Kernel panic\b")),
     ("KERNEL_BUG", re.compile(r"\bBUG:\s")),
     ("KASAN", re.compile(r"BUG:\s*KASAN:|KASAN:")),
+    ("KCSAN", re.compile(r"BUG:\s*KCSAN:")),
     ("UBSAN", re.compile(r"\bUBSAN:")),
     ("DMA_API_DEBUG", re.compile(r"\bDMA-API:(?! preallocated \d+ debug entries| debugging enabled by kernel config| dma_debug_entry pool grown to )")),
     ("DEBUG_OBJECTS", re.compile(r"\bODEBUG:")),
@@ -1282,7 +1548,7 @@ def read_proc_rss_mib(pid: int) -> float | None:
 # ---------------------------------------------------------------------------
 # Main QEMU lifecycle + concurrent orchestrator
 # ---------------------------------------------------------------------------
-print(f"[4/4] Launching QEMU ({'debug KASAN/Lockdep' if DEBUG_KERNEL else 'normal'} L1: "
+print(f"[4/4] Launching QEMU (profile={SANITIZER_PROFILE} L1: "
       f"{L1_VCPUS} vCPUs, {L1_RAM_MIB}M RAM, {L1_SWAP_MIB}M swap, IOMMU={IOMMU_MODE}; "
       f"L2: {NET_VMS} net + {CHURN_VMS} churn + {BG_VMS} bg x {L2_VCPUS} vCPUs)")
 
@@ -1315,6 +1581,7 @@ def build_and_write_report(boot_secs_val: float | None, init_ok_val: bool, rc: i
         and stats["reload_smoke_fails"] == 0
         and (not OOM_PROTECT_NET or stats["net_vms_dead"] == 0)
         and (stats["linmem_committed_kib"] in (None, "0"))
+        and (stats["fi_post_linmem_committed_kib"] in (None, "0"))
         and len(stats["crash_hits"]) == 0
         and len(stats["net_sha_mismatches"]) == 0
     )
@@ -1323,6 +1590,8 @@ def build_and_write_report(boot_secs_val: float | None, init_ok_val: bool, rc: i
         "config": {
             "iommu": IOMMU_MODE,
             "debug_kernel": bool(DEBUG_KERNEL),
+            "sanitizer_profile": SANITIZER_PROFILE,
+            "fault_inject_sweep": FAULT_INJECT_SWEEP,
             "balloon": bool(BALLOON),
             "l1_vcpus": L1_VCPUS,
             "l1_ram_mib": L1_RAM_MIB,
@@ -1353,7 +1622,9 @@ def build_and_write_report(boot_secs_val: float | None, init_ok_val: bool, rc: i
     print("\n=== QEMU AIRLOCK STRESS REPORT ===")
     print(f"Status:            {report['status']}")
     print(f"Topology:          {NET_VMS} net + {CHURN_VMS} churn + {BG_VMS} bg ({total_vcpus_l2} L2 vCPUs on {L1_VCPUS} L1 vCPUs = {report['config']['cpu_oversub_ratio']}x CPU; {total_ram_l2_mib} MiB / {L1_RAM_MIB} MiB = {report['config']['mem_oversub_ratio']}x RAM)")
-    print(f"L1 Kernel/Module:  insmod={stats['l1_insmod_ok']} rmmod={stats['l1_rmmod_ok']} reload_cycles={stats['reload_cycles_ok']}/{RELOAD_CYCLES} smoke_fails={stats['reload_smoke_fails']} taint={stats['l1_taint_final']} linmem_kib={stats['linmem_committed_kib']}")
+    print(f"L1 Kernel/Module:  profile={SANITIZER_PROFILE} insmod={stats['l1_insmod_ok']} rmmod={stats['l1_rmmod_ok']} reload_cycles={stats['reload_cycles_ok']}/{RELOAD_CYCLES} smoke_fails={stats['reload_smoke_fails']} taint={stats['l1_taint_final']} linmem_kib={stats['linmem_committed_kib']}")
+    if FAULT_INJECT_SWEEP > 0:
+        print(f"Fault Injection:   sweep={FAULT_INJECT_SWEEP} ok={stats['fault_inject_ok']} fail={stats['fault_inject_fail']} airlock_ioc_err={stats['fault_inject_airlock_err']} post_linmem_kib={stats['fi_post_linmem_committed_kib']}")
     print(f"Networking:        streams_ok={stats['net_stream_ok']} tx_mib={stats['net_bytes_tx_to_guest'] / (1024*1024):.2f} rx_mib={stats['net_bytes_rx_from_guest'] / (1024*1024):.2f} sha_mismatches={len(stats['net_sha_mismatches'])} flaps={stats['flaps_triggered']}")
     print(f"Churn VMs:         up={stats['churn_up_events']} killed={stats['churn_killed_events']} dup_bdf_races={stats['dup_bdf_races']} early_fails={stats['churn_early_fails']}")
     if OOM_PROTECT_NET:
@@ -1372,6 +1643,10 @@ stats = {
     "reload_smoke_fails": 0,
     "l1_taint_final": None,
     "linmem_committed_kib": None,
+    "fi_post_linmem_committed_kib": None,
+    "fault_inject_ok": 0,
+    "fault_inject_fail": 0,
+    "fault_inject_airlock_err": 0,
     "churn_up_events": 0,
     "churn_killed_events": 0,
     "churn_early_fails": 0,
@@ -1453,6 +1728,14 @@ def serial_reader():
                             stats["l1_taint_final"] = line.split("=", 1)[1].strip()
                         elif line.startswith("linmem_committed_kib="):
                             stats["linmem_committed_kib"] = line.split("=", 1)[1].strip()
+                        elif line.startswith("fi_post_linmem_committed_kib="):
+                            stats["fi_post_linmem_committed_kib"] = line.split("=", 1)[1].strip()
+                        elif line.startswith("FAULT_INJECT_SWEEP_DONE "):
+                            m = re.search(r"ok=(\d+)\s+fail=(\d+)\s+airlock_ioc_err=(\d+)", line)
+                            if m:
+                                stats["fault_inject_ok"] = int(m.group(1))
+                                stats["fault_inject_fail"] = int(m.group(2))
+                                stats["fault_inject_airlock_err"] = int(m.group(3))
                         elif line.strip() == "STRESS_TEARDOWN_DONE":
                             teardown_ev.set()
     finally:
@@ -1474,7 +1757,7 @@ signal.signal(signal.SIGINT, handle_sig)
 signal.signal(signal.SIGTERM, handle_sig)
 
 t_start = time.monotonic()
-boot_timeout = 180.0 if DEBUG_KERNEL else 120.0
+boot_timeout = max(180.0, 180.0 + FAULT_INJECT_SWEEP * 3.0) if DEBUG_KERNEL else 120.0
 boot_deadline = t_start + boot_timeout
 while not ready_ev.is_set():
     with state_lock:
