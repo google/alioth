@@ -399,6 +399,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
         // Reserve 8 MiB page-aligned headroom beyond initial linear memory so shared memory fits
         // cleanly in Motor OS's kernel heap without reserving 2 GiB upfront.
         config.memory_reservation_for_growth(8 << 20);
+        config.asan_compatible_code(true);
         config.with_host_memory(Arc::new(MotorMemoryCreator {
             growth_headroom: 8 << 20,
         }));

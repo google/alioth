@@ -410,6 +410,7 @@ impl CachedCwasm {
         config.memory_guard_size(0);
         config.memory_reservation(0);
         config.memory_reservation_for_growth(8 << 20);
+        config.asan_compatible_code(true);
         config.with_host_memory(Arc::new(LinuxMemoryCreator {
             growth_headroom: 8 << 20,
         }));

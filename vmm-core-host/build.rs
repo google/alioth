@@ -114,6 +114,9 @@ fn main() {
     motor_config.memory_init_cow(false);
     motor_config.memory_guard_size(0);
     motor_config.memory_reservation(0);
+    // Allow the same precompiled `vmm-core-motor.cwasm` to deserialize inside both normal and
+    // KASAN (`-Zsanitizer=kernel-address`) Ring-0 `airlock.ko` builds (no Wasm stack-switching).
+    motor_config.asan_compatible_code(true);
     motor_config
         .target("x86_64-unknown-none")
         .expect("Failed to configure Wasmtime x86_64-unknown-none target");

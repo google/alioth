@@ -1110,7 +1110,7 @@ done
 echo "L1_TAINT_FINAL=$(cat /proc/sys/kernel/tainted)"
 free -m
 echo "=== L1 DMESG SUMMARY ==="
-dmesg | grep -E "airlock:|BUG:|WARNING:|KASAN:|possible circular locking|inconsistent lock state|INFO:|Call Trace|Oops|panic|soft lockup|hung_task|atomic|DMAR|virtio_iommu" | tail -n 120 || true
+dmesg | grep -E "airlock:|BUG:|WARNING:|KASAN:|UBSAN:|DMA-API:|ODEBUG:|unreferenced object|possible circular locking|inconsistent lock state|INFO:|Call Trace|Oops|panic|soft lockup|hung_task|atomic|DMAR|virtio_iommu" | tail -n 120 || true
 echo "STRESS_TEARDOWN_DONE"
 poweroff -f
 """
@@ -1192,6 +1192,10 @@ CRASH_PATTERNS = [
     ("KERNEL_PANIC", re.compile(r"Kernel panic\b")),
     ("KERNEL_BUG", re.compile(r"\bBUG:\s")),
     ("KASAN", re.compile(r"BUG:\s*KASAN:|KASAN:")),
+    ("UBSAN", re.compile(r"\bUBSAN:")),
+    ("DMA_API_DEBUG", re.compile(r"\bDMA-API:(?! preallocated \d+ debug entries| debugging enabled by kernel config| dma_debug_entry pool grown to )")),
+    ("DEBUG_OBJECTS", re.compile(r"\bODEBUG:")),
+    ("KMEMLEAK", re.compile(r"unreferenced object 0x")),
     ("OOPS", re.compile(r"\bOops:\s")),
     ("LOCKDEP_SPLAT", re.compile(r"possible circular locking|possible irq lock inversion|inconsistent lock state|INFO: suspicious RCU|DEBUG_LOCKS_WARN_ON")),
     ("ATOMIC_SLEEP", re.compile(r"sleeping function called from invalid context|scheduling while atomic")),

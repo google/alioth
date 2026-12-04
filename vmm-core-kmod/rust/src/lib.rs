@@ -56,6 +56,7 @@ fn verify_wasmtime_engine_boot() -> Result<(), alloc::string::String> {
     cfg.memory_init_cow(false);
     cfg.memory_guard_size(0);
     cfg.memory_reservation(0);
+    cfg.asan_compatible_code(true);
     unsafe {
         cfg.x86_float_abi_ok(true);
     }

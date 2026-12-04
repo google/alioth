@@ -158,6 +158,7 @@ cat > "$TARGET_JSON" <<EOF
   "panic-strategy": "abort",
   "relocation-model": "static",
   "rustc-abi": "softfloat",
+  "supported-sanitizers": ["kcfi", "kernel-address"],
   "target-pointer-width": 64
 }
 EOF
@@ -173,6 +174,55 @@ if has_kcfg CONFIG_CALL_PADDING; then
     PAD_BYTES="$(get_kcfg_val CONFIG_FUNCTION_PADDING_BYTES)"
     PAD_BYTES="${PAD_BYTES:-16}"
     KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Zpatchable-function-entry=${PAD_BYTES},${PAD_BYTES}"
+fi
+
+add_rustc_llvm_arg() {
+    if RUSTC_BOOTSTRAP=1 rustc - --crate-name ___ --print=file-names --sysroot=/dev/null \
+        -Zunstable-options --target "$TARGET_JSON" -Cllvm-args="-$1" </dev/null >/dev/null 2>&1; then
+        KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Cllvm-args=-$1"
+    fi
+}
+
+# Match Linux Kbuild Rust sanitizer & coverage instrumentation (`scripts/Makefile.kasan`,
+# `scripts/Makefile.kcov`, and `Makefile`).
+if has_kcfg CONFIG_KASAN && has_kcfg CONFIG_KASAN_GENERIC; then
+    KASAN_SHADOW_OFFSET="$(get_kcfg_val CONFIG_KASAN_SHADOW_OFFSET)"
+    KASAN_SHADOW_OFFSET="${KASAN_SHADOW_OFFSET:-0xdffffc0000000000}"
+    if has_kcfg CONFIG_KASAN_INLINE; then
+        KASAN_CALL_THRESHOLD=10000
+    else
+        KASAN_CALL_THRESHOLD=0
+    fi
+    if has_kcfg CONFIG_KASAN_STACK; then
+        KASAN_STACK=1
+    else
+        KASAN_STACK=0
+    fi
+    KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Zsanitizer=kernel-address -Zsanitizer-recover=kernel-address"
+    add_rustc_llvm_arg "asan-mapping-offset=${KASAN_SHADOW_OFFSET}"
+    add_rustc_llvm_arg "asan-instrumentation-with-call-threshold=${KASAN_CALL_THRESHOLD}"
+    add_rustc_llvm_arg "asan-stack=${KASAN_STACK}"
+    add_rustc_llvm_arg "asan-instrument-allocas=1"
+    add_rustc_llvm_arg "asan-instrument-dynamic-allocas=1"
+    add_rustc_llvm_arg "asan-globals=1"
+    add_rustc_llvm_arg "asan-kernel-mem-intrinsic-prefix=1"
+fi
+
+if has_kcfg CONFIG_KCOV; then
+    KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Cpasses=sancov-module"
+    add_rustc_llvm_arg "sanitizer-coverage-level=3"
+    add_rustc_llvm_arg "sanitizer-coverage-trace-pc"
+    if has_kcfg CONFIG_KCOV_ENABLE_COMPARISONS; then
+        add_rustc_llvm_arg "sanitizer-coverage-trace-compares"
+    fi
+fi
+
+if has_kcfg CONFIG_CFI || has_kcfg CONFIG_CFI_CLANG; then
+    KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Zsanitizer=kcfi -Zsanitizer-cfi-normalize-integers -Zmerge-functions=disabled"
+fi
+
+if has_kcfg CONFIG_KASAN || has_kcfg CONFIG_UBSAN || has_kcfg CONFIG_PROVE_LOCKING || [[ "${AIRLOCK_RUST_DEBUG_CHECKS:-0}" == "1" ]]; then
+    KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Zub-checks=y -Coverflow-checks=y -Cdebug-assertions=y"
 fi
 
 echo "[airlock-build] Compiling airlock-rust staticlib for KDIR=$KDIR ..."
