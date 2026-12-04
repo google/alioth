@@ -1885,8 +1885,14 @@ pub mod abi {
         pub i2c_entries: [IoToCoreEntry; RING_CAPACITY],
     }
 
+    #[cfg(not(any(miri, fuzzing)))]
     pub const BRIDGE_SHM_MAX_LOCK_SPINS: u32 = 2_000_000;
+    #[cfg(any(miri, fuzzing))]
+    pub const BRIDGE_SHM_MAX_LOCK_SPINS: u32 = 64;
+    #[cfg(not(any(miri, fuzzing)))]
     pub const BRIDGE_SHM_MAX_FULL_SPINS: u32 = 1_000_000;
+    #[cfg(any(miri, fuzzing))]
+    pub const BRIDGE_SHM_MAX_FULL_SPINS: u32 = 64;
 
     #[inline]
     pub fn try_spin_lock(lock: &AtomicU32, max_spins: u32) -> bool {

@@ -1,0 +1,30 @@
+[package]
+name = "alioth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vmm-core = { path = "../vmm-core" }
+
+[[bin]]
+name = "fuzz_verify_no_fp"
+path = "fuzz_targets/fuzz_verify_no_fp.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_bridge_shm"
+path = "fuzz_targets/fuzz_bridge_shm.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_insn_decode"
+path = "fuzz_targets/fuzz_insn_decode.rs"
+doc = false

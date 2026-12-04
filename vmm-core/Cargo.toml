@@ -11,3 +11,6 @@ bitfield.workspace = true
 bitflags.workspace = true
 log.workspace = true
 zerocopy.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

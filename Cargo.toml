@@ -15,6 +15,7 @@ exclude = [
     "tests/motor-io-host",
     "tests/test-init",
     "vmm-core-kmod/rust",
+    "fuzz",
 ]
 
 [workspace.package]
