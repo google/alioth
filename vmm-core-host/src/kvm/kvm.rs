@@ -141,6 +141,7 @@ impl SharedCoreBridge {
     }
 
     pub fn wake_ctrl_rx(&self) {
+        let _guard = self.ctrl_rx.lock();
         self.bridge_stopped.store(true, Ordering::Release);
         self.ctrl_rx_cv.notify_all();
     }
@@ -458,12 +459,14 @@ pub(crate) fn spawn_i2c_listener(
                         IO_MSG_SERIAL_RX => {
                             let len = (entry.queue_index as usize).min(entry.data.len());
                             if len > 0 {
-                                bridge.ctrl_rx.lock().push_back(entry);
+                                let mut rx = bridge.ctrl_rx.lock();
+                                rx.push_back(entry);
                                 bridge.ctrl_rx_cv.notify_all();
                             }
                         }
                         IO_MSG_REQUEST_SHUTDOWN => {
-                            bridge.ctrl_rx.lock().push_back(entry);
+                            let mut rx = bridge.ctrl_rx.lock();
+                            rx.push_back(entry);
                             unsafe {
                                 (*shm).shutdown_requested.store(1, Ordering::Release);
                             }
@@ -475,6 +478,7 @@ pub(crate) fn spawn_i2c_listener(
                 }
 
                 if unsafe { (*shm).shutdown_requested.load(Ordering::Acquire) != 0 } {
+                    let _guard = bridge.ctrl_rx.lock();
                     bridge.ctrl_rx_cv.notify_all();
                     return;
                 }

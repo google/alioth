@@ -574,7 +574,10 @@ impl KvmVcpu {
     }
 
     pub(super) fn set_immediate_exit(&mut self, enable: bool) {
-        self.kvm_run.immediate_exit = enable as u8;
+        unsafe {
+            (*(&mut self.kvm_run.immediate_exit as *mut u8 as *const std::sync::atomic::AtomicU8))
+                .store(enable as u8, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub(super) fn entry_io(&mut self, data: u32) {

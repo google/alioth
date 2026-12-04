@@ -884,6 +884,14 @@ fn worker_stack_top_from_desc(
     Ok(slot_off + desc.stack_stride)
 }
 
+fn kick_peer_vcpus<H: VmmHostRunner + ?Sized>(host: &H, self_id: u32, num_cpus: u32) {
+    for peer in 0..num_cpus {
+        if peer != self_id {
+            let _ = host.vcpu_kick(peer);
+        }
+    }
+}
+
 /// Instantiate `#![no_std]` `vmm-core` (zero WASI imports) and drive the host-owned
 /// per-vCPU and bridge-RX execution loops against any [`VmmHostRunner`] and [`VmmCoreBridge`].
 pub fn run_wasm_core<H: VmmHostRunner + ?Sized, B: VmmCoreBridge + ?Sized>(
@@ -1057,6 +1065,9 @@ pub fn run_wasm_core<H: VmmHostRunner + ?Sized, B: VmmCoreBridge + ?Sized>(
                             let comm_off = comm_base_start + (idx * size_of::<VcpuCommPage>());
 
                             loop {
+                                if round_action_ref.load(Ordering::Acquire) != ROUND_CONTINUE {
+                                    return Ok(());
+                                }
                                 {
                                     // Safety: `comm_page[vcpu_id]` is 64-byte aligned, in-bounds of
                                     // `SharedMemory`, and exclusively accessed by this host vCPU
@@ -1083,6 +1094,7 @@ pub fn run_wasm_core<H: VmmHostRunner + ?Sized, B: VmmCoreBridge + ?Sized>(
                                     Ok(VmAction::Continue) => {}
                                     Ok(VmAction::Shutdown) => {
                                         round_action_ref.store(ROUND_SHUTDOWN, Ordering::Release);
+                                        kick_peer_vcpus(host_vcpu.as_ref(), vcpu_id, num_cpus);
                                         return Ok(());
                                     }
                                     Ok(VmAction::Reboot) => {
@@ -1092,6 +1104,7 @@ pub fn run_wasm_core<H: VmmHostRunner + ?Sized, B: VmmCoreBridge + ?Sized>(
                                             Ordering::AcqRel,
                                             Ordering::Acquire,
                                         );
+                                        kick_peer_vcpus(host_vcpu.as_ref(), vcpu_id, num_cpus);
                                         return Ok(());
                                     }
                                     Err(e) => {
@@ -1104,11 +1117,7 @@ pub fn run_wasm_core<H: VmmHostRunner + ?Sized, B: VmmCoreBridge + ?Sized>(
                         })();
                         if res.is_err() {
                             round_action_ref.store(ROUND_SHUTDOWN, Ordering::Release);
-                            for peer in 0..num_cpus {
-                                if peer != vcpu_id {
-                                    let _ = host_vcpu.vcpu_kick(peer);
-                                }
-                            }
+                            kick_peer_vcpus(host_vcpu.as_ref(), vcpu_id, num_cpus);
                         }
                         (res, (store, instance, stack_top))
                     })
