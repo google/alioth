@@ -2167,13 +2167,15 @@ u64 airlock_kapi_pinned_page_phys(const struct airlock_pinned_mem *mem, u64 page
     return p ? page_to_phys(p) : 0;
 }
 
-static struct page *airlock_fault_one_page_locked(struct airlock_pinned_mem *mem,
-                                                  unsigned long page_idx)
+static struct page *airlock_fault_one_page(struct airlock_pinned_mem *mem,
+                                           unsigned long page_idx)
 {
-    struct page *p = mem->pages[page_idx];
+    struct page *p = smp_load_acquire(&mem->pages[page_idx]);
 
     if (likely(p))
         return p;
+    if (fatal_signal_pending(current))
+        return ERR_PTR(-EINTR);
 
     if (mem->shmem_file) {
         struct address_space *mapping = mem->shmem_file->f_mapping;
@@ -2203,13 +2205,16 @@ static struct page *airlock_fault_one_page_locked(struct airlock_pinned_mem *mem
             return ERR_PTR(-EIO);
         }
 
+        mutex_lock(&mem->fault_lock);
         for (fi = ov_start; fi < ov_end; fi++) {
             if (!mem->pages[fi - mem_start])
                 filled++;
         }
         if (filled == 0) {
+            p = smp_load_acquire(&mem->pages[page_idx]);
+            mutex_unlock(&mem->fault_lock);
             folio_put(folio);
-            return mem->pages[page_idx];
+            return p;
         }
         if (filled > 1)
             folio_ref_add(folio, (int)(filled - 1));
@@ -2225,8 +2230,11 @@ static struct page *airlock_fault_one_page_locked(struct airlock_pinned_mem *mem
                 smp_store_release(&mem->pages[dst_idx],
                                   folio_page(folio, fi - f_start));
         }
-        return mem->pages[page_idx];
+        p = mem->pages[page_idx];
+        mutex_unlock(&mem->fault_lock);
+        return p;
     } else {
+        struct page *existing;
         int locked = 1;
         long ret;
 
@@ -2240,10 +2248,18 @@ static struct page *airlock_fault_one_page_locked(struct airlock_pinned_mem *mem
             mmap_read_unlock(mem->mm);
         if (ret != 1)
             return ERR_PTR(ret < 0 ? (int)ret : -EFAULT);
-    }
 
-    smp_store_release(&mem->pages[page_idx], p);
-    return p;
+        mutex_lock(&mem->fault_lock);
+        existing = mem->pages[page_idx];
+        if (existing) {
+            mutex_unlock(&mem->fault_lock);
+            unpin_user_page(p);
+            return existing;
+        }
+        smp_store_release(&mem->pages[page_idx], p);
+        mutex_unlock(&mem->fault_lock);
+        return p;
+    }
 }
 
 static bool airlock_check_2m_block(const struct airlock_pinned_mem *mem,
@@ -2296,9 +2312,7 @@ u64 airlock_kapi_fault_page_phys(struct airlock_pinned_mem *mem, u64 page_idx)
         return 0;
 
     wasm_saved = airlock_wasm_sleep_begin();
-    mutex_lock(&mem->fault_lock);
-    p = airlock_fault_one_page_locked(mem, (unsigned long)page_idx);
-    mutex_unlock(&mem->fault_lock);
+    p = airlock_fault_one_page(mem, (unsigned long)page_idx);
     airlock_wasm_sleep_end(wasm_saved);
 
     return !IS_ERR_OR_NULL(p) ? page_to_phys(p) : 0;
@@ -2354,22 +2368,15 @@ int airlock_kapi_fault_page_or_2m_phys(struct airlock_pinned_mem *mem,
         return -EFAULT;
 
     wasm_saved = airlock_wasm_sleep_begin();
-    mutex_lock(&mem->fault_lock);
-    p = airlock_fault_one_page_locked(mem, page_idx);
-    if (IS_ERR_OR_NULL(p)) {
-        mutex_unlock(&mem->fault_lock);
-        airlock_wasm_sleep_end(wasm_saved);
+    p = airlock_fault_one_page(mem, page_idx);
+    airlock_wasm_sleep_end(wasm_saved);
+    if (IS_ERR_OR_NULL(p))
         return p ? (int)PTR_ERR(p) : -EFAULT;
-    }
     if (allow_2m && airlock_check_2m_block(mem, base_idx, p, &base_phys)) {
-        mutex_unlock(&mem->fault_lock);
-        airlock_wasm_sleep_end(wasm_saved);
         *out_phys = base_phys;
         *out_is_2m = true;
         return 0;
     }
-    mutex_unlock(&mem->fault_lock);
-    airlock_wasm_sleep_end(wasm_saved);
 
     *out_phys = (u64)page_to_phys(p);
     *out_is_2m = false;
@@ -2389,12 +2396,15 @@ int airlock_kapi_fault_range(struct airlock_pinned_mem *mem, u64 start_page, u64
         return 0;
 
     wasm_saved = airlock_wasm_sleep_begin();
-    mutex_lock(&mem->fault_lock);
     for (i = 0; i < nr_pages; i++) {
         u64 idx = start_page + i;
 
+        if (fatal_signal_pending(current)) {
+            ret = -EINTR;
+            break;
+        }
         if (!smp_load_acquire(&mem->pages[idx])) {
-            struct page *fp = airlock_fault_one_page_locked(mem, (unsigned long)idx);
+            struct page *fp = airlock_fault_one_page(mem, (unsigned long)idx);
 
             if (IS_ERR_OR_NULL(fp)) {
                 ret = fp ? (int)PTR_ERR(fp) : -EFAULT;
@@ -2404,7 +2414,6 @@ int airlock_kapi_fault_range(struct airlock_pinned_mem *mem, u64 start_page, u64
         if ((i & 1023ULL) == 1023ULL)
             cond_resched();
     }
-    mutex_unlock(&mem->fault_lock);
     airlock_wasm_sleep_end(wasm_saved);
     return ret;
 }
