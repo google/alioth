@@ -193,10 +193,16 @@ bool airlock_kapi_need_resched(void)
     return need_resched() || signal_pending(current) || kthread_should_stop();
 }
 
+static inline bool airlock_task_aborting(void)
+{
+    return fatal_signal_pending(current) ||
+           ((current->flags & PF_KTHREAD) && kthread_should_stop());
+}
+
 int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **out_virt)
 {
     struct page *p;
-    gfp_t gfp = (in_atomic() ? GFP_ATOMIC : GFP_KERNEL) | __GFP_ZERO;
+    gfp_t gfp = (in_atomic() ? GFP_ATOMIC : (GFP_KERNEL | __GFP_RETRY_MAYFAIL)) | __GFP_ZERO;
 
     p = (nid < 0) ? alloc_pages(gfp, order) : alloc_pages_node(nid, gfp, order);
     if (!p)
@@ -1961,20 +1967,21 @@ int airlock_kapi_linmem_grow(struct airlock_linmem *mem, size_t new_bytes)
     wasm_saved = airlock_wasm_sleep_begin();
 
     for (i = old_pages; i < new_pages; i++) {
-        mem->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (airlock_task_aborting()) {
+            err = -EINTR;
+            goto err_free_new_pages;
+        }
+        mem->pages[i] = alloc_page(GFP_KERNEL | __GFP_ZERO | __GFP_RETRY_MAYFAIL);
         if (!mem->pages[i]) {
-            for (j = old_pages; j < i; j++) {
-                __free_page(mem->pages[j]);
-                mem->pages[j] = NULL;
-            }
-            airlock_wasm_sleep_end(wasm_saved);
-            return -ENOMEM;
+            err = -ENOMEM;
+            goto err_free_new_pages;
         }
     }
 
     err = airlock_linmem_map_rw_range(mem, old_pages, new_pages);
     if (err) {
-        for (j = old_pages; j < new_pages; j++) {
+err_free_new_pages:
+        for (j = old_pages; j < i; j++) {
             __free_page(mem->pages[j]);
             mem->pages[j] = NULL;
         }
@@ -2181,7 +2188,7 @@ static struct page *airlock_fault_one_page(struct airlock_pinned_mem *mem,
 
     if (likely(p))
         return p;
-    if (fatal_signal_pending(current))
+    if (airlock_task_aborting())
         return ERR_PTR(-EINTR);
 
     if (mem->shmem_file) {
@@ -2191,7 +2198,8 @@ static struct page *airlock_fault_one_page(struct airlock_pinned_mem *mem,
         unsigned long nr, filled = 0;
         pgoff_t f_start, f_end, mem_start, mem_end, ov_start, ov_end, fi;
 
-        folio = shmem_read_folio_gfp(mapping, file_pgoff, mapping_gfp_mask(mapping));
+        folio = shmem_read_folio_gfp(mapping, file_pgoff,
+                                     mapping_gfp_mask(mapping) | __GFP_RETRY_MAYFAIL);
         if (IS_ERR(folio))
             return ERR_CAST(folio);
 
@@ -2406,7 +2414,7 @@ int airlock_kapi_fault_range(struct airlock_pinned_mem *mem, u64 start_page, u64
     for (i = 0; i < nr_pages; i++) {
         u64 idx = start_page + i;
 
-        if (fatal_signal_pending(current)) {
+        if (airlock_task_aborting()) {
             ret = -EINTR;
             break;
         }
