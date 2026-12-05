@@ -441,33 +441,32 @@ impl Board {
             }
             VmExit::SysReg { id: sr_id, write } => match write {
                 None => {
-                    let val = if self.config.guest_arch != ARCH_AARCH64 && sr_id == msr::IA32_EFER {
-                        comm.x86().efer
+                    let (val, fault) = if self.config.guest_arch == ARCH_AARCH64 {
+                        (self.arch.read_msr(id, sr_id), false)
+                    } else if sr_id == msr::IA32_EFER {
+                        (comm.x86().efer, false)
+                    } else if let Some(v) = self.arch.try_read_msr(id, sr_id) {
+                        (v, false)
                     } else {
-                        self.arch.read_msr(id, sr_id)
+                        (0, true)
                     };
                     (
                         VmAction::Continue,
-                        VmEntry::SysReg {
-                            data: val,
-                            fault: false,
-                        },
+                        VmEntry::SysReg { data: val, fault },
                     )
                 }
                 Some(val) => {
-                    if self.config.guest_arch != ARCH_AARCH64 && sr_id == msr::IA32_EFER {
+                    let fault = if self.config.guest_arch == ARCH_AARCH64 {
+                        self.arch.write_msr(id, sr_id, val);
+                        false
+                    } else if sr_id == msr::IA32_EFER {
                         comm.x86_mut().efer = val;
                         comm.dirty_regs |= SYNC_SYSREGS;
+                        false
                     } else {
-                        self.arch.write_msr(id, sr_id, val);
-                    }
-                    (
-                        VmAction::Continue,
-                        VmEntry::SysReg {
-                            data: 0,
-                            fault: false,
-                        },
-                    )
+                        !self.arch.try_write_msr(id, sr_id, val)
+                    };
+                    (VmAction::Continue, VmEntry::SysReg { data: 0, fault })
                 }
             },
             VmExit::Hypercall { nr, arg0: _ } => match nr as u32 {
@@ -757,6 +756,23 @@ mod tests {
             VmEntry::SysReg {
                 data: 0x0000_0002_0000_0007,
                 fault: false,
+            }
+        );
+
+        // Unimplemented MSR reads/writes must request `#GP(0)` injection (`fault: true`).
+        comm.exit = VmExitAbi::from_exit(VmExit::SysReg {
+            id: 0xdead_beef,
+            write: None,
+        });
+        assert_eq!(
+            board.handle_vcpu_exit(1, &mut comm).unwrap(),
+            VmAction::Continue
+        );
+        assert_eq!(
+            comm.entry.to_entry(),
+            VmEntry::SysReg {
+                data: 0,
+                fault: true,
             }
         );
 

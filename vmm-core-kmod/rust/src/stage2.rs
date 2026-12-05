@@ -14,7 +14,8 @@ use vmm_core::host::{GpaMapFlags, HvError, HvResult, IommuProt, MemAllocFlags, M
 
 use crate::kapi::{
     airlock_kapi_alloc_contig_pages, airlock_kapi_free_contig_pages, airlock_kapi_phys_to_virt,
-    try_vec_none, try_vec_with_capacity, KernelMutex, LockClass, PinnedUserMem, PAGE_SIZE_4K,
+    ept_cap_msr, host_cr4_la57, try_vec_none, try_vec_with_capacity, KernelMutex, LockClass,
+    PinnedUserMem, PAGE_SIZE_4K,
 };
 
 const MAX_MEM_OBJS: usize = 64;
@@ -50,7 +51,6 @@ const EPT_PS: u64 = 1 << 7;
 const EPT_DIR_FLAGS: u64 = EPT_READ | EPT_WRITE | EPT_EXEC;
 const EPT_PRESENT_MASK: u64 = EPT_READ | EPT_WRITE | EPT_EXEC;
 
-const MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x0000_048c;
 const X86_MSI_IOVA_START: u64 = 0xfee0_0000;
 const X86_MSI_IOVA_END: u64 = 0xfef0_0000;
 
@@ -136,21 +136,6 @@ impl Stage2Format {
     }
 }
 
-#[inline]
-fn ept_cap_msr() -> u64 {
-    let (lo, hi): (u32, u32);
-    unsafe {
-        core::arch::asm!(
-            "rdmsr",
-            in("ecx") MSR_IA32_VMX_EPT_VPID_CAP,
-            out("eax") lo,
-            out("edx") hi,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    ((hi as u64) << 32) | (lo as u64)
-}
-
 /// Optional per-VM IOMMU DMA-mapping ops wired by `pci_host.rs` when `STAGE2_SHARED` is active.
 pub trait Stage2IommuOps: Send + Sync {
     fn map_dma(&self, gpa: u64, hpa: u64, size: u64, prot: IommuProt) -> HvResult<()>;
@@ -231,15 +216,6 @@ struct Stage2Inner {
     objs: Vec<Option<MemObj>>,
     slots: Vec<Option<SlotMapping>>,
     iommu_ops: Option<alloc::sync::Arc<dyn Stage2IommuOps>>,
-}
-
-#[inline]
-fn host_cr4_la57() -> bool {
-    let cr4: u64;
-    unsafe {
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-    }
-    (cr4 & (1 << 12)) != 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -348,6 +324,34 @@ impl Stage2Mmu {
 
     pub fn tlb_gen(&self) -> u64 {
         self.tlb_gen.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_is_2m_mapped(&self, gpa: u64) -> bool {
+        let fmt = self.format;
+        let ps_bit = fmt.ps_bit();
+        let inner = self.inner.lock();
+        let l4 = unsafe { NptTable::from_phys(inner.l4_phys) };
+        let e4 = l4.entries[((gpa >> 39) & 0x1ff) as usize];
+        if !fmt.is_present(e4) {
+            return false;
+        }
+        let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
+        let e3 = l3.entries[((gpa >> 30) & 0x1ff) as usize];
+        if !fmt.is_present(e3) {
+            return false;
+        }
+        let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
+        let e2 = l2.entries[((gpa >> 21) & 0x1ff) as usize];
+        fmt.is_present(e2) && (e2 & ps_bit) != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_unmap_subrange(&self, gpa: u64, size: u64) {
+        let inner = self.inner.lock();
+        Self::unmap_stage2_range(self.format, inner.l4_phys, gpa, size);
+        drop(inner);
+        self.tlb_gen.fetch_add(1, Ordering::AcqRel);
     }
 
     fn obj_page_phys(&self, inner: &Stage2Inner, obj: MemObjId, page_idx: usize) -> Option<u64> {

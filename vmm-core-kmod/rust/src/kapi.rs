@@ -641,6 +641,31 @@ pub fn pvclock_snapshot() -> (u64, u64, u64, u32, i8) {
     (boot_wall_ns, mono_ns, tsc_ts, mul, shift)
 }
 
+#[inline]
+pub fn host_cr4_la57() -> bool {
+    let cr4: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    (cr4 & (1 << 12)) != 0
+}
+
+#[inline]
+pub fn ept_cap_msr() -> u64 {
+    const MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x0000_048c;
+    let (lo, hi): (u32, u32);
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") MSR_IA32_VMX_EPT_VPID_CAP,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
 // ============================================================================
 // RAII Wrappers for Contiguous Kernel Pages, Pinned User Memory, WaitQueue, Eventfd
 // ============================================================================

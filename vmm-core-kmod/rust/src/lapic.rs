@@ -129,6 +129,7 @@ pub struct VcpuLapic {
     count_deadline_tsc: AtomicU64,
     count_period_tsc: AtomicU64,
     tsc_deadline: AtomicU64,
+    tsc_offset: AtomicU64,
     irr: [AtomicU64; 4],
     isr: [AtomicU64; 4],
     mp_state: AtomicU32,
@@ -175,6 +176,7 @@ impl VcpuLapic {
             count_deadline_tsc: AtomicU64::new(0),
             count_period_tsc: AtomicU64::new(0),
             tsc_deadline: AtomicU64::new(0),
+            tsc_offset: AtomicU64::new(0),
             irr: [const { AtomicU64::new(0) }; 4],
             isr: [const { AtomicU64::new(0) }; 4],
             mp_state: AtomicU32::new(initial_mp),
@@ -356,13 +358,23 @@ impl VcpuLapic {
         }
     }
 
+    #[inline]
+    pub fn set_tsc_offset(&self, offset: u64) {
+        self.tsc_offset.store(offset, Ordering::Release);
+    }
+
+    #[inline]
+    fn guest_tsc_now(&self) -> u64 {
+        rdtsc_now().wrapping_add(self.tsc_offset.load(Ordering::Acquire))
+    }
+
     pub fn poll_timer(&self) {
         let lvt = self.lvt_timer.load(Ordering::Acquire);
         match lvt & LVT_TIMER_MODE_MASK {
             LVT_TIMER_MODE_TSC_DEADLINE => {
                 let dl = self.tsc_deadline.load(Ordering::Acquire);
                 if dl != 0
-                    && rdtsc_now() >= dl
+                    && self.guest_tsc_now() >= dl
                     && self
                         .tsc_deadline
                         .compare_exchange(dl, 0, Ordering::AcqRel, Ordering::Relaxed)
@@ -413,17 +425,20 @@ impl VcpuLapic {
         if (lvt & LVT_MASKED) != 0 {
             return None;
         }
-        let dl = match lvt & LVT_TIMER_MODE_MASK {
-            LVT_TIMER_MODE_TSC_DEADLINE => self.tsc_deadline.load(Ordering::Acquire),
-            LVT_TIMER_MODE_ONESHOT | LVT_TIMER_MODE_PERIODIC => {
-                self.count_deadline_tsc.load(Ordering::Acquire)
-            }
-            _ => 0,
+        let (dl, now) = match lvt & LVT_TIMER_MODE_MASK {
+            LVT_TIMER_MODE_TSC_DEADLINE => (
+                self.tsc_deadline.load(Ordering::Acquire),
+                self.guest_tsc_now(),
+            ),
+            LVT_TIMER_MODE_ONESHOT | LVT_TIMER_MODE_PERIODIC => (
+                self.count_deadline_tsc.load(Ordering::Acquire),
+                rdtsc_now(),
+            ),
+            _ => (0, 0),
         };
         if dl == 0 {
             return None;
         }
-        let now = rdtsc_now();
         if now >= dl {
             Some(0)
         } else {

@@ -790,12 +790,14 @@ impl VmxVcpu {
                         self.state.tsc_offset = new_off;
                         self.guest_tsc_adjust = self.guest_tsc_adjust.wrapping_add(delta);
                         self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_TSC_OFFSET;
+                        lapic.set_tsc_offset(new_off);
                     }
                     MSR_IA32_TSC_ADJUST => {
                         let delta = v.wrapping_sub(self.guest_tsc_adjust);
                         self.guest_tsc_adjust = v;
                         self.state.tsc_offset = self.state.tsc_offset.wrapping_add(delta);
                         self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_TSC_OFFSET;
+                        lapic.set_tsc_offset(self.state.tsc_offset);
                     }
                     _ => {
                         let _ = lapic.try_wrmsr(msr, v);
@@ -879,9 +881,14 @@ impl VmxVcpu {
     }
 
     fn lookup_cpuid(&self, func: u32, index: u32) -> (u32, u32, u32, u32) {
+        let cr4 = self.state.cr4;
         for c in &self.cpuids {
-            let (c_func, c_idx, eax, ebx, ecx, edx) = c.x86_cpuid();
+            let (c_func, c_idx, eax, ebx, mut ecx, edx) = c.x86_cpuid();
             if c_func == func && (c_idx.is_none() || c_idx == Some(index)) {
+                if func == 0x1 && (ecx & (1 << 26)) != 0 {
+                    let osxsave = ((cr4 >> 18) & 1) as u32;
+                    ecx = (ecx & !(1 << 27)) | (osxsave << 27);
+                }
                 return (eax, ebx, ecx, edx);
             }
         }
@@ -968,6 +975,7 @@ impl VmxVcpu {
         comm: &mut VcpuCommPage,
     ) -> HvResult<FastExit> {
         self.flush_from_comm(comm);
+        lapic.set_tsc_offset(self.state.tsc_offset);
         lapic.clear_kick_flag();
 
         let cur_tlb_gen = stage2.tlb_gen();

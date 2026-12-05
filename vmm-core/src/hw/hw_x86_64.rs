@@ -293,6 +293,48 @@ pub struct ArchBoard {
     guest_msrs: Mutex<Vec<(VcpuId, u32, u64)>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EmulatedMsrKind {
+    /// Tracked read/write in per-vCPU `guest_msrs` (default value when unset).
+    TrackedRw(u64),
+    /// Read-as-zero, writes inject `#GP(0)`.
+    ReadOnlyZero,
+    /// Read-as-zero, writes ignored cleanly.
+    RazWi,
+}
+
+fn classify_emulated_msr(msr_idx: u32) -> Option<EmulatedMsrKind> {
+    match msr_idx {
+        0x17 | 0x10a => Some(EmulatedMsrKind::ReadOnlyZero),
+        0x10
+        | 0x3a
+        | 0x3b
+        | 0x48
+        | 0xc1..=0xc8
+        | 0x174..=0x176
+        | 0x186..=0x18d
+        | 0x1a0
+        | 0x1b0
+        | 0x1d9
+        | 0x1fc
+        | 0x200..=0x2ff
+        | 0x309..=0x30b
+        | 0x38d..=0x391
+        | 0xc000_0081..=0xc000_0084
+        | 0xc000_0100..=0xc000_0103 => Some(EmulatedMsrKind::TrackedRw(0)),
+        // Speculation prediction / flush commands, BIOS sig, SMM/platform info, APERF/MPERF, MCE
+        0x49 | 0x4b | 0x4e | 0x8b | 0x9b | 0xce | 0xe7 | 0xe8 | 0x10b | 0x179..=0x17c
+        | 0x400..=0x47f => Some(EmulatedMsrKind::RazWi),
+        // AMD performance counters, SYSCFG, HWCR, TOP_MEM, MMIO_CONF, VM_CR, OSVW, LS/IC/DE CFGs
+        0xc001_0000..=0xc001_0007 | 0xc001_0010 | 0xc001_0015 | 0xc001_0200..=0xc001_024f => {
+            Some(EmulatedMsrKind::TrackedRw(0))
+        }
+        0xc001_001a | 0xc001_001d | 0xc001_001f | 0xc001_0058 | 0xc001_0114
+        | 0xc001_0140..=0xc001_0143 | 0xc001_1020..=0xc001_102f => Some(EmulatedMsrKind::RazWi),
+        _ => None,
+    }
+}
+
 impl ArchBoard {
     pub fn new(hv: &dyn VmmHostCore) -> Result<Self> {
         let mut hdr = HvArchHeader::default();
@@ -330,24 +372,50 @@ impl ArchBoard {
         (0, 0, 0, 0)
     }
 
+    pub fn try_read_msr(&self, vcpu: VcpuId, msr_idx: u32) -> Option<u64> {
+        let kind = classify_emulated_msr(msr_idx)?;
+        match kind {
+            EmulatedMsrKind::ReadOnlyZero | EmulatedMsrKind::RazWi => Some(0),
+            EmulatedMsrKind::TrackedRw(default) => {
+                let msrs = self.guest_msrs.lock();
+                Some(
+                    msrs.iter()
+                        .find(|&&(id, idx, _)| id == vcpu && idx == msr_idx)
+                        .map_or(default, |&(_, _, val)| val),
+                )
+            }
+        }
+    }
+
+    pub fn try_write_msr(&self, vcpu: VcpuId, msr_idx: u32, val: u64) -> bool {
+        const MAX_TRACKED_MSRS: usize = 256;
+        let Some(kind) = classify_emulated_msr(msr_idx) else {
+            return false;
+        };
+        match kind {
+            EmulatedMsrKind::ReadOnlyZero => false,
+            EmulatedMsrKind::RazWi => true,
+            EmulatedMsrKind::TrackedRw(_) => {
+                let mut msrs = self.guest_msrs.lock();
+                if let Some(entry) = msrs
+                    .iter_mut()
+                    .find(|(id, idx, _)| *id == vcpu && *idx == msr_idx)
+                {
+                    entry.2 = val;
+                } else if msrs.len() < MAX_TRACKED_MSRS {
+                    msrs.push((vcpu, msr_idx, val));
+                }
+                true
+            }
+        }
+    }
+
     pub fn read_msr(&self, vcpu: VcpuId, msr_idx: u32) -> u64 {
-        let msrs = self.guest_msrs.lock();
-        msrs.iter()
-            .find(|&&(id, idx, _)| id == vcpu && idx == msr_idx)
-            .map_or(0, |&(_, _, val)| val)
+        self.try_read_msr(vcpu, msr_idx).unwrap_or(0)
     }
 
     pub fn write_msr(&self, vcpu: VcpuId, msr_idx: u32, val: u64) {
-        const MAX_TRACKED_MSRS: usize = 256;
-        let mut msrs = self.guest_msrs.lock();
-        if let Some(entry) = msrs
-            .iter_mut()
-            .find(|(id, idx, _)| *id == vcpu && *idx == msr_idx)
-        {
-            entry.2 = val;
-        } else if msrs.len() < MAX_TRACKED_MSRS {
-            msrs.push((vcpu, msr_idx, val));
-        }
+        let _ = self.try_write_msr(vcpu, msr_idx, val);
     }
 
     pub fn reset(&self) {
