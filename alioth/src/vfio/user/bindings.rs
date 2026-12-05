@@ -15,7 +15,7 @@
 use bitfield::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::sys::vfio::{VfioDeviceInfoFlag, VfioIrqSetFlag};
+use crate::sys::vfio::{VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqSetFlag};
 use crate::{bitflags, consts};
 
 consts! {
@@ -179,4 +179,32 @@ pub struct VfioUserSubRegionIoeventFd {
     pub shadow_mem_fd_index: u32,
     pub shadow_offset: u64,
     pub datamatch: u64,
+}
+
+consts! {
+    /// Userspace-specific VFIO region capability IDs (`id >= 0x8000` is
+    /// reserved to avoid colliding with kernel VFIO capabilities).
+    pub struct VfioUserRegionInfoCap(u16) {
+        SPARSE_MMAP_FDS = 0x8001;
+    }
+}
+
+/// One sparse mmap area in a `VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS` capability.
+#[derive(Debug, Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout, Default)]
+#[repr(C)]
+pub struct VfioRegionSparseMmapFdArea {
+    pub offset: u64,
+    pub fd_offset: u64,
+    pub size: u64,
+    pub fd_index: u32,
+    pub pad: u32,
+}
+
+/// Header of the `VFIO_REGION_INFO_CAP_SPARSE_MMAP_FDS` capability.
+#[derive(Debug, Copy, Clone, FromBytes, IntoBytes, Immutable, KnownLayout, Default)]
+#[repr(C)]
+pub struct VfioRegionInfoCapSparseMmapFds {
+    pub header: VfioInfoCapHeader,
+    pub nr_areas: u32,
+    pub reserved: u32,
 }

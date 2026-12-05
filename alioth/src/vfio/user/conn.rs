@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::array;
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::size_of;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -33,6 +32,9 @@ use crate::vfio::user::{Result, error};
 /// Number of sub-regions [`VfioUserSession::get_region_io_fds()`] makes room
 /// for in its first request.
 const IO_FDS_BATCH: u32 = 32;
+/// Initial `argsz` requested by [`VfioUserSession::get_region_info()`],
+/// leaving room for common capability chains in one round-trip.
+const REGION_INFO_INIT_SIZE: usize = 512;
 /// Maximum payload size advertised in `max_data_xfer_size` during version
 /// negotiation, matching `VFIO_USER_DEFAULT_MAX_DATA_XFER_SIZE`.
 const MAX_DATA_XFER_SIZE: usize = 1 << 20;
@@ -151,7 +153,7 @@ impl VfioUserSession {
     pub fn negotiate_version(&self) -> Result<()> {
         let version_hdr = VfioUserVersion { major: 0, minor: 2 };
         let caps_str = format!(
-            "{{\"capabilities\":{{\"max_msg_fds\":{UDS_MAX_FD},\"max_data_xfer_size\":{MAX_DATA_XFER_SIZE}}}}}\0"
+            "{{\"capabilities\":{{\"max_msg_fds\":{UDS_MAX_FD},\"max_data_xfer_size\":{MAX_DATA_XFER_SIZE},\"sparse_mmap_fds\":true}}}}\0"
         );
         let caps_bytes = caps_str.as_bytes();
 
@@ -229,24 +231,60 @@ impl VfioUserSession {
         Ok(resp)
     }
 
-    pub fn get_region_info(&self, index: u32) -> Result<(VfioRegionInfo, Option<OwnedFd>)> {
-        let req = VfioRegionInfo {
-            argsz: size_of::<VfioRegionInfo>() as u32,
-            index,
-            ..Default::default()
-        };
-        let mut resp = VfioRegionInfo::default();
-        let mut resp_fd = None;
+    pub fn get_region_info(&self, index: u32) -> Result<(VfioRegionInfo, Vec<u8>, Vec<OwnedFd>)> {
+        let min_size = size_of::<VfioRegionInfo>();
+        let mut buf_size = REGION_INFO_INIT_SIZE;
+        loop {
+            let req = VfioRegionInfo {
+                argsz: buf_size as u32,
+                index,
+                ..Default::default()
+            };
+            let mut resp = VfioRegionInfo::default();
+            let mut cap_buf = vec![0u8; buf_size - min_size];
+            let mut raw_fds = [const { None }; UDS_MAX_FD];
 
-        self.transact(
-            VfioUserCmd::DEVICE_GET_REGION_INFO,
-            (req.as_bytes(), &[]),
-            &[],
-            (resp.as_mut_bytes(), &mut []),
-            array::from_mut(&mut resp_fd),
-        )?;
+            let reply = self.transact(
+                VfioUserCmd::DEVICE_GET_REGION_INFO,
+                (req.as_bytes(), &[]),
+                &[],
+                (resp.as_mut_bytes(), cap_buf.as_mut_slice()),
+                &mut raw_fds,
+            )?;
 
-        Ok((resp, resp_fd))
+            let argsz = resp.argsz as usize;
+            if resp.index != index || argsz < min_size || argsz > MAX_DATA_XFER_SIZE {
+                return error::RegionInfo {
+                    index,
+                    argsz: resp.argsz,
+                }
+                .fail();
+            }
+            if argsz > buf_size {
+                if buf_size != REGION_INFO_INIT_SIZE {
+                    return error::RegionInfo {
+                        index,
+                        argsz: resp.argsz,
+                    }
+                    .fail();
+                }
+                buf_size = argsz;
+                continue;
+            }
+            let want_msg_size = size_of::<VfioUserHeader>() + argsz;
+            if reply.msg_size as usize != want_msg_size {
+                return error::PartialRead {
+                    want: want_msg_size,
+                    done: reply.msg_size as usize,
+                }
+                .fail();
+            }
+            let mut buf = Vec::with_capacity(argsz);
+            buf.extend_from_slice(resp.as_bytes());
+            buf.extend_from_slice(&cap_buf[..argsz - min_size]);
+            let fds = raw_fds.into_iter().flatten().collect();
+            return Ok((resp, buf, fds));
+        }
     }
 
     /// Queries the sub-regions of region `index` that can be watched with a

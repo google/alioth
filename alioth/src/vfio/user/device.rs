@@ -21,7 +21,7 @@ use std::mem::size_of;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use zerocopy::IntoBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::errors::BoxTrace;
 use crate::mem;
@@ -29,15 +29,138 @@ use crate::mem::LayoutChanged;
 use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
 use crate::sys::vfio::{
-    VfioDeviceInfo, VfioIrqInfo, VfioIrqSetFlag, VfioRegionInfo, VfioRegionInfoFlag,
+    VfioDeviceInfo, VfioInfoCapHeader, VfioIrqInfo, VfioIrqSetFlag, VfioRegionInfo,
+    VfioRegionInfoCap, VfioRegionInfoFlag,
 };
-use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
+use crate::vfio::device::{self, Device, RegionCapIter, RegionInfo, RegionMmap, RegionNotifier};
 use crate::vfio::user::bindings::{
-    VfioUserDmaMap, VfioUserDmaMapFlag, VfioUserDmaUnmap, VfioUserIoFdType, VfioUserIoeventFdFlag,
-    VfioUserIrqSet, VfioUserRegionAccess,
+    VfioRegionInfoCapSparseMmapFds, VfioRegionSparseMmapFdArea, VfioUserDmaMap, VfioUserDmaMapFlag,
+    VfioUserDmaUnmap, VfioUserIoFdType, VfioUserIoeventFdFlag, VfioUserIrqSet,
+    VfioUserRegionAccess, VfioUserRegionInfoCap,
 };
 use crate::vfio::user::conn::VfioUserSession;
 use crate::vfio::{Result, error};
+
+fn parse_sparse_mmap_fds_cap(
+    info: &VfioRegionInfo,
+    hdr: VfioInfoCapHeader,
+    cap_bytes: &[u8],
+    fds: Vec<OwnedFd>,
+) -> Result<Vec<RegionMmap>> {
+    if hdr.version != 1 {
+        return error::RegionCap {
+            index: info.index,
+            detail: "unsupported sparse mmap fds capability version",
+        }
+        .fail();
+    }
+    let Ok((cap, rest)) = VfioRegionInfoCapSparseMmapFds::read_from_prefix(cap_bytes) else {
+        return error::RegionCap {
+            index: info.index,
+            detail: "truncated sparse mmap fds capability",
+        }
+        .fail();
+    };
+    let area_size = size_of::<VfioRegionSparseMmapFdArea>();
+    let Some(areas_len) = (cap.nr_areas as usize).checked_mul(area_size) else {
+        return error::RegionCap {
+            index: info.index,
+            detail: "sparse mmap fds area count overflow",
+        }
+        .fail();
+    };
+    let Some(areas_bytes) = rest.get(..areas_len) else {
+        return error::RegionCap {
+            index: info.index,
+            detail: "sparse mmap fds areas exceed buffer",
+        }
+        .fail();
+    };
+    if fds.is_empty() || fds.len() > cap.nr_areas as usize {
+        return error::RegionCap {
+            index: info.index,
+            detail: "invalid fd count for sparse mmap fds",
+        }
+        .fail();
+    }
+
+    let page_mask = device::host_page_size() - 1;
+    let shared_fds: Vec<Arc<File>> = fds.into_iter().map(|fd| Arc::new(File::from(fd))).collect();
+    let mut mmaps = Vec::with_capacity(cap.nr_areas as usize);
+    for chunk in areas_bytes.chunks_exact(area_size) {
+        let (area, _) = VfioRegionSparseMmapFdArea::read_from_prefix(chunk).unwrap();
+        if area.size == 0 {
+            log::error!(
+                "vfio-user: region {}: zero-sized sparse mmap area ({area:x?})",
+                info.index,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "zero-sized area",
+            }
+            .fail();
+        }
+        if area
+            .offset
+            .checked_add(area.size)
+            .is_none_or(|end| end > info.size)
+        {
+            log::error!(
+                "vfio-user: region {}: sparse mmap area ({area:x?}) exceeds region size {:#x}",
+                info.index,
+                info.size,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "exceeds region size",
+            }
+            .fail();
+        }
+        if i64::try_from(area.fd_offset).is_err() {
+            log::error!(
+                "vfio-user: region {}: sparse mmap area ({area:x?}) fd_offset overflows i64",
+                info.index,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "fd_offset overflow",
+            }
+            .fail();
+        }
+        if (area.offset | area.size | area.fd_offset) & page_mask != 0 {
+            log::error!(
+                "vfio-user: region {}: sparse mmap area ({area:x?}) is not aligned to page size {:#x}",
+                info.index,
+                page_mask + 1,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "not page-aligned",
+            }
+            .fail();
+        }
+        let Some(fd) = shared_fds.get(area.fd_index as usize) else {
+            log::error!(
+                "vfio-user: region {}: sparse mmap area ({area:x?}) fd_index exceeds {} fds",
+                info.index,
+                shared_fds.len(),
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "fd_index out of range",
+            }
+            .fail();
+        };
+        mmaps.push(RegionMmap {
+            offset: area.offset,
+            size: area.size,
+            fd_offset: area.fd_offset,
+            fd: fd.clone(),
+        });
+    }
+    device::sort_and_validate_mmaps(info.index, &mut mmaps)?;
+    Ok(mmaps)
+}
 
 #[derive(Debug)]
 pub struct VfioUserDevice {
@@ -64,38 +187,109 @@ impl Device for VfioUserDevice {
     }
 
     fn get_region_info(&self, index: u32) -> Result<RegionInfo> {
-        let (info, resp_fd) = self.session.get_region_info(index)?;
-        let mmaps = if info.flags.contains(VfioRegionInfoFlag::MMAP) && info.size > 0 {
-            if let Some(fd) = resp_fd {
-                if i64::try_from(info.offset).is_err() {
-                    log::error!(
-                        "vfio-user: region {}: fd_offset {:#x} overflows i64 (size={:#x})",
-                        info.index,
-                        info.offset,
-                        info.size,
-                    );
-                    return error::SparseMmapArea {
+        let (info, buf, fds) = self.session.get_region_info(index)?;
+        let mut sparse_cap = None;
+        let mut sparse_fds_cap = None;
+        for cap in RegionCapIter::new(&info, &buf) {
+            let (hdr, cap_bytes) = cap?;
+            if hdr.id == VfioRegionInfoCap::SPARSE_MMAP.raw() {
+                if sparse_cap.is_some() {
+                    return error::RegionCap {
                         index: info.index,
-                        detail: "fd_offset overflow",
+                        detail: "duplicate sparse mmap capability",
                     }
                     .fail();
                 }
-                vec![RegionMmap {
-                    offset: 0,
-                    size: info.size,
-                    fd_offset: info.offset,
-                    fd: Arc::new(File::from(fd)),
-                }]
-            } else {
-                log::warn!(
-                    "vfio-user: region {} has MMAP flag but server sent no fd",
-                    info.index
-                );
+                sparse_cap = Some((hdr, cap_bytes));
+            } else if hdr.id == VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw() {
+                if sparse_fds_cap.is_some() {
+                    return error::RegionCap {
+                        index: info.index,
+                        detail: "duplicate sparse mmap fds capability",
+                    }
+                    .fail();
+                }
+                sparse_fds_cap = Some((hdr, cap_bytes));
+            }
+        }
+        if sparse_cap.is_some() && sparse_fds_cap.is_some() {
+            return error::RegionCap {
+                index: info.index,
+                detail: "conflicting sparse mmap capabilities",
+            }
+            .fail();
+        }
+
+        let mmaps = if !info.flags.contains(VfioRegionInfoFlag::MMAP) || info.size == 0 {
+            vec![]
+        } else if let Some((hdr, cap_bytes)) = sparse_fds_cap {
+            parse_sparse_mmap_fds_cap(&info, hdr, cap_bytes, fds)?
+        } else if let Some((hdr, cap_bytes)) = sparse_cap {
+            let raw_areas = device::parse_sparse_mmap_cap(&info, hdr, cap_bytes)?;
+            if raw_areas.is_empty() {
                 vec![]
+            } else {
+                if fds.len() != 1 {
+                    return error::RegionCap {
+                        index: info.index,
+                        detail: "expected single fd for sparse mmap",
+                    }
+                    .fail();
+                }
+                let fd = Arc::new(File::from(fds.into_iter().next().unwrap()));
+                let mut mmaps: Vec<RegionMmap> = raw_areas
+                    .into_iter()
+                    .map(|(offset, size, fd_offset)| RegionMmap {
+                        offset,
+                        size,
+                        fd_offset,
+                        fd: fd.clone(),
+                    })
+                    .collect();
+                device::sort_and_validate_mmaps(info.index, &mut mmaps)?;
+                mmaps
             }
         } else {
-            vec![]
+            match fds.len() {
+                0 => {
+                    log::warn!(
+                        "vfio-user: region {} has MMAP flag but server sent no fd",
+                        info.index
+                    );
+                    vec![]
+                }
+                1 => {
+                    if i64::try_from(info.offset).is_err() {
+                        log::error!(
+                            "vfio-user: region {}: fd_offset {:#x} overflows i64 (size={:#x})",
+                            info.index,
+                            info.offset,
+                            info.size,
+                        );
+                        return error::SparseMmapArea {
+                            index: info.index,
+                            detail: "fd_offset overflow",
+                        }
+                        .fail();
+                    }
+                    let fd = Arc::new(File::from(fds.into_iter().next().unwrap()));
+                    vec![RegionMmap {
+                        offset: 0,
+                        size: info.size,
+                        fd_offset: info.offset,
+                        fd,
+                    }]
+                }
+                _ => {
+                    return error::RegionCap {
+                        index: info.index,
+                        detail: "unexpected multiple fds without sparse_mmap_fds",
+                    }
+                    .fail();
+                }
+            }
         };
+
         Ok(RegionInfo { info, mmaps })
     }
 

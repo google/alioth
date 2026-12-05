@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::io::{IoSlice, IoSliceMut, Read};
-use std::os::fd::{AsFd, OwnedFd};
+use std::mem::size_of;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
@@ -25,14 +26,17 @@ use crate::mem::LayoutChanged;
 use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
 use crate::sys::vfio::{
-    VfioDeviceInfoFlag, VfioIrqInfo, VfioIrqInfoFlag, VfioRegionInfo, VfioRegionInfoFlag,
+    VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqInfo, VfioIrqInfoFlag, VfioRegionInfo,
+    VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionInfoFlag, VfioRegionSparseMmapArea,
 };
 use crate::utils::uds::{recv_msg_with_fds, send_msg_with_fds};
-use crate::vfio::device::Device;
+use crate::vfio::Error;
+use crate::vfio::device::{self, Device};
 use crate::vfio::user::bindings::{
-    VfioUserCmd, VfioUserDeviceInfo, VfioUserDmaUnmap, VfioUserHeader, VfioUserHeaderFlag,
-    VfioUserIoFdType, VfioUserIoeventFdFlag, VfioUserMessageType, VfioUserRegionAccess,
-    VfioUserRegionIoFds, VfioUserSubRegionIoeventFd, VfioUserVersion,
+    VfioRegionInfoCapSparseMmapFds, VfioRegionSparseMmapFdArea, VfioUserCmd, VfioUserDeviceInfo,
+    VfioUserDmaUnmap, VfioUserHeader, VfioUserHeaderFlag, VfioUserIoFdType, VfioUserIoeventFdFlag,
+    VfioUserMessageType, VfioUserRegionAccess, VfioUserRegionInfoCap, VfioUserRegionIoFds,
+    VfioUserSubRegionIoeventFd, VfioUserVersion,
 };
 use crate::vfio::user::conn::VfioUserSession;
 use crate::vfio::user::device::{UpdateVfioUserMapping, VfioUserDevice};
@@ -465,4 +469,388 @@ fn test_vfio_user_device_region_notifiers() {
     // Sub-regions sharing a file descriptor share one notifier.
     assert!(Arc::ptr_eq(&notifiers[0].notifier, &notifiers[1].notifier));
     assert!(!Arc::ptr_eq(&notifiers[0].notifier, &notifiers[2].notifier));
+}
+
+fn serve_one_region_info(
+    server: &UnixStream,
+    mut info: VfioRegionInfo,
+    cap_payload: &[u8],
+    fds: &[BorrowedFd<'_>],
+) {
+    let mut req_header = VfioUserHeader::default();
+    let mut req = VfioRegionInfo::default();
+    let mut req_slice = [
+        IoSliceMut::new(req_header.as_mut_bytes()),
+        IoSliceMut::new(req.as_mut_bytes()),
+    ];
+    recv_msg_with_fds(server, &mut req_slice, &mut []).unwrap();
+    assert_eq!(req_header.cmd, VfioUserCmd::DEVICE_GET_REGION_INFO);
+
+    info.index = req.index;
+    info.argsz = (size_of::<VfioRegionInfo>() + cap_payload.len()) as u32;
+    let reply_hdr = VfioUserHeader {
+        msg_id: req_header.msg_id,
+        cmd: req_header.cmd,
+        msg_size: (size_of::<VfioUserHeader>() + info.argsz as usize) as u32,
+        flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
+        error_no: 0,
+    };
+    let slices = [
+        IoSlice::new(reply_hdr.as_bytes()),
+        IoSlice::new(info.as_bytes()),
+        IoSlice::new(cap_payload),
+    ];
+    send_msg_with_fds(server, &slices, fds).unwrap();
+}
+
+#[test]
+fn test_vfio_user_device_sparse_mmap_fds() {
+    let page = device::host_page_size();
+    let (client, server) = UnixStream::pair().unwrap();
+    let fd0 = tempfile::tempfile().unwrap();
+    let fd1 = tempfile::tempfile().unwrap();
+
+    let server_handle = thread::spawn(move || {
+        let mut cap_payload = Vec::new();
+        let cap_offset = size_of::<VfioRegionInfo>() as u32;
+        let msix_hdr = VfioInfoCapHeader {
+            id: VfioRegionInfoCap::MSIX_MAPPABLE.raw(),
+            version: 1,
+            next: cap_offset + size_of::<VfioInfoCapHeader>() as u32,
+        };
+        cap_payload.extend_from_slice(msix_hdr.as_bytes());
+        let cap = VfioRegionInfoCapSparseMmapFds {
+            header: VfioInfoCapHeader {
+                id: VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw(),
+                version: 1,
+                next: 0,
+            },
+            nr_areas: 3,
+            reserved: 0,
+        };
+        // Intentionally unsorted; two areas share fd_index 0, third uses fd_index 1.
+        let areas = [
+            VfioRegionSparseMmapFdArea {
+                offset: page * 6,
+                fd_offset: page * 2,
+                size: page * 2,
+                fd_index: 1,
+                pad: 0,
+            },
+            VfioRegionSparseMmapFdArea {
+                offset: page,
+                fd_offset: 0,
+                size: page,
+                fd_index: 0,
+                pad: 0,
+            },
+            VfioRegionSparseMmapFdArea {
+                offset: page * 3,
+                fd_offset: page * 5,
+                size: page,
+                fd_index: 0,
+                pad: 0,
+            },
+        ];
+        cap_payload.extend_from_slice(cap.as_bytes());
+        cap_payload.extend_from_slice(areas.as_bytes());
+
+        let info = VfioRegionInfo {
+            flags: VfioRegionInfoFlag::READ
+                | VfioRegionInfoFlag::WRITE
+                | VfioRegionInfoFlag::MMAP
+                | VfioRegionInfoFlag::CAPS,
+            cap_offset,
+            size: page * 8,
+            offset: page * 100, // Must NOT be added to area.fd_offset.
+            ..Default::default()
+        };
+        serve_one_region_info(&server, info, &cap_payload, &[fd0.as_fd(), fd1.as_fd()]);
+    });
+
+    let session = Arc::new(VfioUserSession::new(client));
+    let dev = VfioUserDevice::new(session).unwrap();
+    let region = dev.get_region_info(0).unwrap();
+    server_handle.join().unwrap();
+
+    assert_eq!(region.mmaps.len(), 3);
+    assert_eq!(region.mmaps[0].offset, page);
+    assert_eq!(region.mmaps[0].size, page);
+    assert_eq!(region.mmaps[0].fd_offset, 0);
+    assert_eq!(region.mmaps[1].offset, page * 3);
+    assert_eq!(region.mmaps[1].size, page);
+    assert_eq!(region.mmaps[1].fd_offset, page * 5);
+    assert_eq!(region.mmaps[2].offset, page * 6);
+    assert_eq!(region.mmaps[2].size, page * 2);
+    assert_eq!(region.mmaps[2].fd_offset, page * 2);
+    assert!(Arc::ptr_eq(&region.mmaps[0].fd, &region.mmaps[1].fd));
+    assert!(!Arc::ptr_eq(&region.mmaps[0].fd, &region.mmaps[2].fd));
+}
+
+#[test]
+fn test_vfio_user_device_sparse_mmap_single_fd() {
+    let page = device::host_page_size();
+    let (client, server) = UnixStream::pair().unwrap();
+    let fd = tempfile::tempfile().unwrap();
+
+    let server_handle = thread::spawn(move || {
+        let cap_offset = size_of::<VfioRegionInfo>() as u32;
+        let cap = VfioRegionInfoCapSparseMmap {
+            header: VfioInfoCapHeader {
+                id: VfioRegionInfoCap::SPARSE_MMAP.raw(),
+                version: 1,
+                next: 0,
+            },
+            nr_areas: 2,
+            reserved: 0,
+        };
+        let areas = [
+            VfioRegionSparseMmapArea {
+                offset: page * 4,
+                size: page,
+            },
+            VfioRegionSparseMmapArea {
+                offset: page,
+                size: page * 2,
+            },
+        ];
+        let mut cap_payload = Vec::new();
+        cap_payload.extend_from_slice(cap.as_bytes());
+        cap_payload.extend_from_slice(areas.as_bytes());
+        let info = VfioRegionInfo {
+            flags: VfioRegionInfoFlag::READ
+                | VfioRegionInfoFlag::WRITE
+                | VfioRegionInfoFlag::MMAP
+                | VfioRegionInfoFlag::CAPS,
+            cap_offset,
+            size: page * 8,
+            offset: page * 10,
+            ..Default::default()
+        };
+        serve_one_region_info(&server, info, &cap_payload, &[fd.as_fd()]);
+    });
+
+    let session = Arc::new(VfioUserSession::new(client));
+    let dev = VfioUserDevice::new(session).unwrap();
+    let region = dev.get_region_info(0).unwrap();
+    server_handle.join().unwrap();
+
+    assert_eq!(region.mmaps.len(), 2);
+    assert_eq!(region.mmaps[0].offset, page);
+    assert_eq!(region.mmaps[0].size, page * 2);
+    assert_eq!(region.mmaps[0].fd_offset, page * 11);
+    assert_eq!(region.mmaps[1].offset, page * 4);
+    assert_eq!(region.mmaps[1].size, page);
+    assert_eq!(region.mmaps[1].fd_offset, page * 14);
+    assert!(Arc::ptr_eq(&region.mmaps[0].fd, &region.mmaps[1].fd));
+}
+
+#[test]
+fn test_vfio_user_device_sparse_mmap_fds_errors() {
+    let page = device::host_page_size();
+    let cap_offset = size_of::<VfioRegionInfo>() as u32;
+    let base_info = VfioRegionInfo {
+        flags: VfioRegionInfoFlag::READ
+            | VfioRegionInfoFlag::WRITE
+            | VfioRegionInfoFlag::MMAP
+            | VfioRegionInfoFlag::CAPS,
+        cap_offset,
+        size: page * 4,
+        offset: 0,
+        ..Default::default()
+    };
+
+    // 1. Conflicting SPARSE_MMAP + SPARSE_MMAP_FDS
+    {
+        let (client, server) = UnixStream::pair().unwrap();
+        let fd = tempfile::tempfile().unwrap();
+        let info = base_info.clone();
+        let server_handle = thread::spawn(move || {
+            let cap2_off = cap_offset + size_of::<VfioRegionInfoCapSparseMmap>() as u32;
+            let cap1 = VfioRegionInfoCapSparseMmap {
+                header: VfioInfoCapHeader {
+                    id: VfioRegionInfoCap::SPARSE_MMAP.raw(),
+                    version: 1,
+                    next: cap2_off,
+                },
+                nr_areas: 0,
+                reserved: 0,
+            };
+            let cap2 = VfioRegionInfoCapSparseMmapFds {
+                header: VfioInfoCapHeader {
+                    id: VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw(),
+                    version: 1,
+                    next: 0,
+                },
+                nr_areas: 0,
+                reserved: 0,
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(cap1.as_bytes());
+            payload.extend_from_slice(cap2.as_bytes());
+            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+        });
+        let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
+        assert_matches!(
+            dev.get_region_info(0),
+            Err(Error::RegionCap {
+                detail: "conflicting sparse mmap capabilities",
+                ..
+            })
+        );
+        server_handle.join().unwrap();
+    }
+
+    // 2. Zero-sized area is forbidden in SPARSE_MMAP_FDS
+    {
+        let (client, server) = UnixStream::pair().unwrap();
+        let fd = tempfile::tempfile().unwrap();
+        let info = base_info.clone();
+        let server_handle = thread::spawn(move || {
+            let cap = VfioRegionInfoCapSparseMmapFds {
+                header: VfioInfoCapHeader {
+                    id: VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw(),
+                    version: 1,
+                    next: 0,
+                },
+                nr_areas: 1,
+                reserved: 0,
+            };
+            let area = VfioRegionSparseMmapFdArea {
+                offset: 0,
+                fd_offset: 0,
+                size: 0,
+                fd_index: 0,
+                pad: 0,
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(cap.as_bytes());
+            payload.extend_from_slice(area.as_bytes());
+            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+        });
+        let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
+        assert_matches!(
+            dev.get_region_info(0),
+            Err(Error::SparseMmapArea {
+                detail: "zero-sized area",
+                ..
+            })
+        );
+        server_handle.join().unwrap();
+    }
+
+    // 3. fd_index out of range
+    {
+        let (client, server) = UnixStream::pair().unwrap();
+        let fd = tempfile::tempfile().unwrap();
+        let info = base_info.clone();
+        let server_handle = thread::spawn(move || {
+            let cap = VfioRegionInfoCapSparseMmapFds {
+                header: VfioInfoCapHeader {
+                    id: VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw(),
+                    version: 1,
+                    next: 0,
+                },
+                nr_areas: 1,
+                reserved: 0,
+            };
+            let area = VfioRegionSparseMmapFdArea {
+                offset: 0,
+                fd_offset: 0,
+                size: page,
+                fd_index: 1,
+                pad: 0,
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(cap.as_bytes());
+            payload.extend_from_slice(area.as_bytes());
+            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+        });
+        let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
+        assert_matches!(
+            dev.get_region_info(0),
+            Err(Error::SparseMmapArea {
+                detail: "fd_index out of range",
+                ..
+            })
+        );
+        server_handle.join().unwrap();
+    }
+
+    // 4. Too many FDs (more than nr_areas)
+    {
+        let (client, server) = UnixStream::pair().unwrap();
+        let f1 = tempfile::tempfile().unwrap();
+        let f2 = tempfile::tempfile().unwrap();
+        let info = base_info.clone();
+        let server_handle = thread::spawn(move || {
+            let cap = VfioRegionInfoCapSparseMmapFds {
+                header: VfioInfoCapHeader {
+                    id: VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw(),
+                    version: 1,
+                    next: 0,
+                },
+                nr_areas: 1,
+                reserved: 0,
+            };
+            let area = VfioRegionSparseMmapFdArea {
+                offset: 0,
+                fd_offset: 0,
+                size: page,
+                fd_index: 0,
+                pad: 0,
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(cap.as_bytes());
+            payload.extend_from_slice(area.as_bytes());
+            serve_one_region_info(&server, info, &payload, &[f1.as_fd(), f2.as_fd()]);
+        });
+        let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
+        assert_matches!(
+            dev.get_region_info(0),
+            Err(Error::RegionCap {
+                detail: "invalid fd count for sparse mmap fds",
+                ..
+            })
+        );
+        server_handle.join().unwrap();
+    }
+
+    // 5. Unaligned fd_offset -> hard error
+    {
+        let (client, server) = UnixStream::pair().unwrap();
+        let fd = tempfile::tempfile().unwrap();
+        let info = base_info;
+        let server_handle = thread::spawn(move || {
+            let cap = VfioRegionInfoCapSparseMmapFds {
+                header: VfioInfoCapHeader {
+                    id: VfioUserRegionInfoCap::SPARSE_MMAP_FDS.raw(),
+                    version: 1,
+                    next: 0,
+                },
+                nr_areas: 1,
+                reserved: 0,
+            };
+            let area = VfioRegionSparseMmapFdArea {
+                offset: 0,
+                fd_offset: 0x200,
+                size: page,
+                fd_index: 0,
+                pad: 0,
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(cap.as_bytes());
+            payload.extend_from_slice(area.as_bytes());
+            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+        });
+        let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
+        assert_matches!(
+            dev.get_region_info(0),
+            Err(Error::SparseMmapArea {
+                detail: "not page-aligned",
+                ..
+            })
+        );
+        server_handle.join().unwrap();
+    }
 }
