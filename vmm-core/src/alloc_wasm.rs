@@ -61,28 +61,29 @@ impl FreeListArena {
         Self { head: null_mut() }
     }
 
-    /// Add a raw `[addr .. addr + size)` region (both 16-byte aligned, `size >= 16`) into the
-    /// address-ordered free list, coalescing with adjacent neighbors.
-    pub(crate) unsafe fn insert_region(&mut self, addr: usize, size: usize) {
+    /// Add a raw `[region .. region + size)` slice (both 16-byte aligned, `size >= 16`) into the
+    /// address-ordered free list, coalescing with adjacent neighbors while preserving provenance.
+    pub(crate) unsafe fn insert_region(&mut self, region: *mut u8, size: usize) {
+        let addr = region.addr();
         debug_assert_eq!(addr & (MIN_BLOCK - 1), 0);
         debug_assert_eq!(size & (MIN_BLOCK - 1), 0);
         debug_assert!(size >= MIN_BLOCK);
 
         let mut prev: *mut FreeNode = null_mut();
         let mut curr = self.head;
-        while !curr.is_null() && (curr as usize) < addr {
+        while !curr.is_null() && curr.addr() < addr {
             prev = curr;
             curr = unsafe { (*curr).next };
         }
 
-        let node = addr as *mut FreeNode;
+        let node = region.cast::<FreeNode>();
         unsafe {
             (*node).size = size;
             (*node).next = curr;
         }
 
         // Coalesce with `curr` if `node` immediately precedes `curr`.
-        if !curr.is_null() && addr + size == (curr as usize) {
+        if !curr.is_null() && addr + size == curr.addr() {
             unsafe {
                 (*node).size += (*curr).size;
                 (*node).next = (*curr).next;
@@ -91,7 +92,7 @@ impl FreeListArena {
 
         // Link after `prev`, coalescing if `prev` immediately precedes `node`.
         if !prev.is_null() {
-            let prev_end = (prev as usize) + unsafe { (*prev).size };
+            let prev_end = prev.addr() + unsafe { (*prev).size };
             if prev_end == addr {
                 unsafe {
                     (*prev).size += (*node).size;
@@ -112,7 +113,7 @@ impl FreeListArena {
         let mut curr = self.head;
 
         while !curr.is_null() {
-            let block_addr = curr as usize;
+            let block_addr = curr.addr();
             let block_size = unsafe { (*curr).size };
             let block_end = block_addr + block_size;
             let next = unsafe { (*curr).next };
@@ -128,7 +129,7 @@ impl FreeListArena {
 
                 // Build replacement chain for `[prefix?, suffix?]` -> `next`.
                 let after_alloc = if suffix_size >= MIN_BLOCK {
-                    let suffix = alloc_end as *mut FreeNode;
+                    let suffix = curr.cast::<u8>().with_addr(alloc_end).cast::<FreeNode>();
                     unsafe {
                         (*suffix).size = suffix_size;
                         (*suffix).next = next;
@@ -139,7 +140,7 @@ impl FreeListArena {
                 };
 
                 let replacement = if prefix_size >= MIN_BLOCK {
-                    let prefix = block_addr as *mut FreeNode;
+                    let prefix = curr;
                     unsafe {
                         (*prefix).size = prefix_size;
                         (*prefix).next = after_alloc;
@@ -157,7 +158,7 @@ impl FreeListArena {
                     self.head = replacement;
                 }
 
-                return aligned_addr as *mut u8;
+                return curr.cast::<u8>().with_addr(aligned_addr);
             }
 
             prev = curr;
@@ -210,8 +211,9 @@ unsafe impl GlobalAlloc for WasmGlobalAllocator {
         }
         let region_addr = prev_pages * WASM_PAGE_SIZE;
         let region_size = pages * WASM_PAGE_SIZE;
+        let region = core::ptr::with_exposed_provenance_mut::<u8>(region_addr);
         unsafe {
-            arena.insert_region(region_addr, region_size);
+            arena.insert_region(region, region_size);
             arena.alloc_from_list(size, align)
         }
     }
@@ -225,7 +227,7 @@ unsafe impl GlobalAlloc for WasmGlobalAllocator {
         };
         let mut arena = self.arena.lock();
         unsafe {
-            arena.insert_region(ptr as usize, size);
+            arena.insert_region(ptr, size);
         }
     }
 }
@@ -244,32 +246,33 @@ mod tests {
         struct Backing([u8; 16384]);
 
         let mut backing = alloc::boxed::Box::new(Backing([0u8; 16384]));
-        let base = backing.0.as_mut_ptr() as usize;
+        let base_ptr = backing.0.as_mut_ptr();
+        let base = base_ptr.addr();
         let mut arena = FreeListArena::new();
 
         unsafe {
-            arena.insert_region(base, 16384);
+            arena.insert_region(base_ptr, 16384);
 
             // 1. Small 24B (rounds to 32B) allocation
             let p1 = arena.alloc_from_list(32, 16);
-            assert_eq!(p1 as usize, base);
+            assert_eq!(p1.addr(), base);
 
             // 2. 64-byte aligned 320B allocation (`VcpuCommPage` shape)
             let p2 = arena.alloc_from_list(320, 64);
             assert!(!p2.is_null());
-            assert_eq!((p2 as usize) & 63, 0);
+            assert_eq!(p2.addr() & 63, 0);
 
             // 3. 4096-byte aligned 4096B allocation
             let p3 = arena.alloc_from_list(4096, 4096);
-            assert_eq!(p3 as usize, base + 4096);
+            assert_eq!(p3.addr(), base + 4096);
 
             // Free all three out of order and verify full coalescing allows 16384B allocation!
-            arena.insert_region(p2 as usize, 320);
-            arena.insert_region(p1 as usize, 32);
-            arena.insert_region(p3 as usize, 4096);
+            arena.insert_region(p2, 320);
+            arena.insert_region(p1, 32);
+            arena.insert_region(p3, 4096);
 
             let full = arena.alloc_from_list(16384, 4096);
-            assert_eq!(full as usize, base);
+            assert_eq!(full.addr(), base);
             assert!(arena.alloc_from_list(16, 16).is_null());
         }
     }
