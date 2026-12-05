@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
+use std::mem::{self, size_of};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -22,14 +23,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use assert_matches::assert_matches;
 use parking_lot::{Mutex, RwLock};
+use zerocopy::IntoBytes;
 
 use crate::sync::notifier::Notifier;
 use crate::sys::vfio::{
-    VfioDeviceInfo, VfioDeviceInfoFlag, VfioIrqInfo, VfioPciRegion, VfioRegionInfo,
-    VfioRegionInfoFlag,
+    VfioDeviceInfo, VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqInfo, VfioPciRegion,
+    VfioRegionInfo, VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionInfoFlag,
+    VfioRegionSparseMmapArea,
 };
-use crate::vfio::Result;
-use crate::vfio::device::{Device, Kdev, RegionInfo, RegionMmap, RegionNotifier};
+use crate::vfio::device::{
+    self, Device, Kdev, RegionCapIter, RegionInfo, RegionMmap, RegionNotifier,
+};
+use crate::vfio::{Error, Result};
 
 pub type RegionMap = RwLock<HashMap<u32, (VfioRegionInfo, Vec<u8>)>>;
 pub type IrqMap = RwLock<HashMap<u32, VfioIrqInfo>>;
@@ -326,7 +331,6 @@ fn test_device_read_write_helpers() {
     assert_matches!(dev.write(&region, 64, 1, 0xab), Err(_));
     assert_matches!(dev.read(&region, 64, 1), Err(_));
 }
-
 #[test]
 fn test_kdev_clone_file() {
     let mut file = tempfile::tempfile().unwrap();
@@ -344,4 +348,320 @@ fn test_kdev_clone_file() {
     let mut buf = [0u8; 4];
     cloned.read_exact_at(&mut buf, 0).unwrap();
     assert_eq!(buf, [0x12, 0x34, 0x56, 0x78]);
+}
+
+fn dummy_fd() -> Arc<File> {
+    Arc::new(tempfile::tempfile().unwrap())
+}
+
+fn build_sparse_buf(
+    info: &mut VfioRegionInfo,
+    prefix_msix_cap: bool,
+    areas: &[VfioRegionSparseMmapArea],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let cap_start = size_of::<VfioRegionInfo>() as u32;
+    info.flags |= VfioRegionInfoFlag::CAPS;
+    info.cap_offset = cap_start;
+    let sparse_offset = if prefix_msix_cap {
+        cap_start + size_of::<VfioInfoCapHeader>() as u32
+    } else {
+        cap_start
+    };
+    let total_size =
+        sparse_offset as usize + size_of::<VfioRegionInfoCapSparseMmap>() + mem::size_of_val(areas);
+    info.argsz = total_size as u32;
+
+    buf.extend_from_slice(info.as_bytes());
+    if prefix_msix_cap {
+        let msix = VfioInfoCapHeader {
+            id: VfioRegionInfoCap::MSIX_MAPPABLE.raw(),
+            version: 1,
+            next: sparse_offset,
+        };
+        buf.extend_from_slice(msix.as_bytes());
+    }
+    let cap = VfioRegionInfoCapSparseMmap {
+        header: VfioInfoCapHeader {
+            id: VfioRegionInfoCap::SPARSE_MMAP.raw(),
+            version: 1,
+            next: 0,
+        },
+        nr_areas: areas.len() as u32,
+        reserved: 0,
+    };
+    buf.extend_from_slice(cap.as_bytes());
+    buf.extend_from_slice(areas.as_bytes());
+    buf
+}
+
+#[test]
+fn test_kernel_region_info_sparse_mmap_sorted_and_chained() {
+    let page = device::host_page_size();
+    let mut info = VfioRegionInfo {
+        index: 0,
+        flags: VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        size: page * 8,
+        offset: page * 16,
+        ..Default::default()
+    };
+    // Unsorted + zero-sized entry (skipped for kernel VFIO compatibility).
+    let areas = [
+        VfioRegionSparseMmapArea {
+            offset: page * 4,
+            size: page * 2,
+        },
+        VfioRegionSparseMmapArea {
+            offset: page * 3,
+            size: 0,
+        },
+        VfioRegionSparseMmapArea {
+            offset: page,
+            size: page,
+        },
+    ];
+    let fd = dummy_fd();
+    let buf = build_sparse_buf(&mut info, true, &areas);
+    let region = device::build_kernel_region_info(info, &buf, &fd).unwrap();
+
+    assert_eq!(region.mmaps.len(), 2);
+    assert_eq!(region.mmaps[0].offset, page);
+    assert_eq!(region.mmaps[0].size, page);
+    assert_eq!(region.mmaps[0].fd_offset, page * 17);
+    assert_eq!(region.mmaps[1].offset, page * 4);
+    assert_eq!(region.mmaps[1].size, page * 2);
+    assert_eq!(region.mmaps[1].fd_offset, page * 20);
+    assert!(Arc::ptr_eq(&region.mmaps[0].fd, &region.mmaps[1].fd));
+}
+
+#[test]
+fn test_kernel_region_info_sparse_mmap_empty_does_not_fallback() {
+    let page = device::host_page_size();
+    let mut info = VfioRegionInfo {
+        index: 0,
+        flags: VfioRegionInfoFlag::READ | VfioRegionInfoFlag::MMAP,
+        size: page * 4,
+        offset: 0,
+        ..Default::default()
+    };
+    let fd = dummy_fd();
+    let buf = build_sparse_buf(&mut info, false, &[]);
+    let region = device::build_kernel_region_info(info, &buf, &fd).unwrap();
+    assert!(region.mmaps.is_empty());
+    assert_eq!(Arc::strong_count(&fd), 1);
+}
+
+#[test]
+fn test_kernel_region_info_sparse_mmap_errors() {
+    let page = device::host_page_size();
+    let fd = dummy_fd();
+    let base_info = VfioRegionInfo {
+        index: 2,
+        flags: VfioRegionInfoFlag::READ | VfioRegionInfoFlag::MMAP,
+        size: page * 4,
+        offset: 0,
+        ..Default::default()
+    };
+
+    // Overlapping areas
+    let mut info = base_info.clone();
+    let buf = build_sparse_buf(
+        &mut info,
+        false,
+        &[
+            VfioRegionSparseMmapArea {
+                offset: page,
+                size: page * 2,
+            },
+            VfioRegionSparseMmapArea {
+                offset: page * 2,
+                size: page,
+            },
+        ],
+    );
+    assert_matches!(
+        device::build_kernel_region_info(info, &buf, &fd),
+        Err(Error::SparseMmapArea {
+            detail: "overlaps another area",
+            ..
+        })
+    );
+
+    // Exceeds region size
+    let mut info = base_info.clone();
+    let buf = build_sparse_buf(
+        &mut info,
+        false,
+        &[VfioRegionSparseMmapArea {
+            offset: page * 3,
+            size: page * 2,
+        }],
+    );
+    assert_matches!(
+        device::build_kernel_region_info(info, &buf, &fd),
+        Err(Error::SparseMmapArea {
+            detail: "exceeds region size",
+            ..
+        })
+    );
+
+    // Unaligned area -> hard error
+    let mut info = base_info.clone();
+    let buf = build_sparse_buf(
+        &mut info,
+        false,
+        &[VfioRegionSparseMmapArea {
+            offset: 0x100,
+            size: page,
+        }],
+    );
+    assert_matches!(
+        device::build_kernel_region_info(info, &buf, &fd),
+        Err(Error::SparseMmapArea {
+            detail: "not page-aligned",
+            ..
+        })
+    );
+
+    // Cyclic capability chain
+    let mut info = base_info.clone();
+    info.flags |= VfioRegionInfoFlag::CAPS;
+    info.cap_offset = size_of::<VfioRegionInfo>() as u32;
+    info.argsz = (size_of::<VfioRegionInfo>() + size_of::<VfioInfoCapHeader>()) as u32;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(info.as_bytes());
+    let cycle_hdr = VfioInfoCapHeader {
+        id: VfioRegionInfoCap::MSIX_MAPPABLE.raw(),
+        version: 1,
+        next: info.cap_offset,
+    };
+    buf.extend_from_slice(cycle_hdr.as_bytes());
+    assert_matches!(
+        device::build_kernel_region_info(info, &buf, &fd),
+        Err(Error::RegionCap {
+            detail: "capability next offset goes backwards",
+            ..
+        })
+    );
+
+    // Duplicate SPARSE_MMAP capability
+    let mut info = base_info;
+    info.flags |= VfioRegionInfoFlag::CAPS;
+    let cap1_off = size_of::<VfioRegionInfo>() as u32;
+    let cap2_off = cap1_off + size_of::<VfioRegionInfoCapSparseMmap>() as u32;
+    info.cap_offset = cap1_off;
+    info.argsz = cap2_off + size_of::<VfioRegionInfoCapSparseMmap>() as u32;
+    let mut buf = Vec::new();
+    buf.extend_from_slice(info.as_bytes());
+    for next in [cap2_off, 0] {
+        let cap = VfioRegionInfoCapSparseMmap {
+            header: VfioInfoCapHeader {
+                id: VfioRegionInfoCap::SPARSE_MMAP.raw(),
+                version: 1,
+                next,
+            },
+            nr_areas: 0,
+            reserved: 0,
+        };
+        buf.extend_from_slice(cap.as_bytes());
+    }
+    assert_matches!(
+        device::build_kernel_region_info(info, &buf, &fd),
+        Err(Error::RegionCap {
+            detail: "duplicate sparse mmap capability",
+            ..
+        })
+    );
+}
+
+#[test]
+fn test_region_cap_iter() {
+    let base_info = VfioRegionInfo {
+        argsz: size_of::<VfioRegionInfo>() as u32,
+        flags: VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        index: 0,
+        size: 0x1000,
+        ..Default::default()
+    };
+
+    // Without CAPS flag, iterator yields nothing even if cap_offset is non-zero.
+    let mut no_caps = base_info.clone();
+    no_caps.cap_offset = size_of::<VfioRegionInfo>() as u32;
+    assert_eq!(RegionCapIter::new(&no_caps, no_caps.as_bytes()).count(), 0);
+
+    // Multi-capability chain yields headers and capability slices in order.
+    let mut info = base_info.clone();
+    let buf = build_sparse_buf(&mut info, true, &[]);
+    let caps: Vec<_> = RegionCapIter::new(&info, &buf)
+        .collect::<Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(caps.len(), 2);
+    assert_eq!(caps[0].0.id, VfioRegionInfoCap::MSIX_MAPPABLE.raw());
+    assert_eq!(caps[1].0.id, VfioRegionInfoCap::SPARSE_MMAP.raw());
+    assert_eq!(caps[1].1.len(), size_of::<VfioRegionInfoCapSparseMmap>());
+
+    // Out-of-bounds offset yields an error and fuses to None afterwards.
+    let mut oob = base_info.clone();
+    oob.flags |= VfioRegionInfoFlag::CAPS;
+    oob.cap_offset = size_of::<VfioRegionInfo>() as u32 + 16;
+    let mut iter = RegionCapIter::new(&oob, oob.as_bytes());
+    assert_matches!(
+        iter.next(),
+        Some(Err(Error::RegionCap {
+            detail: "capability offset out of bounds",
+            ..
+        }))
+    );
+    assert!(iter.next().is_none());
+
+    // Truncated capability header yields an error and fuses to None.
+    let mut trunc = base_info.clone();
+    trunc.flags |= VfioRegionInfoFlag::CAPS;
+    trunc.cap_offset = size_of::<VfioRegionInfo>() as u32;
+    let mut trunc_buf = trunc.as_bytes().to_vec();
+    trunc_buf.extend_from_slice(&[0u8; 4]);
+    let mut iter = RegionCapIter::new(&trunc, &trunc_buf);
+    assert_matches!(
+        iter.next(),
+        Some(Err(Error::RegionCap {
+            detail: "truncated capability header",
+            ..
+        }))
+    );
+    assert!(iter.next().is_none());
+
+    // Backward next offset (pointing to an earlier capability) yields an error and fuses.
+    let mut back = base_info;
+    back.flags |= VfioRegionInfoFlag::CAPS;
+    let cap1_off = size_of::<VfioRegionInfo>() as u32;
+    let cap2_off = cap1_off + size_of::<VfioInfoCapHeader>() as u32;
+    back.cap_offset = cap1_off;
+    back.argsz = cap2_off + size_of::<VfioInfoCapHeader>() as u32;
+    let mut back_buf = back.as_bytes().to_vec();
+    back_buf.extend_from_slice(
+        VfioInfoCapHeader {
+            id: VfioRegionInfoCap::MSIX_MAPPABLE.raw(),
+            version: 1,
+            next: cap2_off,
+        }
+        .as_bytes(),
+    );
+    back_buf.extend_from_slice(
+        VfioInfoCapHeader {
+            id: VfioRegionInfoCap::MSIX_MAPPABLE.raw(),
+            version: 1,
+            next: cap1_off,
+        }
+        .as_bytes(),
+    );
+    let mut iter = RegionCapIter::new(&back, &back_buf);
+    assert_matches!(iter.next(), Some(Ok(_)));
+    assert_matches!(
+        iter.next(),
+        Some(Err(Error::RegionCap {
+            detail: "capability next offset goes backwards",
+            ..
+        }))
+    );
+    assert!(iter.next().is_none());
 }

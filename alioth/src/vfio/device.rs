@@ -14,23 +14,31 @@
 
 use std::fmt::Debug;
 use std::fs::File;
+use std::iter::FusedIterator;
 use std::mem::size_of;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 use libc::_SC_PAGESIZE;
+use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::errors::BoxTrace;
 use crate::mem;
 use crate::sync::notifier::Notifier;
 use crate::sys::vfio::{
     DeviceFeature, VfioDeviceFeature, VfioDeviceFeatureDmaBuf, VfioDeviceFeatureFlag,
-    VfioDeviceInfo, VfioIrqInfo, VfioIrqSet, VfioIrqSetData, VfioIrqSetFlag, VfioRegionDmaRange,
-    VfioRegionInfo, VfioRegionInfoFlag, vfio_device_feature, vfio_device_get_info,
-    vfio_device_get_irq_info, vfio_device_get_region_info, vfio_device_reset, vfio_device_set_irqs,
+    VfioDeviceInfo, VfioInfoCapHeader, VfioIrqInfo, VfioIrqSet, VfioIrqSetData, VfioIrqSetFlag,
+    VfioRegionDmaRange, VfioRegionInfo, VfioRegionInfoCap, VfioRegionInfoCapSparseMmap,
+    VfioRegionInfoCaps, VfioRegionInfoFlag, VfioRegionSparseMmapArea, vfio_device_feature,
+    vfio_device_get_info, vfio_device_get_irq_info, vfio_device_get_region_info, vfio_device_reset,
+    vfio_device_set_irqs,
 };
 use crate::vfio::{Result, error};
+
+/// Maximum `vfio_region_info` buffer size (including capability chain) accepted
+/// from kernel VFIO.
+const MAX_REGION_INFO_SIZE: usize = 1 << 20;
 
 /// Returns the host page size in bytes.
 pub(crate) fn host_page_size() -> u64 {
@@ -59,6 +67,263 @@ pub struct RegionInfo {
     pub info: VfioRegionInfo,
     /// Sorted, non-overlapping mappable sub-regions of this region.
     pub mmaps: Vec<RegionMmap>,
+}
+
+/// Iterator over the capability chain in a raw `vfio_region_info` buffer.
+///
+/// Each item yields the parsed [`VfioInfoCapHeader`] and the slice of `buf`
+/// starting at that capability, or an error if an offset is out of bounds,
+/// truncated, or moves backwards.
+pub(crate) struct RegionCapIter<'a> {
+    index: u32,
+    buf: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> RegionCapIter<'a> {
+    pub fn new(info: &VfioRegionInfo, buf: &'a [u8]) -> Self {
+        let offset = if info.flags.contains(VfioRegionInfoFlag::CAPS) {
+            info.cap_offset as usize
+        } else {
+            0
+        };
+        Self {
+            index: info.index,
+            buf,
+            offset,
+        }
+    }
+}
+
+impl<'a> Iterator for RegionCapIter<'a> {
+    type Item = Result<(VfioInfoCapHeader, &'a [u8])>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset == 0 {
+            return None;
+        }
+        let offset = self.offset;
+        let min_offset = size_of::<VfioRegionInfo>();
+        if offset < min_offset || offset > self.buf.len() {
+            self.offset = 0;
+            return Some(
+                error::RegionCap {
+                    index: self.index,
+                    detail: "capability offset out of bounds",
+                }
+                .fail(),
+            );
+        }
+        let cap_bytes = &self.buf[offset..];
+        let Ok((hdr, _)) = VfioInfoCapHeader::read_from_prefix(cap_bytes) else {
+            self.offset = 0;
+            return Some(
+                error::RegionCap {
+                    index: self.index,
+                    detail: "truncated capability header",
+                }
+                .fail(),
+            );
+        };
+        let next = hdr.next as usize;
+        if next != 0 && next < offset + size_of::<VfioInfoCapHeader>() {
+            self.offset = 0;
+            return Some(
+                error::RegionCap {
+                    index: self.index,
+                    detail: "capability next offset goes backwards",
+                }
+                .fail(),
+            );
+        }
+        self.offset = next;
+        Some(Ok((hdr, cap_bytes)))
+    }
+}
+
+impl FusedIterator for RegionCapIter<'_> {}
+
+/// Parses a `VFIO_REGION_INFO_CAP_SPARSE_MMAP` capability into validated
+/// `(offset, size, fd_offset)` tuples.
+///
+/// Zero-sized areas are skipped for compatibility with kernel VFIO drivers.
+/// Unaligned or out-of-bounds areas fail with an error.
+pub(crate) fn parse_sparse_mmap_cap(
+    info: &VfioRegionInfo,
+    hdr: VfioInfoCapHeader,
+    cap_bytes: &[u8],
+) -> Result<Vec<(u64, u64, u64)>> {
+    if hdr.version != 1 {
+        return error::RegionCap {
+            index: info.index,
+            detail: "unsupported sparse mmap capability version",
+        }
+        .fail();
+    }
+    let Ok((cap, rest)) = VfioRegionInfoCapSparseMmap::read_from_prefix(cap_bytes) else {
+        return error::RegionCap {
+            index: info.index,
+            detail: "truncated sparse mmap capability",
+        }
+        .fail();
+    };
+    let area_size = size_of::<VfioRegionSparseMmapArea>();
+    let Some(areas_len) = (cap.nr_areas as usize).checked_mul(area_size) else {
+        return error::RegionCap {
+            index: info.index,
+            detail: "sparse mmap area count overflow",
+        }
+        .fail();
+    };
+    let Some(areas_bytes) = rest.get(..areas_len) else {
+        return error::RegionCap {
+            index: info.index,
+            detail: "sparse mmap areas exceed buffer",
+        }
+        .fail();
+    };
+
+    let page_mask = host_page_size() - 1;
+    let mut areas = Vec::with_capacity(cap.nr_areas as usize);
+    for chunk in areas_bytes.chunks_exact(area_size) {
+        let (area, _) = VfioRegionSparseMmapArea::read_from_prefix(chunk).unwrap();
+        if area.size == 0 {
+            continue;
+        }
+        if area
+            .offset
+            .checked_add(area.size)
+            .is_none_or(|end| end > info.size)
+        {
+            log::error!(
+                "vfio: region {}: sparse mmap area ({area:x?}) exceeds region size {:#x}",
+                info.index,
+                info.size,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "exceeds region size",
+            }
+            .fail();
+        }
+        let Some(fd_offset) = info
+            .offset
+            .checked_add(area.offset)
+            .filter(|&off| i64::try_from(off).is_ok())
+        else {
+            log::error!(
+                "vfio: region {}: sparse mmap area ({area:x?}) fd_offset overflows i64 (region offset={:#x})",
+                info.index,
+                info.offset,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "fd_offset overflow",
+            }
+            .fail();
+        };
+        if (area.offset | area.size | fd_offset) & page_mask != 0 {
+            log::error!(
+                "vfio: region {}: sparse mmap area ({area:x?}, fd_offset={fd_offset:#x}) is not aligned to page size {:#x}",
+                info.index,
+                page_mask + 1,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "not page-aligned",
+            }
+            .fail();
+        }
+        areas.push((area.offset, area.size, fd_offset));
+    }
+    Ok(areas)
+}
+
+/// Sorts `mmaps` by region offset and rejects overlapping areas.
+pub(crate) fn sort_and_validate_mmaps(index: u32, mmaps: &mut [RegionMmap]) -> Result<()> {
+    mmaps.sort_by_key(|m| m.offset);
+    for pair in mmaps.windows(2) {
+        let prev_end = pair[0].offset + pair[0].size;
+        if prev_end > pair[1].offset {
+            log::error!(
+                "vfio: region {index}: sparse mmap area (offset={:#x}, size={:#x}) overlaps previous area (offset={:#x}, size={:#x})",
+                pair[1].offset,
+                pair[1].size,
+                pair[0].offset,
+                pair[0].size,
+            );
+            return error::SparseMmapArea {
+                index,
+                detail: "overlaps another area",
+            }
+            .fail();
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_kernel_region_info(
+    info: VfioRegionInfo,
+    buf: &[u8],
+    fd: &Arc<File>,
+) -> Result<RegionInfo> {
+    let mut sparse_cap = None;
+    for cap in RegionCapIter::new(&info, buf) {
+        let (hdr, cap_bytes) = cap?;
+        if hdr.id == VfioRegionInfoCap::SPARSE_MMAP.raw() {
+            if sparse_cap.is_some() {
+                return error::RegionCap {
+                    index: info.index,
+                    detail: "duplicate sparse mmap capability",
+                }
+                .fail();
+            }
+            sparse_cap = Some((hdr, cap_bytes));
+        }
+    }
+
+    let mmaps = if !info.flags.contains(VfioRegionInfoFlag::MMAP) || info.size == 0 {
+        vec![]
+    } else if let Some((hdr, cap_bytes)) = sparse_cap {
+        let raw_areas = parse_sparse_mmap_cap(&info, hdr, cap_bytes)?;
+        if raw_areas.is_empty() {
+            vec![]
+        } else {
+            let mut mmaps: Vec<RegionMmap> = raw_areas
+                .into_iter()
+                .map(|(offset, size, fd_offset)| RegionMmap {
+                    offset,
+                    size,
+                    fd_offset,
+                    fd: fd.clone(),
+                })
+                .collect();
+            sort_and_validate_mmaps(info.index, &mut mmaps)?;
+            mmaps
+        }
+    } else {
+        if i64::try_from(info.offset).is_err() {
+            log::error!(
+                "vfio: region {}: fd_offset {:#x} overflows i64 (size={:#x})",
+                info.index,
+                info.offset,
+                info.size,
+            );
+            return error::SparseMmapArea {
+                index: info.index,
+                detail: "fd_offset overflow",
+            }
+            .fail();
+        }
+        vec![RegionMmap {
+            offset: 0,
+            size: info.size,
+            fd_offset: info.offset,
+            fd: fd.clone(),
+        }]
+    };
+
+    Ok(RegionInfo { info, mmaps })
 }
 
 /// A sub-region of a device region whose accesses the hypervisor can signal
@@ -174,36 +439,45 @@ impl Kdev {
     }
 
     pub fn get_region_info(self: &Arc<Self>, index: u32) -> Result<RegionInfo> {
-        let mut info = VfioRegionInfo {
-            argsz: size_of::<VfioRegionInfo>() as u32,
-            index,
-            ..Default::default()
-        };
-        unsafe { vfio_device_get_region_info(&self.fd, &mut info) }?;
-        let mmaps = if info.flags.contains(VfioRegionInfoFlag::MMAP) && info.size > 0 {
-            if i64::try_from(info.offset).is_err() {
-                log::error!(
-                    "vfio: region {}: fd_offset {:#x} overflows i64 (size={:#x})",
-                    info.index,
-                    info.offset,
-                    info.size,
-                );
-                return error::SparseMmapArea {
-                    index: info.index,
-                    detail: "fd_offset overflow",
+        let min_size = size_of::<VfioRegionInfo>();
+        let mut req_size = min_size;
+        let mut retried = false;
+        let buf = loop {
+            let cap_words = (req_size - min_size).div_ceil(size_of::<u64>());
+            let Ok(mut buf) = VfioRegionInfoCaps::new_box_zeroed_with_elems(cap_words) else {
+                return error::RegionCap {
+                    index,
+                    detail: "failed to allocate VfioRegionInfoCaps",
+                }
+                .fail();
+            };
+            buf.info.argsz = req_size as u32;
+            buf.info.index = index;
+            unsafe { vfio_device_get_region_info(&self.fd, &mut buf) }?;
+
+            let argsz = buf.info.argsz as usize;
+            if argsz < min_size || argsz > MAX_REGION_INFO_SIZE {
+                return error::RegionCap {
+                    index,
+                    detail: "invalid argsz",
                 }
                 .fail();
             }
-            vec![RegionMmap {
-                offset: 0,
-                size: info.size,
-                fd_offset: info.offset,
-                fd: self.clone_file(),
-            }]
-        } else {
-            vec![]
+            if argsz > req_size {
+                if retried {
+                    return error::RegionCap {
+                        index,
+                        detail: "argsz grew on retry",
+                    }
+                    .fail();
+                }
+                req_size = argsz;
+                retried = true;
+                continue;
+            }
+            break buf;
         };
-        Ok(RegionInfo { info, mmaps })
+        build_kernel_region_info(buf.info.clone(), buf.as_bytes(), &self.clone_file())
     }
 
     pub fn get_irq_info(&self, index: u32) -> Result<VfioIrqInfo> {

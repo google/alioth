@@ -148,7 +148,7 @@ macro_rules! ioctl_writeread {
                 ::libc::ioctl(
                     ::std::os::fd::AsRawFd::as_raw_fd(&fd.as_fd()),
                     op as _,
-                    val as *mut $ty,
+                    ::core::ptr::from_mut(val).cast::<::libc::c_void>(),
                 )
             })
         }
