@@ -33,8 +33,12 @@ use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, Work
 use crate::virtio::queue::QueueReg;
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
+#[cfg(target_os = "linux")]
+use crate::virtio::queue::{Queue, Status as QStatus};
 use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender};
 use crate::virtio::worker::WorkerApi;
+#[cfg(target_os = "linux")]
+use crate::virtio::worker::io_uring::{BufferAction, VirtioIoUring};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const REQ_ADDR: u64 = DATA_ADDR;
@@ -391,4 +395,81 @@ fn worker_unaligned_write_extends_last_sector(#[case] api: WorkerApi) {
     });
     worker.shutdown();
     assert_eq!(fs::metadata(&path).unwrap().len(), SECTOR_SIZE as u64);
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::unknown_type(RequestType(0xff), 0, Status::UNSUPP)]
+#[case::sector_out_of_range(RequestType::IN, 1, Status::IOERR)]
+fn io_uring_request_changed_in_flight(
+    #[case] type_: RequestType,
+    #[case] sector: u64,
+    #[case] expected: Status,
+) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("disk.img");
+    File::create(&path)
+        .unwrap()
+        .write_all(&[0x11; SECTOR_SIZE])
+        .unwrap();
+    let spec = BlkFileSpec {
+        path: Box::from(path.as_path()),
+        readonly: true,
+        api: WorkerApi::IoUring,
+    };
+    let mut block = Block::new(spec, "blk").unwrap();
+
+    let ram_bus = Arc::new(tests::fixture_ram_bus());
+    let ram = ram_bus.load();
+    let regs = tests::fixture_queues(1);
+    let reg = &regs[0];
+    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+    let mut queue = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
+        .unwrap()
+        .unwrap();
+
+    let req = Request {
+        type_: RequestType::IN,
+        reserved: 0,
+        sector: 0,
+    };
+    ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+    ram.write(STATUS_ADDR, &[0xff]).unwrap();
+    let id = guest_q.add_desc(
+        &[(REQ_ADDR, size_of::<Request>() as u32)],
+        &[(BUF_ADDR, SECTOR_SIZE as u32), (STATUS_ADDR, 1)],
+    );
+
+    let mut ring = io_uring::IoUring::new(1).unwrap();
+    let (irq_tx, irq_rx) = flume::unbounded();
+    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    queue
+        .handle_desc(0, &irq_sender, |chain| {
+            let action = VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap();
+            let BufferAction::Sqe(sqe) = action else {
+                panic!("the read is not submitted: {action:?}");
+            };
+            unsafe { ring.submission().push(&sqe) }.unwrap();
+            ring.submit_and_wait(1).unwrap();
+            let cqe = ring.completion().next().unwrap();
+
+            // The driver changes the header while the read is in flight.
+            let req = Request {
+                type_,
+                reserved: 0,
+                sector,
+            };
+            ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+
+            let len = block.complete_desc(0, chain, &cqe).unwrap();
+            Ok(QStatus::Done { len })
+        })
+        .unwrap();
+
+    assert_eq!(irq_rx.try_recv(), Ok(0));
+    let used = guest_q.get_used().unwrap();
+    assert_eq!((used.id, used.len), (id, 1));
+    let mut status = [0u8; 1];
+    ram.read(STATUS_ADDR, &mut status).unwrap();
+    assert_eq!(Status::from(status[0]), expected);
 }

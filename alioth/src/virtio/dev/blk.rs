@@ -513,7 +513,10 @@ impl VirtioIoUring for Block {
             Status::IOERR
         };
         match Block::handle_desc(self, chain)? {
-            BlkRequest::Done { .. } => unreachable!(),
+            // The header is read from guest memory again, so a driver that
+            // changed it while the request was in flight can end up here.
+            // The status is already set.
+            BlkRequest::Done { written } => Ok(written),
             BlkRequest::Flush { status } => {
                 *status = status_code.into();
                 Ok(1)
