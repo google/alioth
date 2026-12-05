@@ -7,3 +7,6 @@ publish = false
 
 [dependencies]
 libc.workspace = true
+
+[dev-dependencies]
+vmm-core = { path = "../vmm-core" }

@@ -862,3 +862,18 @@ fn boot_airlock_linux_hardening_chv() {
 fn boot_airlock_linux_hardening_cwasm() {
     run_airlock_linux_hardening_test(L0Engine::Wasm(VmmMode::Cwasm));
 }
+
+#[test]
+fn boot_conformance_guest_kvm_cwasm() {
+    vmm_tests::run_conformance_guest_kvm(VmmMode::Cwasm);
+}
+
+#[test]
+fn boot_conformance_guest_airlock_chv() {
+    vmm_tests::run_conformance_guest_airlock(L0Engine::Chv);
+}
+
+#[test]
+fn boot_conformance_guest_airlock_cwasm() {
+    vmm_tests::run_conformance_guest_airlock(L0Engine::Wasm(VmmMode::Cwasm));
+}

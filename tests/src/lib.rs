@@ -3872,6 +3872,292 @@ poweroff -f\n";
     );
 }
 
+const CONFORMANCE_MARKERS: &[&str] = &[
+    "CONF_START",
+    "CONF_CPUID_OK",
+    "CONF_TSC_OK",
+    "CONF_GP_MSR_OK",
+    "CONF_X2APIC_SELF_IPI_OK",
+    "CONF_TPR_MASK_OK",
+    "CONF_TSC_DEADLINE_OK",
+    "CONF_PV_EOI_OK",
+    "CONF_PVCLOCK_OK",
+    "CONF_FPU_ISOLATION_OK",
+    "CONF_SMP_IPI_OK",
+    "CONF_ALL_OK",
+];
+
+fn assert_conformance_serial(suite: &str, serial: &str) {
+    assert!(
+        !serial.contains("CONF_FAIL") && !serial.contains("CONF_TOTAL_FAILURES"),
+        "[{suite}] conformance check failed:\n{serial}"
+    );
+    for marker in CONFORMANCE_MARKERS {
+        assert!(
+            serial.contains(marker),
+            "[{suite}] missing expected conformance marker {marker:?} in serial output:\n{serial}"
+        );
+    }
+}
+
+/// Compiles the standalone bare-metal x86-64 SMP PVH conformance guest ELF
+/// (`tests/conformance-guest/{linker.ld,start.S,conformance.c}`) into
+/// `target/test-guest/conformance-guest`.
+pub fn ensure_conformance_guest_binary() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let root = repo_root();
+        let src_dir = root.join("tests/conformance-guest");
+        let out_dir = root.join("target/test-guest");
+        fs::create_dir_all(&out_dir).expect("failed to create target/test-guest");
+        let out_bin = out_dir.join("conformance-guest");
+        let tmp_bin = out_dir.join(format!("conformance-guest.tmp.{}", std::process::id()));
+
+        let status = Command::new("gcc")
+            .args([
+                "-m64",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-pie",
+                "-no-pie",
+                "-mno-red-zone",
+                "-mno-mmx",
+                "-mno-sse",
+                "-mno-sse2",
+                "-mcmodel=small",
+                "-T",
+            ])
+            .arg(src_dir.join("linker.ld"))
+            .arg(src_dir.join("start.S"))
+            .arg(src_dir.join("conformance.c"))
+            .arg("-o")
+            .arg(&tmp_bin)
+            .status()
+            .expect("failed to invoke gcc for conformance-guest");
+        assert!(status.success(), "gcc failed to build conformance-guest");
+        fs::rename(&tmp_bin, &out_bin).expect("failed to install target/test-guest/conformance-guest");
+        assert!(out_bin.is_file(), "conformance-guest binary missing after build");
+        out_bin
+    })
+}
+
+/// Runs the bare-metal x86-64 SMP conformance guest directly on L0 KVM (`vmm-io-host-cwasm`)
+/// and verifies all 10 conformance markers pass.
+pub fn run_conformance_guest_kvm(mode: VmmMode) {
+    let bin = ensure_conformance_guest_binary();
+    let tmp = TempTestDir::new(&format!("conformance-kvm-{}", mode.as_str()));
+    let cfg = format!(
+        "pvh = \"{}\"\n\
+         cmd_line = \"\"\n\
+         num_cpus = 2\n\
+         mem_size = \"64M\"\n\
+         blk = []\n",
+        bin.display(),
+    );
+    let serial = boot_until_autonomous_exit(
+        "conformance_guest_kvm",
+        mode,
+        &tmp,
+        &cfg,
+        Duration::from_secs(30),
+    );
+    assert_conformance_serial(&format!("conformance_guest_kvm ({})", mode.as_str()), &serial);
+}
+
+/// Runs the exact same bare-metal x86-64 SMP conformance guest inside L1 Linux under `/dev/airlock`
+/// (`vmm-io-host-cwasm --airlock --core-wasm vmm-core-motor.cwasm`), verifies all 10 conformance
+/// markers, zero dmesg oops/warnings, zero leaked `linmem_committed_kib`, and clean `rmmod airlock`.
+pub fn run_conformance_guest_airlock(engine: L0Engine) {
+    let airlock = ensure_linux_airlock_artifacts();
+    let vmm_dir = ensure_vmm_artifacts();
+    let conf_bin = ensure_conformance_guest_binary();
+    let blobs = linux_blobs_dir();
+    let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
+        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+    let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
+    let conf_bytes = fs::read(conf_bin).expect("failed to read conformance-guest");
+    let io_host_cwasm =
+        fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");
+    let io_cwasm = fs::read(vmm_dir.join("vmm-io.cwasm")).expect("failed to read vmm-io.cwasm");
+    let core_motor_cwasm = fs::read(vmm_dir.join("vmm-core-motor.cwasm"))
+        .expect("failed to read vmm-core-motor.cwasm");
+
+    let vm_toml = b"log_file = \"/tmp/vmm-conformance.log\"\n\
+log_level = \"info\"\n\
+pvh = \"/opt/airlock/conformance-guest\"\n\
+cmd_line = \"\"\n\
+num_cpus = 2\n\
+mem_size = \"64M\"\n\
+blk = []\n";
+
+    let init_script = "#!/bin/sh\n\
+set -e\n\
+mount -t proc proc /proc\n\
+mount -t sysfs sysfs /sys\n\
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n\
+mkdir -p /tmp\n\
+mount -t tmpfs tmpfs /tmp\n\
+dmesg -n 1 2>/dev/null || true\n\
+insmod /lib/modules/airlock.ko\n\
+set +e\n\
+/opt/airlock/vmm-io-host-cwasm -c /opt/airlock/vm-conformance.toml -w /opt/airlock/vmm-io.cwasm --airlock --core-wasm /opt/airlock/vmm-core-motor.cwasm\n\
+vmm_rc=$?\n\
+set -e\n\
+echo \"AIRLOCK_CONFORMANCE_VMM_RC=$vmm_rc\"\n\
+if [ \"$vmm_rc\" != \"0\" ]; then\n\
+    cat /tmp/vmm-conformance.log 2>/dev/null || true\n\
+fi\n\
+linmem_kib=$(cat /sys/module/airlock/parameters/linmem_committed_kib)\n\
+echo \"AIRLOCK_LINMEM_COMMITTED_KIB=$linmem_kib\"\n\
+if dmesg | grep -Eq 'BUG:|WARNING:|Oops:|KASAN:|UBSAN:|soft lockup|hung_task|Call Trace:'; then\n\
+    echo \"AIRLOCK_DMESG_ERROR_DETECTED\"\n\
+    dmesg | tail -n 80\n\
+    exit 1\n\
+fi\n\
+rmmod airlock\n\
+[ \"$vmm_rc\" = \"0\" ]\n\
+[ \"$linmem_kib\" = \"0\" ]\n\
+echo \"AIRLOCK_L1_CONFORMANCE_ALL_OK\"\n\
+poweroff -f\n";
+
+    let overlay_initramfs = append_cpio_overlay(
+        &base_initramfs,
+        &[
+            CpioEntry::Dir {
+                path: "lib",
+                mode: 0o755,
+            },
+            CpioEntry::Dir {
+                path: "lib/modules",
+                mode: 0o755,
+            },
+            CpioEntry::Dir {
+                path: "opt",
+                mode: 0o755,
+            },
+            CpioEntry::Dir {
+                path: "opt/airlock",
+                mode: 0o755,
+            },
+            CpioEntry::File {
+                path: "lib/modules/airlock.ko",
+                mode: 0o644,
+                data: &airlock_ko,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/conformance-guest",
+                mode: 0o755,
+                data: &conf_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io-host-cwasm",
+                mode: 0o755,
+                data: &io_host_cwasm,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io.cwasm",
+                mode: 0o644,
+                data: &io_cwasm,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-core-motor.cwasm",
+                mode: 0o644,
+                data: &core_motor_cwasm,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vm-conformance.toml",
+                mode: 0o644,
+                data: vm_toml,
+            },
+            CpioEntry::File {
+                path: "init",
+                mode: 0o755,
+                data: init_script.as_bytes(),
+            },
+        ],
+    );
+
+    let tmp = TempTestDir::new(&format!("conformance-airlock-{}", engine.as_str()));
+    let initrd_path = tmp.path().join("initramfs-conformance-airlock.cpio");
+    fs::write(&initrd_path, &overlay_initramfs).expect("failed to write conformance initramfs");
+
+    let cmdline = "console=ttyS0 rdinit=/init";
+    let serial = match engine {
+        L0Engine::Wasm(mode) => {
+            let cfg = format!(
+                "kernel = \"{}\"\n\
+                 initramfs = \"{}\"\n\
+                 cmd_line = \"{cmdline}\"\n\
+                 num_cpus = 2\n\
+                 mem_size = \"768M\"\n\
+                 iommu = true\n\
+                 blk = []\n",
+                airlock.bzimage.display(),
+                initrd_path.display(),
+            );
+            boot_until_autonomous_exit(
+                "conformance_guest_airlock",
+                mode,
+                &tmp,
+                &cfg,
+                Duration::from_secs(60),
+            )
+        }
+        L0Engine::Chv => boot_chv_until_autonomous_exit(
+            "conformance_guest_airlock_chv",
+            &tmp,
+            2,
+            "768M",
+            &airlock.bzimage,
+            &initrd_path,
+            cmdline,
+            Duration::from_secs(60),
+        ),
+    };
+
+    assert!(
+        !serial.contains("AIRLOCK_DMESG_ERROR_DETECTED"),
+        "[conformance_guest_airlock (l0={})] kernel error detected in L1 dmesg:\n{serial}",
+        engine.as_str(),
+    );
+    for bad in [
+        "BUG:",
+        "WARNING:",
+        "Oops:",
+        "KASAN:",
+        "UBSAN:",
+        "soft lockup",
+        "hung_task",
+        "Call Trace:",
+    ] {
+        assert!(
+            !serial.contains(bad),
+            "[conformance_guest_airlock (l0={})] unexpected kernel diagnostic {bad:?} in serial output:\n{serial}",
+            engine.as_str(),
+        );
+    }
+    assert_conformance_serial(
+        &format!("conformance_guest_airlock (l0={})", engine.as_str()),
+        &serial,
+    );
+    for expected in [
+        "CONF_PV_EOI_ACCEL_OK",
+        "AIRLOCK_CONFORMANCE_VMM_RC=0",
+        "AIRLOCK_LINMEM_COMMITTED_KIB=0",
+        "AIRLOCK_L1_CONFORMANCE_ALL_OK",
+    ] {
+        assert!(
+            serial.contains(expected),
+            "[conformance_guest_airlock (l0={})] missing expected marker {expected:?} in serial output:\n{serial}",
+            engine.as_str(),
+        );
+    }
+}
+
 pub struct AlpineStageFile<'a> {
     pub src: &'a Path,
     pub dst_in_guest: &'a str,
