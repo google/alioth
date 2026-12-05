@@ -150,7 +150,9 @@ impl VfioUserSession {
 
     pub fn negotiate_version(&self) -> Result<()> {
         let version_hdr = VfioUserVersion { major: 0, minor: 2 };
-        let caps_str = "{\"capabilities\":{\"max_fds\":32,\"max_data_xfer_size\":1048576}}\0";
+        let caps_str = format!(
+            "{{\"capabilities\":{{\"max_msg_fds\":{UDS_MAX_FD},\"max_data_xfer_size\":{MAX_DATA_XFER_SIZE}}}}}\0"
+        );
         let caps_bytes = caps_str.as_bytes();
 
         let mut resp = VfioUserVersion::default();
