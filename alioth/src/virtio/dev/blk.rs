@@ -66,7 +66,7 @@ consts! {
 }
 
 #[repr(C)]
-#[derive(Debug, FromBytes)]
+#[derive(Debug, FromBytes, Immutable, IntoBytes)]
 pub struct Request {
     type_: RequestType,
     reserved: u32,
@@ -219,6 +219,29 @@ impl Block {
         })
     }
 
+    /// Returns the offset of the data of `request` in the disk image, or
+    /// logs and returns `None` if `len` bytes from its sector are not whole
+    /// sectors within the capacity of the device.
+    fn check_range(&self, request: &Request, len: usize) -> Option<u64> {
+        let capacity = self.config.capacity;
+        let sector = request.sector;
+        let nb_sectors = (len / SECTOR_SIZE) as u64;
+        if len.is_multiple_of(SECTOR_SIZE)
+            && sector <= capacity
+            && nb_sectors <= capacity - sector
+            && let Some(offset) = sector.checked_mul(SECTOR_SIZE as u64)
+        {
+            Some(offset)
+        } else {
+            log::error!(
+                "{}: {:?} out of range: sector={sector:#x}, len={len:#x}, capacity={capacity:#x}",
+                self.name,
+                request.type_,
+            );
+            None
+        }
+    }
+
     fn handle_desc<'d, 'm>(&self, desc: &'d mut DescChain<'m>) -> Result<BlkRequest<'d, 'm>> {
         let [hdr, data_out @ ..] = &desc.readable[..] else {
             return error::InvalidBuffer.fail();
@@ -232,11 +255,14 @@ impl Block {
         let [status] = &mut status_buf[..] else {
             return error::InvalidBuffer.fail();
         };
-        let offset = request.sector * SECTOR_SIZE as u64;
         match request.type_ {
             RequestType::IN => {
                 let [data] = data_in else {
                     return error::InvalidBuffer.fail();
+                };
+                let Some(offset) = self.check_range(&request, data.len()) else {
+                    *status = Status::IOERR.into();
+                    return Ok(BlkRequest::Done { written: 1 });
                 };
                 Ok(BlkRequest::In {
                     data,
@@ -252,6 +278,10 @@ impl Block {
                 }
                 let [data] = data_out else {
                     return error::InvalidBuffer.fail();
+                };
+                let Some(offset) = self.check_range(&request, data.len()) else {
+                    *status = Status::IOERR.into();
+                    return Ok(BlkRequest::Done { written: 1 });
                 };
                 Ok(BlkRequest::Out {
                     data,
@@ -459,3 +489,7 @@ impl VirtioIoUring for Block {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "blk_test.rs"]
+mod tests;
