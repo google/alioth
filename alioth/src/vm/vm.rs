@@ -362,7 +362,7 @@ where
             iommu
         };
         let ioas = Arc::new(Ioas::alloc_on(iommu)?);
-        let update = Box::new(UpdateIommuIoas { ioas: ioas.clone() });
+        let update = Box::new(UpdateIommuIoas::new(ioas.clone()));
         self.ctx.board.memory.register_change_callback(update)?;
         ioases.insert(spec.name, ioas.clone());
         Ok(ioas)
@@ -436,9 +436,7 @@ where
             Path::new("/dev/vfio/vfio")
         };
         let container = Arc::new(Container::new(vfio_path)?);
-        let update = Box::new(UpdateContainerMapping {
-            container: container.clone(),
-        });
+        let update = Box::new(UpdateContainerMapping::new(container.clone()));
         self.ctx.board.memory.register_change_callback(update)?;
         containers.insert(spec.name, container.clone());
         Ok(container)

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::Path;
@@ -104,7 +105,17 @@ impl Container {
 
 #[derive(Debug)]
 pub struct UpdateContainerMapping {
-    pub container: Arc<Container>,
+    container: Arc<Container>,
+    dev_mem_gpas: Mutex<HashSet<u64>>,
+}
+
+impl UpdateContainerMapping {
+    pub fn new(container: Arc<Container>) -> Self {
+        UpdateContainerMapping {
+            container,
+            dev_mem_gpas: Mutex::new(HashSet::new()),
+        }
+    }
 }
 
 impl LayoutChanged for UpdateContainerMapping {
@@ -126,7 +137,19 @@ impl LayoutChanged for UpdateContainerMapping {
         pages: &ArcMemPages,
         _: Option<BorrowedFd>,
     ) -> mem::Result<()> {
-        self.ram_added(gpa, pages)
+        match self.container.map(pages.addr(), gpa, pages.size()) {
+            Ok(()) => {
+                self.dev_mem_gpas.lock().insert(gpa);
+            }
+            Err(e) => {
+                log::warn!(
+                    "container-{}: failed to map device memory at {gpa:#x} (size={:#x}): {e:?}",
+                    self.container.fd.as_raw_fd(),
+                    pages.size(),
+                );
+            }
+        }
+        Ok(())
     }
 
     fn dev_mem_removed(
@@ -135,6 +158,9 @@ impl LayoutChanged for UpdateContainerMapping {
         pages: &ArcMemPages,
         _: Option<BorrowedFd>,
     ) -> mem::Result<()> {
+        if !self.dev_mem_gpas.lock().remove(&gpa) {
+            return Ok(());
+        }
         self.ram_removed(gpa, pages)
     }
 }

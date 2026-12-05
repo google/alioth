@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::mem::size_of;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::Path;
 use std::sync::Arc;
 
+use parking_lot::Mutex;
 use snafu::ResultExt;
 
 use crate::errors::BoxTrace;
@@ -112,13 +114,13 @@ impl Ioas {
             length: len,
             iova,
         };
+        unsafe { iommu_ioas_map_file(&self.iommu.fd, &ioas_map_file) }?;
         log::debug!(
-            "ioas-{}-{}: mapped file: {iova:#018x} -> fd = {:?}, offset = {start:#x}, size = {len:#x}",
-            fd.as_raw_fd(),
+            "ioas-{}-{}: mapped file: {iova:#018x} -> fd = {}, offset = {start:#x}, size = {len:#x}",
             self.iommu.fd.as_raw_fd(),
             self.id,
+            fd.as_raw_fd(),
         );
-        unsafe { iommu_ioas_map_file(&self.iommu.fd, &ioas_map_file) }?;
         Ok(())
     }
 
@@ -145,7 +147,17 @@ impl Ioas {
 
 #[derive(Debug)]
 pub struct UpdateIommuIoas {
-    pub ioas: Arc<Ioas>,
+    ioas: Arc<Ioas>,
+    dev_mem_gpas: Mutex<HashSet<u64>>,
+}
+
+impl UpdateIommuIoas {
+    pub fn new(ioas: Arc<Ioas>) -> Self {
+        UpdateIommuIoas {
+            ioas,
+            dev_mem_gpas: Mutex::new(HashSet::new()),
+        }
+    }
 }
 
 impl LayoutChanged for UpdateIommuIoas {
@@ -167,15 +179,25 @@ impl LayoutChanged for UpdateIommuIoas {
         pages: &ArcMemPages,
         dma_buf: Option<BorrowedFd>,
     ) -> mem::Result<()> {
-        if let Some(fd) = dma_buf {
-            self.ioas
-                .map_file(fd, 0, gpa, pages.size())
-                .box_trace(mem::error::ChangeLayout)
+        let res = if let Some(fd) = dma_buf {
+            self.ioas.map_file(fd, 0, gpa, pages.size())
         } else {
-            self.ioas
-                .map(pages.addr(), gpa, pages.size())
-                .box_trace(mem::error::ChangeLayout)
+            self.ioas.map(pages.addr(), gpa, pages.size())
+        };
+        match res {
+            Ok(()) => {
+                self.dev_mem_gpas.lock().insert(gpa);
+            }
+            Err(e) => {
+                log::warn!(
+                    "ioas-{}-{}: failed to map device memory at {gpa:#x} (size={:#x}): {e:?}",
+                    self.ioas.iommu.fd.as_raw_fd(),
+                    self.ioas.id,
+                    pages.size(),
+                );
+            }
         }
+        Ok(())
     }
 
     fn dev_mem_removed(
@@ -184,8 +206,15 @@ impl LayoutChanged for UpdateIommuIoas {
         pages: &ArcMemPages,
         _: Option<BorrowedFd>,
     ) -> mem::Result<()> {
+        if !self.dev_mem_gpas.lock().remove(&gpa) {
+            return Ok(());
+        }
         self.ioas
             .unmap(gpa, pages.size())
             .box_trace(mem::error::ChangeLayout)
     }
 }
+
+#[cfg(test)]
+#[path = "iommu_test.rs"]
+mod tests;
