@@ -3730,6 +3730,7 @@ set -e\n\
 mount -t proc proc /proc\n\
 mount -t sysfs sysfs /sys\n\
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n\
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true\n\
 mkdir -p /tmp\n\
 mount -t tmpfs tmpfs /tmp\n\
 dmesg -n 1 2>/dev/null || true\n\
@@ -3864,6 +3865,11 @@ poweroff -f\n";
             engine.as_str(),
         );
     }
+    assert!(
+        serial.contains("HARDENING_KCOV_OK count=") || serial.contains("HARDENING_KCOV_SKIPPED"),
+        "[airlock_linux_hardening (l0={})] missing Phase D KCOV marker in serial output:\n{serial}",
+        engine.as_str(),
+    );
 }
 
 pub struct AlpineStageFile<'a> {
@@ -8286,6 +8292,133 @@ mod unit_tests {
         ] {
             let elf = build_synthetic_cwasm_elf(bad_insn, &[("badfn", 0, bad_insn.len())], &[]);
             assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf).is_err());
+        }
+    }
+
+    #[test]
+    fn test_airlock_uapi_and_syzkaller_layout_lockstep() {
+        fn extract_braced_body<'a>(src: &'a str, marker: &str) -> &'a str {
+            let pos = src
+                .find(marker)
+                .unwrap_or_else(|| panic!("missing marker {marker:?}"));
+            let open = src[pos..]
+                .find('{')
+                .map(|off| pos + off + 1)
+                .expect("missing opening '{'");
+            let close = src[open..]
+                .find('}')
+                .map(|off| open + off)
+                .expect("missing closing '}'");
+            &src[open..close]
+        }
+
+        fn parse_rust_struct_fields(src: &str, marker: &str) -> Vec<(String, usize)> {
+            let mut fields = Vec::new();
+            for line in extract_braced_body(src, marker).lines() {
+                let code = line.split("//").next().unwrap_or("").trim();
+                if code.is_empty() {
+                    continue;
+                }
+                let stmt = code.trim_end_matches(',').trim();
+                let Some(rest) = stmt.strip_prefix("pub ") else {
+                    continue;
+                };
+                let (name, r_ty) = rest.split_once(':').expect("Rust field ':'");
+                let sz = match r_ty.trim() {
+                    "u64" => 8usize,
+                    "i32" | "u32" => 4usize,
+                    other => panic!("unexpected Rust field type {other:?} in {marker}"),
+                };
+                fields.push((name.trim().to_string(), sz));
+            }
+            fields
+        }
+
+        let root = super::repo_root();
+        let uapi_h = fs::read_to_string(root.join("vmm-core-kmod/c/airlock_uapi.h"))
+            .expect("read airlock_uapi.h");
+        let kapi_rs = fs::read_to_string(root.join("vmm-core-kmod/rust/src/kapi.rs"))
+            .expect("read kapi.rs");
+        let syz_txt = fs::read_to_string(root.join("vmm-core-kmod/syzkaller/dev_airlock.txt"))
+            .expect("read dev_airlock.txt");
+        let linux_host_rs = fs::read_to_string(root.join("vmm-io-host/src/linux_host.rs"))
+            .expect("read linux_host.rs");
+
+        let mut c_fields = Vec::new();
+        for line in extract_braced_body(&uapi_h, "struct airlock_create_vm").lines() {
+            let code = line.split("/*").next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            let stmt = code.trim_end_matches(';').trim();
+            let mut parts = stmt.split_whitespace();
+            let c_ty = parts.next().expect("C field type");
+            let name = parts.next().expect("C field name").to_string();
+            let sz = match c_ty {
+                "__u64" => 8usize,
+                "__s32" | "__u32" => 4usize,
+                other => panic!("unexpected C field type {other:?} in airlock_uapi.h"),
+            };
+            c_fields.push((name, sz));
+        }
+        assert_eq!(c_fields.len(), 14);
+        assert_eq!(c_fields.iter().map(|(_, s)| *s).sum::<usize>(), 88);
+
+        assert_eq!(
+            parse_rust_struct_fields(&kapi_rs, "pub struct AirlockCreateVmReq"),
+            c_fields
+        );
+        assert_eq!(
+            parse_rust_struct_fields(&linux_host_rs, "pub struct AirlockCreateVm"),
+            c_fields
+        );
+
+        let mut syz_fields = Vec::new();
+        for line in extract_braced_body(&syz_txt, "airlock_create_vm {").lines() {
+            let code = line.split('#').next().unwrap_or("").trim();
+            if code.is_empty() {
+                continue;
+            }
+            let mut parts = code.split_whitespace();
+            let name = parts.next().expect("syzlang field name").to_string();
+            let ty_spec = parts.collect::<Vec<_>>().join(" ");
+            let sz = if ty_spec == "vma" || ty_spec.starts_with("ptr[") || ty_spec.contains("int64") {
+                8usize
+            } else if ty_spec.starts_with("fd") || ty_spec.contains("int32") {
+                4usize
+            } else {
+                panic!("unexpected syzlang field type {ty_spec:?} for {name}");
+            };
+            syz_fields.push((name, sz));
+        }
+        assert_eq!(syz_fields, c_fields);
+
+        assert!(uapi_h.contains("#define AIRLOCK_IOCTL_MAGIC 0xA4"));
+        assert!(
+            uapi_h.contains(
+                "#define AIRLOCK_IOC_GET_API_VERSION _IOR(AIRLOCK_IOCTL_MAGIC, 0x00, __u32)"
+            )
+        );
+        assert!(uapi_h.contains(
+            "#define AIRLOCK_IOC_CREATE_VM       _IOW(AIRLOCK_IOCTL_MAGIC, 0x01, struct airlock_create_vm)"
+        ));
+        assert!(
+            uapi_h.contains(
+                "#define AIRLOCK_IOC_GET_CAPS        _IOR(AIRLOCK_IOCTL_MAGIC, 0x02, __u32)"
+            )
+        );
+        assert!(linux_host_rs.contains(
+            "crate::ioctl_write_ptr!(airlock_ioc_create_vm, 0xA4, 0x01, AirlockCreateVm);"
+        ));
+        for req_syz in [
+            "ioctl$AIRLOCK_GET_API_VERSION(fd fd_airlock, cmd const[AIRLOCK_IOC_GET_API_VERSION]",
+            "ioctl$AIRLOCK_GET_CAPS(fd fd_airlock, cmd const[AIRLOCK_IOC_GET_CAPS]",
+            "ioctl$AIRLOCK_CREATE_VM(fd fd_airlock, cmd const[AIRLOCK_IOC_CREATE_VM]",
+        ] {
+            assert!(
+                syz_txt.contains(req_syz),
+                "missing syzlang ioctl declaration {req_syz:?}"
+            );
         }
     }
 }

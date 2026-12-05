@@ -1,0 +1,44 @@
+# Syzkaller descriptions for Airlock `/dev/airlock` (Targets A, B, and C).
+# Matches `vmm-core-kmod/c/airlock_uapi.h` (`sizeof(struct airlock_create_vm) == 88`).
+
+include <uapi/linux/ioctl.h>
+include <uapi/linux/fcntl.h>
+include <airlock_uapi.h>
+
+resource fd_airlock[fd]
+resource fd_airlock_vm[fd]
+
+# Target A: `/dev/airlock` ioctls and fd/VMA lifecycle
+openat$airlock(fd const[AT_FDCWD], file ptr[in, string["/dev/airlock"]], flags flags[open_flags], mode const[0]) fd_airlock
+
+ioctl$AIRLOCK_GET_API_VERSION(fd fd_airlock, cmd const[AIRLOCK_IOC_GET_API_VERSION], arg ptr[out, int32])
+ioctl$AIRLOCK_GET_CAPS(fd fd_airlock, cmd const[AIRLOCK_IOC_GET_CAPS], arg ptr[out, int32])
+ioctl$AIRLOCK_CREATE_VM(fd fd_airlock, cmd const[AIRLOCK_IOC_CREATE_VM], arg ptr[in, airlock_create_vm]) fd_airlock_vm
+
+airlock_create_vm {
+	shm_uaddr	vma
+	shm_size	len[shm_uaddr, int64]
+	ram_uaddr	vma
+	ram_size	len[ram_uaddr, int64]
+	payload_uaddr	vma
+	payload_size	len[payload_uaddr, int64]
+	cwasm_uaddr	ptr[in, array[int8], opt]
+	cwasm_size	bytesize[cwasm_uaddr, int64]
+	c2i_eventfd	fd_event
+	i2c_eventfd	fd_event
+	kernel_fd	fd[opt]
+	initramfs_fd	fd[opt]
+	cwasm_fd	fd[opt]
+	_reserved0	const[0, int32]
+}
+
+syz_airlock_open_cwasm() fd
+
+# Target B: Adversarial Ring-3 `BridgeShm` concurrency & partial-init unwind
+syz_airlock_setup_vm(shm vma, shm_size len[shm], ram vma, ram_size len[ram], c2i_efd ptr[out, fd_event], i2c_efd ptr[out, fd_event]) fd_airlock_vm
+
+# Target C: L2 guest-to-L1 hypervisor exit fuzzer (remote KCOV via airlock kthreads)
+type airlock_guest_mode flags[airlock_guest_modes, int64]
+airlock_guest_modes = 0, 1, 2
+
+syz_airlock_run_guest(code ptr[in, array[int8]], code_len len[code], mode airlock_guest_mode, ncpu int64[1:4], flags int64)

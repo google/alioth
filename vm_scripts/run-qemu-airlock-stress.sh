@@ -58,7 +58,7 @@ Options:
   --no-balloon          Disable virtio-balloon-pci
   --debug-kernel        Use sanitizer debug L1 kernel + airlock.ko (default)
   --normal-kernel       Use normal target/linux-kbuild L1 kernel + target/airlock/airlock.ko
-  --sanitizer-profile P Debug sanitizer profile: kasan | kcsan | kmemleak (default: kasan)
+  --sanitizer-profile P Debug sanitizer profile: kasan | kcsan | kmemleak | syzkaller (default: kasan)
   --fault-inject-sweep N
                         Run deterministic FAILSLAB/FAIL_PAGE_ALLOC fail-nth=1..N sweep before stress
   --duration SECS       Active stress duration after boot validation (default: 60)
@@ -172,9 +172,9 @@ require_pos_int "--reload-cycles" "$RELOAD_CYCLES"
 require_nonneg_int "--pcp-high-fraction" "$PCP_HIGH_FRACTION"
 require_nonneg_int "--fault-inject-sweep" "$FAULT_INJECT_SWEEP"
 case "$SANITIZER_PROFILE" in
-    kasan|kcsan|kmemleak) ;;
+    kasan|kcsan|kmemleak|syzkaller) ;;
     *)
-        echo "run-qemu-airlock-stress: invalid --sanitizer-profile '$SANITIZER_PROFILE' (expected kasan|kcsan|kmemleak)" >&2
+        echo "run-qemu-airlock-stress: invalid --sanitizer-profile '$SANITIZER_PROFILE' (expected kasan|kcsan|kmemleak|syzkaller)" >&2
         exit 2
         ;;
 esac
@@ -246,20 +246,29 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
         kasan)
             KDIR="$REPO_ROOT/target/linux-kbuild-stress"
             KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-stress"
-            STRESS_CONFIG="$REPO_ROOT/vmm-core-kmod/l1-stress-debug.config"
+            STRESS_CONFIGS=("$REPO_ROOT/vmm-core-kmod/l1-stress-debug.config")
             PROFILE_DESC="KASAN/Lockdep"
             ;;
         kcsan)
             KDIR="$REPO_ROOT/target/linux-kbuild-kcsan"
             KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-kcsan"
-            STRESS_CONFIG="$REPO_ROOT/vmm-core-kmod/l1-stress-kcsan.config"
+            STRESS_CONFIGS=("$REPO_ROOT/vmm-core-kmod/l1-stress-kcsan.config")
             PROFILE_DESC="KCSAN/Lockdep"
             ;;
         kmemleak)
             KDIR="$REPO_ROOT/target/linux-kbuild-kmemleak"
             KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-kmemleak"
-            STRESS_CONFIG="$REPO_ROOT/vmm-core-kmod/l1-stress-kmemleak.config"
+            STRESS_CONFIGS=("$REPO_ROOT/vmm-core-kmod/l1-stress-kmemleak.config")
             PROFILE_DESC="KMEMLEAK/SLUB_DEBUG"
+            ;;
+        syzkaller)
+            KDIR="$REPO_ROOT/target/linux-kbuild-syz"
+            KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-syz"
+            STRESS_CONFIGS=(
+                "$REPO_ROOT/vmm-core-kmod/l1-stress-debug.config"
+                "$REPO_ROOT/vmm-core-kmod/l1-syzkaller.config"
+            )
+            PROFILE_DESC="Syzkaller KCOV+KASAN+FaultInject"
             ;;
     esac
     L1_KERNEL="$KMOD_OUT/bzImage"
@@ -270,7 +279,7 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
         "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
         "$LINUX_SRC/kernel/configs/kvm_guest.config" \
         "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
-        "$STRESS_CONFIG" | sha256sum | awk '{print $1}')"
+        "${STRESS_CONFIGS[@]}" | sha256sum | awk '{print $1}')"
     KCFG_STAMP_FILE="$KDIR/.stress_config_stamp"
 
     if [ ! -f "$KDIR/.config" ] || [ ! -f "$L1_KERNEL" ] || [ "$(cat "$KCFG_STAMP_FILE" 2>/dev/null || true)" != "$KCFG_STAMP" ]; then
@@ -283,7 +292,7 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
                 "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
                 "$LINUX_SRC/kernel/configs/kvm_guest.config" \
                 "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
-                "$STRESS_CONFIG" >/dev/null
+                "${STRESS_CONFIGS[@]}" >/dev/null
         )
         make -C "$LINUX_SRC" O="$KDIR" olddefconfig >/dev/null
         make -C "$LINUX_SRC" O="$KDIR" -j"$(nproc)" bzImage modules >/dev/null

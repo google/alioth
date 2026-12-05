@@ -28,6 +28,7 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iversion.h>
+#include <linux/kcov.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/lockdep.h>
@@ -457,6 +458,9 @@ struct airlock_kthread {
     struct task_struct *task;
     airlock_kthread_fn_t fn;
     void *opaque;
+#ifdef CONFIG_KCOV
+    struct kcov_common_handle_id kcov_handle;
+#endif
 };
 
 static int airlock_kthread_entry(void *arg)
@@ -464,7 +468,15 @@ static int airlock_kthread_entry(void *arg)
     struct airlock_kthread *kt = (struct airlock_kthread *)arg;
 
     current->timer_slack_ns = 0;
+#ifdef CONFIG_KCOV
+    if (kt->kcov_handle.val)
+        kcov_remote_start_common(kt->kcov_handle);
+#endif
     airlock_abi_call_kthread(kt->fn, kt->opaque);
+#ifdef CONFIG_KCOV
+    if (kt->kcov_handle.val)
+        kcov_remote_stop();
+#endif
 
     /*
      * Park cleanly if the guest exited autonomously so `kthread_stop()` in
@@ -491,6 +503,9 @@ int airlock_kapi_kthread_spawn(airlock_kthread_fn_t fn, void *opaque,
         return -ENOMEM;
     kt->fn = fn;
     kt->opaque = opaque;
+#ifdef CONFIG_KCOV
+    kt->kcov_handle = kcov_common_handle();
+#endif
 
     task = kthread_create_on_node(airlock_kthread_entry, kt, NUMA_NO_NODE,
                                   "%.*s", (int)name_len, name);

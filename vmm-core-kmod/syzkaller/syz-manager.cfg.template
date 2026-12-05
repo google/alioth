@@ -1,0 +1,32 @@
+{
+  "target": "linux/amd64",
+  "http": "127.0.0.1:56741",
+  "workdir": "/tmp/syz-airlock-work",
+  "kernel_obj": "/path/to/alioth-vmm/target/linux-kbuild-syz",
+  "image": "/path/to/airlock-syz-rootfs.img",
+  "sshkey": "/path/to/airlock-syz.id_rsa",
+  "syzkaller": "/path/to/syzkaller",
+  "procs": 4,
+  "type": "qemu",
+  "vm": {
+    "count": 4,
+    "kernel": "/path/to/alioth-vmm/target/linux-kbuild-syz/arch/x86/boot/bzImage",
+    "cpu": 4,
+    "mem": 3072,
+    "qemu_args": "-cpu host -machine q35,kernel-irqchip=split -device virtio-iommu-pci -device pcie-root-port,id=rp0,slot=1,chassis=1 -netdev user,id=n0 -device virtio-net-pci,netdev=n0,bus=rp0,iommu_platform=on,disable-legacy=on,mq=on,vectors=6"
+  },
+  "enable_syscalls": [
+    "openat$airlock",
+    "ioctl$AIRLOCK_*",
+    "syz_airlock_*",
+    "memfd_create",
+    "mmap",
+    "munmap",
+    "mremap",
+    "ftruncate",
+    "fallocate",
+    "eventfd2",
+    "write$eventfd",
+    "close"
+  ]
+}

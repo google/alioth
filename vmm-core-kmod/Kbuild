@@ -2,6 +2,9 @@
 obj-m := airlock.o
 airlock-y := c/airlock_shim.o c/airlock_abi_bridge.o c/svm_enter.o c/vmx_enter.o airlock_rust.o
 
+KCOV_INSTRUMENT := y
+KCOV_INSTRUMENT_c/airlock_abi_bridge.o := n
+
 CFLAGS_REMOVE_c/airlock_abi_bridge.o := -mpreferred-stack-boundary=3
 CFLAGS_c/airlock_abi_bridge.o += -mpreferred-stack-boundary=4 -mincoming-stack-boundary=3
 

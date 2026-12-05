@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/falloc.h>
+#include <linux/kcov.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -34,6 +35,8 @@
 #define MAX_CWASM_BYTES     (16ULL << 20)
 #define MAX_PAYLOAD_BYTES   (512ULL << 20)
 #define CHURN_CHILDREN      5
+#define KCOV_COVER_WORDS    (64UL << 10)
+#define KCOV_REMOTE_INST_ID 0x42ULL
 
 /* Byte offsets verified by `vmm_core::host::test::test_bridge_shm_abi_offsets`. */
 #define SHM_OFF_CONFIG_READY 0U
@@ -696,6 +699,79 @@ static void test_phase_c3_trunc_punch_sigkill_churn(int afd, int cwasm_fd)
     fflush(stdout);
 }
 
+static void test_phase_d_kcov_remote(int afd, void *shm, const struct airlock_create_vm *req)
+{
+    int kcov_fd, vm_fd;
+    unsigned long *cover;
+    unsigned long count;
+    struct kcov_remote_arg rarg;
+    uint64_t kick = 1;
+    uint8_t *slot0;
+    uint32_t msg_type = IO_MSG_SERIAL_RX;
+    struct timespec run_ts = { .tv_sec = 0, .tv_nsec = 50000000L }; /* 50ms */
+
+    kcov_fd = open("/sys/kernel/debug/kcov", O_RDWR | O_CLOEXEC);
+    if (kcov_fd < 0) {
+        if (errno == ENOENT || errno == ENODEV || errno == ENXIO) {
+            printf("HARDENING_KCOV_SKIPPED errno=%d (%s)\n", errno, strerror(errno));
+            fflush(stdout);
+            return;
+        }
+        failf("open(/sys/kernel/debug/kcov) failed: %s", strerror(errno));
+    }
+
+    if (ioctl(kcov_fd, KCOV_INIT_TRACE, (unsigned long)KCOV_COVER_WORDS) != 0)
+        failf("KCOV_INIT_TRACE failed: %s", strerror(errno));
+
+    cover = (unsigned long *)mmap(NULL, KCOV_COVER_WORDS * sizeof(unsigned long),
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, kcov_fd, 0);
+    if (cover == MAP_FAILED)
+        failf("mmap(/sys/kernel/debug/kcov) failed: %s", strerror(errno));
+
+    init_valid_shm(shm, 1U, req->ram_size);
+
+    memset(&rarg, 0, sizeof(rarg));
+    rarg.trace_mode = KCOV_TRACE_PC;
+    rarg.area_size = (uint32_t)KCOV_COVER_WORDS;
+    rarg.num_handles = 0;
+    rarg.common_handle = kcov_remote_handle(KCOV_SUBSYSTEM_COMMON, KCOV_REMOTE_INST_ID);
+    if (ioctl(kcov_fd, KCOV_REMOTE_ENABLE, &rarg) != 0)
+        failf("KCOV_REMOTE_ENABLE failed: %s", strerror(errno));
+
+    __atomic_store_n(&cover[0], 0UL, __ATOMIC_RELAXED);
+
+    vm_fd = ioctl(afd, AIRLOCK_IOC_CREATE_VM, req);
+    if (vm_fd < 0)
+        failf("AIRLOCK_IOC_CREATE_VM failed during KCOV remote test: %s", strerror(errno));
+
+    slot0 = (uint8_t *)shm + SHM_OFF_I2C_ENTRIES;
+    memcpy(slot0, &msg_type, sizeof(msg_type));
+    shm_store_u32(shm, SHM_OFF_I2C_HEAD, 1U, __ATOMIC_RELEASE);
+    shm_store_u32(shm, SHM_OFF_I2C_TAIL, 0U, __ATOMIC_RELAXED);
+    if (write(req->i2c_eventfd, &kick, sizeof(kick)) != (ssize_t)sizeof(kick) &&
+        errno != EAGAIN) {
+        failf("write(i2c_eventfd) failed: %s", strerror(errno));
+    }
+
+    nanosleep(&run_ts, NULL);
+
+    /* Joining kthreads runs `kcov_remote_stop()` and flushes PCs before `KCOV_DISABLE`. */
+    close(vm_fd);
+
+    if (ioctl(kcov_fd, KCOV_DISABLE, 0UL) != 0)
+        failf("KCOV_DISABLE failed: %s", strerror(errno));
+
+    count = __atomic_load_n(&cover[0], __ATOMIC_RELAXED);
+    if (count == 0UL)
+        failf("KCOV_REMOTE_ENABLE collected 0 PCs from airlock kthreads");
+
+    printf("HARDENING_KCOV_OK count=%lu\n", count);
+    fflush(stdout);
+
+    munmap(cover, KCOV_COVER_WORDS * sizeof(unsigned long));
+    close(kcov_fd);
+}
+
 int main(int argc, char **argv)
 {
     const char *cwasm_path;
@@ -747,6 +823,7 @@ int main(int argc, char **argv)
     test_phase_c1_lock_dos(afd, shm, &base_req);
     test_phase_c2_ring_toctou_storm(afd, shm, &base_req);
     test_phase_c3_trunc_punch_sigkill_churn(afd, cwasm_fd);
+    test_phase_d_kcov_remote(afd, shm, &base_req);
 
     printf("AIRLOCK_HARDENING_ALL_OK\n");
     fflush(stdout);
