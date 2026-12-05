@@ -1570,6 +1570,8 @@ int airlock_kapi_copy_from_user(void *dst, u64 uaddr, size_t len)
         return 0;
     if (!dst || !uaddr)
         return -EINVAL;
+    if (uaddr > (u64)ULONG_MAX || len > (size_t)(ULONG_MAX - (unsigned long)uaddr))
+        return -EINVAL;
     if (copy_from_user(dst, (const void __user *)(uintptr_t)uaddr, len))
         return -EFAULT;
     return 0;
@@ -2116,13 +2118,25 @@ int airlock_kapi_pin_user_mem(u64 uaddr, u64 byte_len, bool writable, bool map_k
                               struct airlock_pinned_mem **out_mem, void **out_kva)
 {
     struct airlock_pinned_mem *mem;
-    unsigned long nr_pages, pinned = 0;
+    unsigned long nr_pages, byte_aligned, pinned = 0;
     unsigned int gup_flags = FOLL_LONGTERM | (writable ? FOLL_WRITE : 0);
 
-    if ((uaddr & ~PAGE_MASK) || !byte_len)
+    if (!out_mem || (uaddr & ~PAGE_MASK) || !byte_len || !current->mm)
+        return -EINVAL;
+    if (byte_len > U64_MAX - (PAGE_SIZE - 1))
         return -EINVAL;
 
-    nr_pages = PAGE_ALIGN(byte_len) >> PAGE_SHIFT;
+    nr_pages = (unsigned long)(PAGE_ALIGN(byte_len) >> PAGE_SHIFT);
+    if (!nr_pages || nr_pages > (ULONG_MAX >> PAGE_SHIFT))
+        return -EINVAL;
+    byte_aligned = nr_pages << PAGE_SHIFT;
+    if (uaddr > (u64)ULONG_MAX || byte_aligned > ULONG_MAX - (unsigned long)uaddr)
+        return -EINVAL;
+    if (map_kva && nr_pages > UINT_MAX)
+        return -EINVAL;
+    if (!access_ok((const void __user *)(unsigned long)uaddr, byte_aligned))
+        return -EFAULT;
+
     mem = kzalloc(sizeof(*mem), GFP_KERNEL);
     if (!mem)
         return -ENOMEM;
@@ -2137,7 +2151,7 @@ int airlock_kapi_pin_user_mem(u64 uaddr, u64 byte_len, bool writable, bool map_k
 
     while (pinned < nr_pages) {
         int chunk = (int)min_t(unsigned long, nr_pages - pinned, 16384UL);
-        int ret = pin_user_pages_fast(uaddr + (pinned << PAGE_SHIFT),
+        int ret = pin_user_pages_fast((unsigned long)uaddr + (pinned << PAGE_SHIFT),
                                       chunk, gup_flags, mem->pages + pinned);
         if (ret <= 0) {
             if (pinned)
@@ -2171,7 +2185,7 @@ int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
 {
     struct airlock_pinned_mem *mem;
     struct vm_area_struct *vma;
-    unsigned long nr_pages;
+    unsigned long nr_pages, byte_aligned;
     unsigned long end;
     bool have_shmem = false;
 
@@ -2180,10 +2194,24 @@ int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
     if (byte_len > U64_MAX - (PAGE_SIZE - 1))
         return -EINVAL;
 
-    nr_pages = PAGE_ALIGN(byte_len) >> PAGE_SHIFT;
-    if (uaddr > (u64)ULONG_MAX || (nr_pages << PAGE_SHIFT) > (u64)ULONG_MAX - (unsigned long)uaddr)
+    nr_pages = (unsigned long)(PAGE_ALIGN(byte_len) >> PAGE_SHIFT);
+    if (!nr_pages || nr_pages > (ULONG_MAX >> PAGE_SHIFT))
         return -EINVAL;
-    end = (unsigned long)uaddr + (nr_pages << PAGE_SHIFT);
+    byte_aligned = nr_pages << PAGE_SHIFT;
+    if (uaddr > (u64)ULONG_MAX || byte_aligned > ULONG_MAX - (unsigned long)uaddr)
+        return -EINVAL;
+    if (!access_ok((const void __user *)(unsigned long)uaddr, byte_aligned))
+        return -EFAULT;
+    end = (unsigned long)uaddr + byte_aligned;
+
+    /* Reject unmapped base addresses before committing `nr_pages` pointer storage. */
+    mmap_read_lock(current->mm);
+    vma = find_vma(current->mm, (unsigned long)uaddr);
+    if (!vma || vma->vm_start > (unsigned long)uaddr) {
+        mmap_read_unlock(current->mm);
+        return -EFAULT;
+    }
+    mmap_read_unlock(current->mm);
 
     mem = kzalloc(sizeof(*mem), GFP_KERNEL);
     if (!mem)
@@ -2214,20 +2242,24 @@ int airlock_kapi_lazy_user_mem(u64 uaddr, u64 byte_len, bool writable,
     if (vma->vm_end >= end && vma->vm_file && (vma->vm_flags & VM_SHARED) &&
         shmem_mapping(vma->vm_file->f_mapping) &&
         (!writable || (vma->vm_flags & VM_WRITE))) {
-        pgoff_t base_pgoff = vma->vm_pgoff +
-                             (((unsigned long)uaddr - vma->vm_start) >> PAGE_SHIFT);
-        loff_t req_end = ((loff_t)base_pgoff + (loff_t)nr_pages) << PAGE_SHIFT;
+        u64 base_pgoff_u64 = (u64)vma->vm_pgoff +
+                             (((u64)(unsigned long)uaddr - (u64)vma->vm_start) >> PAGE_SHIFT);
 
-        if (i_size_read(file_inode(vma->vm_file)) >= req_end) {
-            struct address_space *mapping = vma->vm_file->f_mapping;
+        if (base_pgoff_u64 <= (u64)(LLONG_MAX >> PAGE_SHIFT) &&
+            nr_pages <= (unsigned long)((LLONG_MAX >> PAGE_SHIFT) - base_pgoff_u64)) {
+            loff_t req_end = (loff_t)((base_pgoff_u64 + (u64)nr_pages) << PAGE_SHIFT);
 
-            mem->shmem_file = get_file(vma->vm_file);
-            mem->shmem_base_pgoff = base_pgoff;
-            if (!mapping_unevictable(mapping)) {
-                mapping_set_unevictable(mapping);
-                mem->marked_unevictable = true;
+            if (i_size_read(file_inode(vma->vm_file)) >= req_end) {
+                struct address_space *mapping = vma->vm_file->f_mapping;
+
+                mem->shmem_file = get_file(vma->vm_file);
+                mem->shmem_base_pgoff = (pgoff_t)base_pgoff_u64;
+                if (!mapping_unevictable(mapping)) {
+                    mapping_set_unevictable(mapping);
+                    mem->marked_unevictable = true;
+                }
+                have_shmem = true;
             }
-            have_shmem = true;
         }
     }
     mmap_read_unlock(current->mm);
@@ -3667,7 +3699,6 @@ static long airlock_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long
 static const struct file_operations airlock_dev_fops = {
     .owner          = THIS_MODULE,
     .unlocked_ioctl = airlock_dev_ioctl,
-    .compat_ioctl   = compat_ptr_ioctl,
 };
 
 static struct miscdevice airlock_miscdev = {

@@ -2674,4 +2674,33 @@ pub mod test {
             dealloc(shm as *mut u8, layout);
         }
     }
+
+    #[test]
+    fn test_bridge_shm_abi_offsets() {
+        use core::mem::{offset_of, size_of};
+
+        use super::abi::{BridgeShm, ShmBootInfo};
+
+        assert_eq!(size_of::<BridgeShm>(), 51184);
+        assert_eq!(size_of::<BridgeShm>().next_multiple_of(4096), 53248);
+
+        assert_eq!(offset_of!(BridgeShm, config_ready), 0);
+        assert_eq!(offset_of!(BridgeShm, shutdown_requested), 4);
+        assert_eq!(offset_of!(BridgeShm, ram_slots_lock), 8);
+        assert_eq!(offset_of!(BridgeShm, msix_lock), 12);
+        assert_eq!(offset_of!(BridgeShm, boot_info), 16);
+
+        assert_eq!(offset_of!(ShmBootInfo, num_cpus), 0);
+        assert_eq!(offset_of!(ShmBootInfo, exec_type), 4);
+        assert_eq!(offset_of!(ShmBootInfo, mem_size), 8);
+
+        assert_eq!(offset_of!(BridgeShm, c2i_lock), 18384);
+        assert_eq!(offset_of!(BridgeShm, c2i_head), 18388);
+        assert_eq!(offset_of!(BridgeShm, c2i_tail), 18392);
+
+        assert_eq!(offset_of!(BridgeShm, i2c_lock), 34784);
+        assert_eq!(offset_of!(BridgeShm, i2c_head), 34788);
+        assert_eq!(offset_of!(BridgeShm, i2c_tail), 34792);
+        assert_eq!(offset_of!(BridgeShm, i2c_entries), 34800);
+    }
 }

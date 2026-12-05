@@ -32,7 +32,7 @@ use vmm_tests::{
     boot_nested_linux_initrd_with_l0, boot_passthrough_blk_alpine, boot_passthrough_blk_alpine_with_l0,
     boot_passthrough_net_alpine, boot_passthrough_net_alpine_with_l0, boot_until_autonomous_exit,
     convert_qcow2_to_raw, copy_sparse_raw, ensure_test_guest_artifacts, linux_blobs_dir,
-    motor_os_release_dir, use_network_tap,
+    motor_os_release_dir, run_airlock_linux_hardening_test, use_network_tap,
 };
 
 fn run_linux_initrd(mode: VmmMode) {
@@ -851,4 +851,14 @@ fn boot_airlock_linux_concurrent_passthrough_and_initrd_cwasm() {
 #[test]
 fn boot_airlock_linux_concurrent_passthrough_and_initrd_chv() {
     run_airlock_linux_concurrent_passthrough_and_initrd(L0Engine::Chv);
+}
+
+#[test]
+fn boot_airlock_linux_hardening_chv() {
+    run_airlock_linux_hardening_test(L0Engine::Chv);
+}
+
+#[test]
+fn boot_airlock_linux_hardening_cwasm() {
+    run_airlock_linux_hardening_test(L0Engine::Wasm(VmmMode::Cwasm));
 }

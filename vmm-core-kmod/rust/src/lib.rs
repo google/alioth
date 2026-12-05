@@ -42,6 +42,8 @@ use wasm_runtime::{CachedCwasm, LinuxWasmRuntime};
 
 const MIN_RAM_BYTES: u64 = 4 << 20;
 const MAX_RAM_BYTES: u64 = 64 << 30;
+const MAX_SHM_BYTES: u64 = 16 << 20;
+const MAX_PAYLOAD_BYTES: u64 = 512 << 20;
 const MAX_CWASM_BYTES: u64 = 16 << 20;
 
 static DETECTED_CAPS: AtomicU32 = AtomicU32::new(0);
@@ -85,9 +87,14 @@ unsafe impl Sync for VmInstance {}
 impl VmInstance {
     fn create(req: &AirlockCreateVmReq) -> Result<Box<Self>, i32> {
         let min_shm = ((size_of::<BridgeShm>() as u64) + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
-        if (req.shm_uaddr & (PAGE_SIZE_4K - 1)) != 0 || req.shm_size < min_shm {
+        if (req.shm_uaddr & (PAGE_SIZE_4K - 1)) != 0
+            || (req.shm_size & (PAGE_SIZE_4K - 1)) != 0
+            || req.shm_size < min_shm
+            || req.shm_size > MAX_SHM_BYTES
+            || req.shm_uaddr.checked_add(req.shm_size).is_none()
+        {
             kerr!(
-                "invalid shm range uaddr={:#x} size={:#x} (min {min_shm:#x})",
+                "invalid shm range uaddr={:#x} size={:#x} (min {min_shm:#x} max {MAX_SHM_BYTES:#x})",
                 req.shm_uaddr,
                 req.shm_size
             );
@@ -96,6 +103,7 @@ impl VmInstance {
         if (req.ram_uaddr & (PAGE_SIZE_4K - 1)) != 0
             || (req.ram_size & (PAGE_SIZE_4K - 1)) != 0
             || !(MIN_RAM_BYTES..=MAX_RAM_BYTES).contains(&req.ram_size)
+            || req.ram_uaddr.checked_add(req.ram_size).is_none()
         {
             kerr!(
                 "invalid ram range uaddr={:#x} size={:#x}",
@@ -105,17 +113,34 @@ impl VmInstance {
             return Err(-22);
         }
         let use_payload_files = req.kernel_fd >= 0 || req.initramfs_fd >= 0;
-        if !use_payload_files && req.payload_size > 0 && (req.payload_uaddr & (PAGE_SIZE_4K - 1)) != 0
+        if !use_payload_files
+            && req.payload_size > 0
+            && ((req.payload_uaddr & (PAGE_SIZE_4K - 1)) != 0
+                || req.payload_size > MAX_PAYLOAD_BYTES
+                || req.payload_uaddr.checked_add(req.payload_size).is_none())
         {
-            kerr!("unaligned payload_uaddr={:#x}", req.payload_uaddr);
+            kerr!(
+                "invalid payload range uaddr={:#x} size={:#x}",
+                req.payload_uaddr,
+                req.payload_size
+            );
             return Err(-22);
         }
         if req._reserved0 != 0 {
             kerr!("nonzero _reserved0={:#x}", req._reserved0);
             return Err(-22);
         }
-        if req.cwasm_fd < 0 && (req.cwasm_size == 0 || req.cwasm_size > MAX_CWASM_BYTES) {
-            kerr!("invalid cwasm_size={:#x}", req.cwasm_size);
+        if req.cwasm_fd < 0
+            && (req.cwasm_uaddr == 0
+                || req.cwasm_size == 0
+                || req.cwasm_size > MAX_CWASM_BYTES
+                || req.cwasm_uaddr.checked_add(req.cwasm_size).is_none())
+        {
+            kerr!(
+                "invalid cwasm range uaddr={:#x} size={:#x}",
+                req.cwasm_uaddr,
+                req.cwasm_size
+            );
             return Err(-22);
         }
 
