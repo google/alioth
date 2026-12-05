@@ -7929,4 +7929,203 @@ mod unit_tests {
             assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf).is_err());
         }
     }
+
+    fn build_synthetic_cwasm_elf(
+        text: &[u8],
+        funcs: &[(&str, usize, usize)],
+        extra_sections: &[(&str, u64, &[u8])],
+    ) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut symtab = Vec::new();
+        for &(name, st_value, st_size) in funcs {
+            let st_name = strtab.len() as u32;
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            symtab.extend_from_slice(&st_name.to_le_bytes());
+            symtab.push(0x02); // STT_FUNC
+            symtab.push(0x00);
+            symtab.extend_from_slice(&1u16.to_le_bytes()); // st_shndx = 1 (.text)
+            symtab.extend_from_slice(&(st_value as u64).to_le_bytes());
+            symtab.extend_from_slice(&(st_size as u64).to_le_bytes());
+        }
+
+        let mut shstr = vec![0u8];
+        let mut add_shname = |name: &str| -> u32 {
+            let off = shstr.len() as u32;
+            shstr.extend_from_slice(name.as_bytes());
+            shstr.push(0);
+            off
+        };
+        let text_shname = add_shname(".text");
+        let symtab_shname = add_shname(".symtab");
+        let strtab_shname = add_shname(".strtab");
+        let shstr_shname = add_shname(".shstrtab");
+        let mut extra_shnames = Vec::with_capacity(extra_sections.len());
+        for &(sec_name, _, _) in extra_sections {
+            extra_shnames.push(add_shname(sec_name));
+        }
+
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+
+        let text_off = elf.len() as u64;
+        elf.extend_from_slice(text);
+        let symtab_off = elf.len() as u64;
+        elf.extend_from_slice(&symtab);
+        let strtab_off = elf.len() as u64;
+        elf.extend_from_slice(&strtab);
+        let shstr_off = elf.len() as u64;
+        elf.extend_from_slice(&shstr);
+
+        let mut extra_offsets = Vec::with_capacity(extra_sections.len());
+        for &(_, _, sec_data) in extra_sections {
+            let off = elf.len() as u64;
+            elf.extend_from_slice(sec_data);
+            extra_offsets.push(off);
+        }
+
+        let e_shoff = elf.len() as u64;
+        let push_shdr =
+            |buf: &mut Vec<u8>, sh_name: u32, sh_flags: u64, sh_offset: u64, sh_size: u64| {
+                let start = buf.len();
+                buf.resize(start + 64, 0);
+                buf[start..start + 4].copy_from_slice(&sh_name.to_le_bytes());
+                buf[start + 8..start + 16].copy_from_slice(&sh_flags.to_le_bytes());
+                buf[start + 24..start + 32].copy_from_slice(&sh_offset.to_le_bytes());
+                buf[start + 32..start + 40].copy_from_slice(&sh_size.to_le_bytes());
+            };
+        push_shdr(&mut elf, 0, 0, 0, 0); // 0: NULL
+        push_shdr(&mut elf, text_shname, 0x6, text_off, text.len() as u64); // 1: .text
+        push_shdr(&mut elf, symtab_shname, 0, symtab_off, symtab.len() as u64); // 2: .symtab
+        push_shdr(&mut elf, strtab_shname, 0, strtab_off, strtab.len() as u64); // 3: .strtab
+        push_shdr(&mut elf, shstr_shname, 0, shstr_off, shstr.len() as u64); // 4: .shstrtab
+        for ((&shname, &(_, sh_flags, sec_data)), &off) in extra_shnames
+            .iter()
+            .zip(extra_sections.iter())
+            .zip(extra_offsets.iter())
+        {
+            push_shdr(&mut elf, shname, sh_flags, off, sec_data.len() as u64);
+        }
+
+        let e_shnum = (5 + extra_sections.len()) as u16;
+        elf[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+        elf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        elf[60..62].copy_from_slice(&e_shnum.to_le_bytes());
+        elf[62..64].copy_from_slice(&4u16.to_le_bytes()); // e_shstrndx
+        elf
+    }
+
+    #[test]
+    fn test_ring0_verify_no_fp_accepts_clean_elf_and_nops() {
+        // fn1 [0..8], padding [8..20] (zeros, 0x90, 0xcc, multi-byte NOPs), fn2 [20..28], trailing padding [28..36]
+        let mut text = Vec::new();
+        text.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3]);
+        text.extend_from_slice(&[
+            0x00, 0x90, 0xcc, 0x66, 0x90, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        text.extend_from_slice(&[0x53, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x5b, 0xc3]);
+        text.extend_from_slice(&[0x00, 0x00, 0x0f, 0x1f, 0x00, 0x90, 0xcc, 0x00]);
+
+        let elf_sorted = build_synthetic_cwasm_elf(&text, &[("fn1", 0, 8), ("fn2", 20, 8)], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_sorted).is_ok());
+
+        let elf_unsorted = build_synthetic_cwasm_elf(&text, &[("fn2", 20, 8), ("fn1", 0, 8)], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_unsorted).is_ok());
+    }
+
+    #[test]
+    fn test_ring0_verify_no_fp_rejects_gaps_extra_exec_and_duplicates() {
+        let valid_fn = [0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
+
+        // 1. Hidden SSE / AVX / x87 opcodes smuggled inside an interior `.text` gap outside STT_FUNC
+        for gadget in [
+            [0xf2, 0x0f, 0x10, 0x06].as_slice(), // movsd (%rsi), %xmm0
+            [0xc5, 0xf8, 0x57, 0xc0].as_slice(), // vxorps %xmm0, %xmm0, %xmm0
+            [0xdd, 0x00].as_slice(),             // fldl (%rax)
+        ] {
+            let mut text = Vec::new();
+            text.extend_from_slice(&valid_fn);
+            text.extend_from_slice(gadget);
+            let fn2_off = text.len();
+            text.extend_from_slice(&valid_fn);
+            let elf = build_synthetic_cwasm_elf(
+                &text,
+                &[("fn1", 0, valid_fn.len()), ("fn2", fn2_off, valid_fn.len())],
+                &[],
+            );
+            assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf).is_err());
+        }
+
+        // 2. Hidden FP opcode in trailing `.text` bytes after the final STT_FUNC
+        let mut trailing_text = valid_fn.to_vec();
+        trailing_text.extend_from_slice(&[0x00, 0xf3, 0x0f, 0x6f, 0x1e]);
+        let trailing_elf =
+            build_synthetic_cwasm_elf(&trailing_text, &[("fn1", 0, valid_fn.len())], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&trailing_elf).is_err());
+
+        // 3. Extra SHF_EXECINSTR section smuggling FP code
+        let evil_sec_elf = build_synthetic_cwasm_elf(
+            &valid_fn,
+            &[("fn1", 0, valid_fn.len())],
+            &[(".evil_exec", 0x6, &[0xf2, 0x0f, 0x10, 0x06, 0xc3])],
+        );
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&evil_sec_elf).is_err());
+
+        // 4. Duplicate `.text`, `.symtab`, and `.strtab` sections
+        for (dup_name, dup_flags, dup_data) in [
+            (".text", 0x6u64, [0xdd, 0x00, 0xc3].as_slice()),
+            (".symtab", 0u64, [0u8; 24].as_slice()),
+            (".strtab", 0u64, b"\0".as_slice()),
+        ] {
+            let dup_elf = build_synthetic_cwasm_elf(
+                &valid_fn,
+                &[("fn1", 0, valid_fn.len())],
+                &[(dup_name, dup_flags, dup_data)],
+            );
+            assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&dup_elf).is_err());
+        }
+    }
+
+    #[test]
+    fn test_ring0_verify_no_fp_rejects_malformed_headers_overlaps_and_truncations() {
+        let valid_fn = [0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
+
+        // 1. e_shentsize < 64
+        let mut small_shent =
+            build_synthetic_cwasm_elf(&valid_fn, &[("fn1", 0, valid_fn.len())], &[]);
+        small_shent[58..60].copy_from_slice(&32u16.to_le_bytes());
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&small_shent).is_err());
+
+        // 2. e_shoff < 64 (overlapping ELF header)
+        let mut bad_shoff =
+            build_synthetic_cwasm_elf(&valid_fn, &[("fn1", 0, valid_fn.len())], &[]);
+        bad_shoff[40..48].copy_from_slice(&16u64.to_le_bytes());
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&bad_shoff).is_err());
+
+        // 3. Overlapping sections (`.symtab` sh_offset aliases `.text` sh_offset)
+        let mut overlap =
+            build_synthetic_cwasm_elf(&valid_fn, &[("fn1", 0, valid_fn.len())], &[]);
+        let e_shoff = u64::from_le_bytes(overlap[40..48].try_into().unwrap()) as usize;
+        let text_off_bytes = overlap[e_shoff + 64 + 24..e_shoff + 64 + 32].to_vec();
+        overlap[e_shoff + 2 * 64 + 24..e_shoff + 2 * 64 + 32].copy_from_slice(&text_off_bytes);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&overlap).is_err());
+
+        // 4. Truncated section header table (OOB)
+        let mut oob_shtab =
+            build_synthetic_cwasm_elf(&valid_fn, &[("fn1", 0, valid_fn.len())], &[]);
+        oob_shtab.truncate(oob_shtab.len() - 8);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&oob_shtab).is_err());
+
+        // 5. Truncated 0x0f, 0x0f 0xae, and disallowed fxsave (0x0f 0xae 0x00)
+        for bad_insn in [
+            [0x0f].as_slice(),
+            [0x0f, 0xae].as_slice(),
+            [0x0f, 0xae, 0x00, 0xc3].as_slice(),
+        ] {
+            let elf = build_synthetic_cwasm_elf(bad_insn, &[("badfn", 0, bad_insn.len())], &[]);
+            assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf).is_err());
+        }
+    }
 }

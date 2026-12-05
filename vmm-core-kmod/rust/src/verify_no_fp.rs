@@ -4,6 +4,7 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 
 fn read_le<const N: usize>(buf: &[u8], off: usize, kind: &str) -> Result<[u8; N], String> {
     let end = off
@@ -143,35 +144,48 @@ fn find_br_table_ranges(fn_bytes: &[u8]) -> BTreeMap<usize, usize> {
     skip_ranges
 }
 
+fn skip_range_end(skip_ranges: &BTreeMap<usize, usize>, pos: usize) -> Option<usize> {
+    skip_ranges
+        .range(..=pos)
+        .filter_map(|(&ts, &te)| (pos >= ts && pos < te).then_some(te))
+        .max()
+}
+
+fn find_last_term(fn_bytes: &[u8], skip_ranges: &BTreeMap<usize, usize>) -> usize {
+    let mut p = fn_bytes.len();
+    while p > 0 {
+        p -= 1;
+        if skip_range_end(skip_ranges, p).is_some() {
+            continue;
+        }
+        if fn_bytes[p] == 0xc3 {
+            return p + 1;
+        }
+        if fn_bytes[p] == 0x0b
+            && p > 0
+            && fn_bytes[p - 1] == 0x0f
+            && skip_range_end(skip_ranges, p - 1).is_none()
+        {
+            return p + 1;
+        }
+    }
+    0
+}
+
 fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String> {
     let skip_ranges = find_br_table_ranges(fn_bytes);
-
-    let mut masked = fn_bytes.to_vec();
-    for (&ts, &te) in &skip_ranges {
-        masked[ts..te].fill(0x90);
-    }
-
-    let last_ud2 = masked
-        .windows(2)
-        .rposition(|w| w == [0x0f, 0x0b])
-        .map(|p| p + 2)
-        .unwrap_or(0);
-    let last_ret = masked
-        .iter()
-        .rposition(|&b| b == 0xc3)
-        .map(|p| p + 1)
-        .unwrap_or(0);
-    let last_term = last_ud2.max(last_ret);
+    let last_term = find_last_term(fn_bytes, &skip_ranges);
     let code_end = if last_term > 0 && last_term < fn_bytes.len() {
         last_term
     } else {
         fn_bytes.len()
     };
+    let code = &fn_bytes[..code_end];
 
     let mut pos = 0;
     let mut insns = 0;
     while pos < code_end {
-        if let Some(&next_pos) = skip_ranges.get(&pos) {
+        if let Some(next_pos) = skip_range_end(&skip_ranges, pos) {
             pos = next_pos;
             continue;
         }
@@ -181,28 +195,28 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
 
         while pos < code_end
             && matches!(
-                fn_bytes[pos],
+                code[pos],
                 0x66 | 0xf0 | 0xf2 | 0xf3 | 0x2e | 0x3e | 0x26 | 0x36 | 0x64 | 0x65
             )
         {
-            if fn_bytes[pos] == 0x66 {
+            if code[pos] == 0x66 {
                 op_size_16 = true;
-            } else if matches!(fn_bytes[pos], 0xf2 | 0xf3) {
-                rep_prefix = fn_bytes[pos];
+            } else if matches!(code[pos], 0xf2 | 0xf3) {
+                rep_prefix = code[pos];
             }
             pos += 1;
         }
 
         let mut rex = 0u8;
-        if pos < code_end && (0x40..=0x4f).contains(&fn_bytes[pos]) {
-            rex = fn_bytes[pos];
+        if pos < code_end && (0x40..=0x4f).contains(&code[pos]) {
+            rex = code[pos];
             pos += 1;
         }
 
         if pos >= code_end {
             return Err(format!("trailing prefix at end of {fn_name}"));
         }
-        let op = fn_bytes[pos];
+        let op = code[pos];
         pos += 1;
 
         if (0xd8..=0xdf).contains(&op) || op == 0x9b || matches!(op, 0xc4 | 0xc5 | 0x62) {
@@ -236,7 +250,7 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
             | 0xd0..=0xd3
             | 0xfe
             | 0xff => {
-                pos = decode_modrm(fn_bytes, pos)?;
+                pos = decode_modrm(code, pos)?;
             }
             0x04
             | 0x0c
@@ -263,38 +277,38 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
                 pos += if (rex & 0x08) != 0 { 8 } else { imm_size };
             }
             0x80 | 0x82 | 0x83 | 0xc0 | 0xc1 | 0xc6 => {
-                pos = decode_modrm(fn_bytes, pos)? + 1;
+                pos = decode_modrm(code, pos)? + 1;
             }
             0x81 | 0xc7 | 0x69 => {
-                pos = decode_modrm(fn_bytes, pos)? + imm_size;
+                pos = decode_modrm(code, pos)? + imm_size;
             }
             0x6b => {
-                pos = decode_modrm(fn_bytes, pos)? + 1;
+                pos = decode_modrm(code, pos)? + 1;
             }
             0xf6 => {
                 if pos >= code_end {
                     return Err(format!("truncated 0xf6 opcode in {fn_name}"));
                 }
-                let reg = (fn_bytes[pos] >> 3) & 7;
-                pos = decode_modrm(fn_bytes, pos)? + if reg <= 1 { 1 } else { 0 };
+                let reg = (code[pos] >> 3) & 7;
+                pos = decode_modrm(code, pos)? + if reg <= 1 { 1 } else { 0 };
             }
             0xf7 => {
                 if pos >= code_end {
                     return Err(format!("truncated 0xf7 opcode in {fn_name}"));
                 }
-                let reg = (fn_bytes[pos] >> 3) & 7;
-                pos = decode_modrm(fn_bytes, pos)? + if reg <= 1 { imm_size } else { 0 };
+                let reg = (code[pos] >> 3) & 7;
+                pos = decode_modrm(code, pos)? + if reg <= 1 { imm_size } else { 0 };
             }
             0x0f => {
                 if pos >= code_end {
                     return Err(format!("truncated 0x0f opcode in {fn_name}"));
                 }
-                let op2 = fn_bytes[pos];
+                let op2 = code[pos];
                 pos += 1;
                 match op2 {
                     0x0b => {}
                     0x1f | 0x40..=0x4f | 0x90..=0x9f | 0xa5 | 0xad => {
-                        pos = decode_modrm(fn_bytes, pos)?;
+                        pos = decode_modrm(code, pos)?;
                     }
                     0x80..=0x8f => {
                         pos += 4;
@@ -306,16 +320,16 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
                                 "disallowed rep 0x0f 0x{op2:02x} in {fn_name} at +0x{start_pos:x}"
                             ));
                         }
-                        pos = decode_modrm(fn_bytes, pos)?;
+                        pos = decode_modrm(code, pos)?;
                     }
                     0xa4 | 0xac | 0xba => {
-                        pos = decode_modrm(fn_bytes, pos)? + 1;
+                        pos = decode_modrm(code, pos)? + 1;
                     }
                     0xae => {
                         if pos >= code_end {
                             return Err(format!("truncated 0x0f 0xae in {fn_name}"));
                         }
-                        let modrm = fn_bytes[pos];
+                        let modrm = code[pos];
                         if (modrm >> 6) != 3 {
                             return Err(format!(
                                 "disallowed fxsave/fxrstor/mxcsr (0x0f 0xae 0x{modrm:02x}) in {fn_name} at +0x{start_pos:x}"
@@ -380,33 +394,134 @@ fn read_cstr(strtab: &[u8], off: usize) -> Option<&str> {
         .and_then(|s| core::str::from_utf8(s).ok())
 }
 
+fn check_no_section_overlaps(ranges: &[(&str, usize, usize)]) -> Result<(), String> {
+    for i in 0..ranges.len() {
+        let (na, sa, ea) = ranges[i];
+        if sa == ea {
+            continue;
+        }
+        for &(nb, sb, eb) in &ranges[i + 1..] {
+            if sb == eb {
+                continue;
+            }
+            if sa < eb && sb < ea {
+                return Err(format!("overlapping ELF ranges: {na} and {nb}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_text_gap(gap: &[u8], base_off: usize) -> Result<(), String> {
+    const MULTI_BYTE_NOPS: &[&[u8]] = &[
+        &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+        &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        &[0x0f, 0x1f, 0x40, 0x00],
+        &[0x66, 0x66, 0x66, 0x90],
+        &[0x66, 0x66, 0x90],
+        &[0x0f, 0x1f, 0x00],
+        &[0x66, 0x90],
+    ];
+    let mut i = 0;
+    while i < gap.len() {
+        if matches!(gap[i], 0x00 | 0x90 | 0xcc) {
+            i += 1;
+            continue;
+        }
+        if let Some(nop) = MULTI_BYTE_NOPS
+            .iter()
+            .find(|&&pat| gap[i..].starts_with(pat))
+        {
+            i += nop.len();
+            continue;
+        }
+        return Err(format!(
+            "disallowed non-padding byte 0x{:02x} in .text gap at +0x{:x}",
+            gap[i],
+            base_off + i
+        ));
+    }
+    Ok(())
+}
+
+fn next_text_func_sym<'a>(
+    symtab: &[u8],
+    strtab: &'a [u8],
+    text_ndx: usize,
+    off: &mut usize,
+) -> Result<Option<(&'a str, usize, usize)>, String> {
+    while let Some(next_off) = off.checked_add(24) {
+        if next_off > symtab.len() {
+            break;
+        }
+        let cur_off = *off;
+        *off = next_off;
+        let st_name = read_u32_le(symtab, cur_off)? as usize;
+        let st_info = symtab[cur_off + 4];
+        let st_shndx = read_u16_le(symtab, cur_off + 6)? as usize;
+        let st_value = usize::try_from(read_u64_le(symtab, cur_off + 8)?)
+            .map_err(|_| "symbol st_value overflow".to_string())?;
+        let st_size = usize::try_from(read_u64_le(symtab, cur_off + 16)?)
+            .map_err(|_| "symbol st_size overflow".to_string())?;
+
+        if (st_info & 0x0f) == 2 && st_shndx == text_ndx && st_size > 0 {
+            let fn_name = read_cstr(strtab, st_name).unwrap_or("<unknown>");
+            return Ok(Some((fn_name, st_value, st_size)));
+        }
+    }
+    Ok(None)
+}
+
+/// Validates that a precompiled Wasmtime `.cwasm` ELF image contains zero
+/// floating-point (x87, SSE/SSE2) or SIMD (MMX, SSE, AVX, AVX-512) machine
+/// instructions across its `.text` section and contains no unexpected executable sections.
 pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
+    const SHF_EXECINSTR: u64 = 0x4;
+
     if cwasm_bytes.len() < 64 || &cwasm_bytes[0..4] != b"\x7fELF" || cwasm_bytes[4] != 2 {
         return Err("invalid 64-bit ELF header in .cwasm".to_string());
     }
 
-    let e_shoff = read_u64_le(cwasm_bytes, 40)? as usize;
+    let e_shoff = usize::try_from(read_u64_le(cwasm_bytes, 40)?)
+        .map_err(|_| "e_shoff overflow".to_string())?;
     let e_shentsize = read_u16_le(cwasm_bytes, 58)? as usize;
     let e_shnum = read_u16_le(cwasm_bytes, 60)? as usize;
     let e_shstrndx = read_u16_le(cwasm_bytes, 62)? as usize;
 
+    if e_shentsize < 64 {
+        return Err("invalid e_shentsize < 64 in .cwasm ELF".to_string());
+    }
+    if e_shoff < 64 {
+        return Err("invalid e_shoff overlapping ELF header in .cwasm".to_string());
+    }
     if e_shstrndx >= e_shnum {
         return Err("invalid e_shstrndx in .cwasm ELF".to_string());
     }
 
+    let shtab_bytes = e_shnum
+        .checked_mul(e_shentsize)
+        .ok_or_else(|| "section header table size overflow".to_string())?;
+    let _shtab = checked_subslice(cwasm_bytes, e_shoff, shtab_bytes, "section header table")?;
+    let shtab_end = e_shoff + shtab_bytes;
+
     let shstr_hdr = section_hdr_offset(e_shoff, e_shstrndx, e_shentsize)?;
-    let shstr_off = read_u64_le(
+    let shstr_off = usize::try_from(read_u64_le(
         cwasm_bytes,
         shstr_hdr
             .checked_add(24)
             .ok_or_else(|| "shstr_off offset overflow".to_string())?,
-    )? as usize;
-    let shstr_size = read_u64_le(
+    )?)
+    .map_err(|_| "shstr_off overflow".to_string())?;
+    let shstr_size = usize::try_from(read_u64_le(
         cwasm_bytes,
         shstr_hdr
             .checked_add(32)
             .ok_or_else(|| "shstr_size offset overflow".to_string())?,
-    )? as usize;
+    )?)
+    .map_err(|_| "shstr_size overflow".to_string())?;
     let shstr = checked_subslice(cwasm_bytes, shstr_off, shstr_size, "shstrtab")?;
 
     let mut text_sec: Option<(usize, usize, usize)> = None;
@@ -416,24 +531,50 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
     for idx in 0..e_shnum {
         let off = section_hdr_offset(e_shoff, idx, e_shentsize)?;
         let sh_name = read_u32_le(cwasm_bytes, off)? as usize;
-        let sh_offset = read_u64_le(
+        let sh_flags = read_u64_le(
+            cwasm_bytes,
+            off.checked_add(8)
+                .ok_or_else(|| "section flags offset overflow".to_string())?,
+        )?;
+        let sh_offset = usize::try_from(read_u64_le(
             cwasm_bytes,
             off.checked_add(24)
                 .ok_or_else(|| "section offset overflow".to_string())?,
-        )? as usize;
-        let sh_size = read_u64_le(
+        )?)
+        .map_err(|_| "section offset overflow".to_string())?;
+        let sh_size = usize::try_from(read_u64_le(
             cwasm_bytes,
             off.checked_add(32)
                 .ok_or_else(|| "section size offset overflow".to_string())?,
-        )? as usize;
+        )?)
+        .map_err(|_| "section size overflow".to_string())?;
 
         let name = read_cstr(shstr, sh_name)
             .ok_or_else(|| "section name out of bounds".to_string())?;
 
+        if (sh_flags & SHF_EXECINSTR) != 0 && name != ".text" {
+            return Err(format!("unexpected SHF_EXECINSTR section {name:?} in .cwasm"));
+        }
+
         match name {
-            ".text" => text_sec = Some((idx, sh_offset, sh_size)),
-            ".symtab" => symtab_sec = Some((sh_offset, sh_size)),
-            ".strtab" => strtab_sec = Some((sh_offset, sh_size)),
+            ".text" => {
+                if text_sec.is_some() {
+                    return Err("duplicate .text section in .cwasm".to_string());
+                }
+                text_sec = Some((idx, sh_offset, sh_size));
+            }
+            ".symtab" => {
+                if symtab_sec.is_some() {
+                    return Err("duplicate .symtab section in .cwasm".to_string());
+                }
+                symtab_sec = Some((sh_offset, sh_size));
+            }
+            ".strtab" => {
+                if strtab_sec.is_some() {
+                    return Err("duplicate .strtab section in .cwasm".to_string());
+                }
+                strtab_sec = Some((sh_offset, sh_size));
+            }
             _ => {}
         }
     }
@@ -449,34 +590,82 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
     let symtab = checked_subslice(cwasm_bytes, symtab_off, symtab_size, ".symtab section")?;
     let strtab = checked_subslice(cwasm_bytes, strtab_off, strtab_size, ".strtab section")?;
 
-    let mut verified_fns = 0usize;
-    let mut off = 0usize;
-    while let Some(next_off) = off.checked_add(24) {
-        if next_off > symtab.len() {
-            break;
-        }
-        let st_name = read_u32_le(symtab, off)? as usize;
-        let st_info = symtab[off + 4];
-        let st_shndx = read_u16_le(symtab, off + 6)? as usize;
-        let st_value = read_u64_le(symtab, off + 8)? as usize;
-        let st_size = read_u64_le(symtab, off + 16)? as usize;
-        off = next_off;
+    check_no_section_overlaps(&[
+        ("ELF header", 0, 64),
+        ("section header table", e_shoff, shtab_end),
+        (".shstrtab", shstr_off, shstr_off + shstr_size),
+        (".text", text_off, text_off + text_size),
+        (".symtab", symtab_off, symtab_off + symtab_size),
+        (".strtab", strtab_off, strtab_off + strtab_size),
+    ])?;
 
-        if (st_info & 0x0f) == 2 && st_shndx == text_ndx && st_size > 0 {
-            let fn_name = read_cstr(strtab, st_name).unwrap_or("<unknown>");
-            let fn_bytes = checked_subslice(
-                text,
-                st_value,
-                st_size,
-                &format!("function {fn_name} in .text"),
-            )?;
-            verify_function_code(fn_bytes, fn_name)?;
-            verified_fns += 1;
+    let mut verified_fns = 0usize;
+    let mut prev_end = 0usize;
+    let mut funcs_sorted = true;
+    let mut sym_off = 0usize;
+    while let Some((fn_name, st_value, st_size)) =
+        next_text_func_sym(symtab, strtab, text_ndx, &mut sym_off)?
+    {
+        let fn_bytes = checked_subslice(
+            text,
+            st_value,
+            st_size,
+            &format!("function {fn_name} in .text"),
+        )?;
+        let fn_end = st_value
+            .checked_add(st_size)
+            .ok_or_else(|| format!("function {fn_name} range overflow"))?;
+        verify_function_code(fn_bytes, fn_name)?;
+        verified_fns += 1;
+        if st_value < prev_end {
+            funcs_sorted = false;
+        } else {
+            prev_end = fn_end;
         }
     }
 
     if verified_fns == 0 {
         return Err("no STT_FUNC symbols found in .cwasm .text section".to_string());
+    }
+
+    if funcs_sorted {
+        let mut cur = 0usize;
+        let mut gap_sym_off = 0usize;
+        while let Some((_, st_value, st_size)) =
+            next_text_func_sym(symtab, strtab, text_ndx, &mut gap_sym_off)?
+        {
+            if st_value > cur {
+                validate_text_gap(&text[cur..st_value], cur)?;
+            }
+            cur = st_value + st_size;
+        }
+        if cur < text.len() {
+            validate_text_gap(&text[cur..], cur)?;
+        }
+    } else {
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        ranges
+            .try_reserve_exact(verified_fns)
+            .map_err(|_| "out of memory sorting .cwasm symbol ranges".to_string())?;
+        let mut gap_sym_off = 0usize;
+        while let Some((_, st_value, st_size)) =
+            next_text_func_sym(symtab, strtab, text_ndx, &mut gap_sym_off)?
+        {
+            ranges.push((st_value, st_value + st_size));
+        }
+        ranges.sort_unstable();
+        let mut cur = 0usize;
+        for (start, end) in ranges {
+            if start > cur {
+                validate_text_gap(&text[cur..start], cur)?;
+            }
+            if end > cur {
+                cur = end;
+            }
+        }
+        if cur < text.len() {
+            validate_text_gap(&text[cur..], cur)?;
+        }
     }
 
     Ok(())
