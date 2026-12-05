@@ -313,3 +313,47 @@ fn test_vfio_user_get_region_io_fds_short_reply() {
 
     server_handle.join().unwrap();
 }
+
+#[test]
+fn test_vfio_user_version_advertises_max_msg_fds() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let server_handle = thread::spawn(move || {
+        let mut req_header = VfioUserHeader::default();
+        let mut req_ver = VfioUserVersion::default();
+        let mut cap_buf = [0u8; 512];
+        let mut slices = [
+            IoSliceMut::new(req_header.as_mut_bytes()),
+            IoSliceMut::new(req_ver.as_mut_bytes()),
+            IoSliceMut::new(&mut cap_buf),
+        ];
+        let n = recv_msg_with_fds(&server, &mut slices, &mut []).unwrap();
+        assert_eq!(req_header.cmd, VfioUserCmd::VERSION);
+        let cap_len = n - size_of::<VfioUserHeader>() - size_of::<VfioUserVersion>();
+        let caps = String::from_utf8(cap_buf[..cap_len].to_vec()).unwrap();
+
+        let reply_ver = VfioUserVersion { major: 0, minor: 2 };
+        let reply_caps = b"{\"capabilities\":{\"max_msg_fds\":32}}\0";
+        let reply_hdr = VfioUserHeader {
+            msg_id: req_header.msg_id,
+            cmd: VfioUserCmd::VERSION,
+            msg_size: (size_of::<VfioUserHeader>()
+                + size_of::<VfioUserVersion>()
+                + reply_caps.len()) as u32,
+            flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
+            error_no: 0,
+        };
+        let send = [
+            IoSlice::new(reply_hdr.as_bytes()),
+            IoSlice::new(reply_ver.as_bytes()),
+            IoSlice::new(reply_caps),
+        ];
+        send_msg_with_fds(&server, &send, &[]).unwrap();
+        caps
+    });
+
+    let session = VfioUserSession::new(client);
+    session.negotiate_version().unwrap();
+    let client_caps = server_handle.join().unwrap();
+    assert!(client_caps.contains("\"max_msg_fds\":32"));
+    assert!(client_caps.ends_with('\0'));
+}
