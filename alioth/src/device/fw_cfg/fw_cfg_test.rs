@@ -14,6 +14,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::mem::size_of;
 use std::sync::Arc;
 
 use assert_matches::assert_matches;
@@ -25,7 +26,7 @@ use tempfile::TempDir;
 use crate::arch::layout::{PORT_FW_CFG_DMA_HI, PORT_FW_CFG_DMA_LO, PORT_FW_CFG_SELECTOR};
 use crate::device::fw_cfg::{
     FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FW_CFG_SIGNATURE, FwCfg, FwCfgContent, FwCfgDmaAccess,
-    FwCfgItem,
+    FwCfgItem, HardwareInfoHeader, HardwareInfoType, HostBridgeFlags, HostBridgeInfo,
 };
 use crate::mem::emulated::Mmio;
 use crate::mem::mapped::{ArcMemPages, RamBus};
@@ -297,4 +298,56 @@ fn test_fw_cfg_dma_write_unsupported_and_skip_saturates() {
     };
     assert_eq!(run_dma(&dev, &bus, dma_gpa, &skip_access), 0);
     assert_eq!(run_dma(&dev, &bus, dma_gpa, &skip_access), 0);
+}
+
+#[test]
+fn test_fw_cfg_add_host_bridge_info() {
+    assert_eq!(size_of::<HardwareInfoHeader>(), 16);
+    assert_eq!(size_of::<HostBridgeInfo>(), 120);
+
+    let bus = create_test_ram_bus();
+    let mut fw_cfg = FwCfg::new(bus.clone(), vec![]).unwrap();
+    let info = HostBridgeInfo {
+        version: 0,
+        attributes: 0,
+        flags: HostBridgeFlags::empty(),
+        bus_nr_start: 0,
+        bus_nr_last: 0,
+        padding: [0; 2],
+        io_start: 0x1000,
+        io_size: 0xf000,
+        mem_start: 0xa000_0000,
+        mem_size: 0x2000_0000,
+        pmem_start: 0x8000_0000,
+        pmem_size: 0x2000_0000,
+        mem_above_4g_start: 0x1_0000_0000,
+        mem_above_4g_size: 0x4000_0000,
+        pmem_above_4g_start: 0x1_4000_0000,
+        pmem_above_4g_size: 0x100_0000_0000,
+        pcie_config_start: 0xe000_0000,
+        pcie_config_size: 0x1000_0000,
+    };
+    fw_cfg.add_host_bridge_info(&info).unwrap();
+
+    let dev = Mutex::new(fw_cfg);
+    let dma_gpa = 0x1000;
+    let buf_gpa = 0x1100;
+    let total_len = size_of::<HardwareInfoHeader>() + size_of::<HostBridgeInfo>();
+    let read_access = FwCfgDmaAccess {
+        control: (((FW_CFG_FILE_FIRST as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+        length: (total_len as u32).into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &read_access), 0);
+
+    let mut raw = Vec::with_capacity(total_len);
+    bus.read_range(buf_gpa, total_len as u64, &mut raw).unwrap();
+    let read_u64 = |off: usize| u64::from_le_bytes(raw[off..(off + 8)].try_into().unwrap());
+    assert_eq!(read_u64(0), HardwareInfoType::HOST_BRIDGE.raw());
+    assert_eq!(read_u64(8), 120);
+    assert_eq!(read_u64(16 + 40), 0xa000_0000);
+    assert_eq!(read_u64(16 + 56), 0x8000_0000);
+    assert_eq!(read_u64(16 + 72), 0x1_0000_0000);
+    assert_eq!(read_u64(16 + 88), 0x1_4000_0000);
+    assert_eq!(read_u64(16 + 96), 0x100_0000_0000);
 }
