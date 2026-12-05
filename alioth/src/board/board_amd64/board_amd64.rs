@@ -16,6 +16,7 @@ mod sev;
 mod tdx;
 
 use std::arch::x86_64::{__cpuid, CpuidResult};
+use std::cmp::min;
 use std::collections::HashMap;
 use std::mem::{offset_of, size_of, size_of_val};
 use std::sync::Arc;
@@ -25,14 +26,14 @@ use parking_lot::Mutex;
 use snafu::ResultExt;
 use zerocopy::{FromZeros, IntoBytes, transmute};
 
-use crate::arch::cpuid::{Cpuid1Ecx, CpuidIn};
+use crate::arch::cpuid::{
+    Cpuid1Ecx, Cpuid7Index0Ecx, CpuidExt1Edx, CpuidExt1fEbx, CpuidExt8Eax, CpuidIn,
+};
 use crate::arch::layout::{
     APIC_START, BIOS_DATA_END, EBDA_END, EBDA_START, IOAPIC_START, MEM_64_START, PORT_ACPI_RESET,
     PORT_ACPI_SLEEP_CONTROL, PORT_ACPI_SLEEP_STATUS, PORT_ACPI_TIMER, RAM_32_SIZE,
 };
-use crate::board::{
-    Board, BoardSpec, CpuTopology, PCIE_MMIO_64_SIZE, Result, default_acpi_header, error,
-};
+use crate::board::{self, Board, BoardSpec, CpuTopology, Result, default_acpi_header, error};
 use crate::device::ioapic::IoApic;
 use crate::firmware::acpi::AcpiTable;
 use crate::firmware::acpi::bindings::{
@@ -156,6 +157,93 @@ impl<V: Vm> ArchBoard<V> {
     }
 }
 
+pub(crate) fn effective_phys_bits(
+    cpuids: &HashMap<CpuidIn, CpuidResult>,
+    coco: Option<&CocoSpec>,
+    firmware_boot: bool,
+) -> u8 {
+    let ext8 = cpuids
+        .get(&CpuidIn {
+            func: 0x8000_0008,
+            index: None,
+        })
+        .map(|out| CpuidExt8Eax(out.eax))
+        .unwrap_or(CpuidExt8Eax(36));
+    let host_phys_bits = ext8.phys_bits();
+    let guest_phys_bits = ext8.guest_phys_bits();
+    let mut phys_bits = if host_phys_bits == 0 {
+        36
+    } else if guest_phys_bits != 0 {
+        min(host_phys_bits, guest_phys_bits)
+    } else {
+        host_phys_bits
+    };
+
+    match coco {
+        Some(CocoSpec::AmdSev { .. } | CocoSpec::AmdSnp { .. }) => {
+            if let Some(out) = cpuids.get(&CpuidIn {
+                func: 0x8000_001f,
+                index: None,
+            }) {
+                let ebx = CpuidExt1fEbx(out.ebx);
+                let reduced = phys_bits.saturating_sub(ebx.phys_addr_reduction());
+                let cbit_pos = ebx.cbit_pos();
+                phys_bits = if cbit_pos > 0 {
+                    min(reduced, cbit_pos)
+                } else {
+                    reduced
+                };
+            }
+        }
+        Some(CocoSpec::IntelTdx { .. }) => {
+            let gpaw = if guest_phys_bits != 0 {
+                guest_phys_bits
+            } else {
+                48
+            };
+            phys_bits = min(phys_bits, gpaw.saturating_sub(1));
+        }
+        None => {}
+    }
+
+    let has_1g_page = cpuids
+        .get(&CpuidIn {
+            func: 0x8000_0001,
+            index: None,
+        })
+        .is_some_and(|out| CpuidExt1Edx::from_bits_retain(out.edx).contains(CpuidExt1Edx::PDPE1GB));
+    if !has_1g_page {
+        phys_bits = min(phys_bits, 40);
+    }
+
+    let has_la57 = cpuids
+        .get(&CpuidIn {
+            func: 0x7,
+            index: Some(0),
+        })
+        .is_some_and(|out| {
+            Cpuid7Index0Ecx::from_bits_retain(out.ecx).contains(Cpuid7Index0Ecx::LA57)
+        });
+    let is_sev = matches!(
+        coco,
+        Some(CocoSpec::AmdSev { .. } | CocoSpec::AmdSnp { .. })
+    );
+    if firmware_boot || !has_la57 || is_sev {
+        // Standard OVMF/AVMF builds use 4-level paging (PcdUse5LevelPageTable=FALSE)
+        // and cap PhysMemAddressWidth at 46 bits; 4-level Linux kernels also use
+        // MAX_PHYSMEM_BITS=46.
+        phys_bits = min(phys_bits, 46);
+    } else if guest_phys_bits == 0 {
+        // Without GuestPhysBits from the hypervisor, cap 5-level paging at 48 bits
+        // in case the host uses 4-level EPT/NPT.
+        phys_bits = min(phys_bits, 48);
+    } else {
+        phys_bits = min(phys_bits, 52);
+    }
+
+    phys_bits
+}
+
 fn encode_x2apic_id(topology: &CpuTopology, index: u16) -> u32 {
     let (socket_id, core_id, thread_id) = topology.encode(index);
 
@@ -191,6 +279,14 @@ where
             dev.add_initramfs_data(initramfs).context(error::FwCfg)?;
         };
         Ok(())
+    }
+
+    pub(crate) fn effective_phys_bits(&self) -> u8 {
+        effective_phys_bits(
+            &self.arch.cpuids,
+            self.spec.coco.as_ref(),
+            self.is_firmware_boot(),
+        )
     }
 
     fn is_firmware_boot(&self) -> bool {
@@ -258,16 +354,24 @@ where
         Ok(())
     }
 
-    fn patch_dsdt(&self, data: &mut [u8; DSDT_TEMPLATE.len()]) {
-        let pcie_mmio_64_start = self.spec.pcie_mmio_64_start();
-        let pcei_mmio_64_max = pcie_mmio_64_start - 1 + PCIE_MMIO_64_SIZE;
-        data[DSDT_OFFSET_PCI_QWORD_MEM..(DSDT_OFFSET_PCI_QWORD_MEM + 8)]
-            .copy_from_slice(&pcie_mmio_64_start.to_le_bytes());
-        data[(DSDT_OFFSET_PCI_QWORD_MEM + 8)..(DSDT_OFFSET_PCI_QWORD_MEM + 16)]
-            .copy_from_slice(&pcei_mmio_64_max.to_le_bytes());
+    fn patch_dsdt(&self, data: &mut [u8; DSDT_TEMPLATE.len()]) -> Result<()> {
+        let mmio64 = self.pcie_mmio_64_ranges()?;
+        board::patch_dsdt_qword_mem(
+            data,
+            DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF,
+            mmio64.non_pref.0,
+            mmio64.non_pref.1,
+        );
+        board::patch_dsdt_qword_mem(
+            data,
+            DSDT_OFFSET_PCI_QWORD_MEM_PREF,
+            mmio64.pref.0,
+            mmio64.pref.1,
+        );
         let sum = wrapping_sum(&*data);
         let checksum = &mut data[offset_of!(AcpiTableHeader, checksum)];
         *checksum = checksum.wrapping_sub(sum);
+        Ok(())
     }
 
     // https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/05_ACPI_Software_Programming_Model/ACPI_Software_Programming_Model.html#extended-system-description-table-fields-xsdt
@@ -384,7 +488,7 @@ where
         (madt, io_apic, x2apics)
     }
 
-    fn create_acpi(&self) -> AcpiTable {
+    fn create_acpi(&self) -> Result<AcpiTable> {
         let mut table_bytes = Vec::new();
         let mut pointers = vec![];
         let mut checksums = vec![];
@@ -395,7 +499,7 @@ where
 
         let offset_dsdt = offset_xsdt + size_of_val(&xsdt);
         let mut dsdt = DSDT_TEMPLATE;
-        self.patch_dsdt(&mut dsdt);
+        self.patch_dsdt(&mut dsdt)?;
         table_bytes.extend(dsdt);
 
         let offset_fadt = offset_dsdt + size_of_val(&DSDT_TEMPLATE);
@@ -431,16 +535,16 @@ where
 
         let rsdp = self.create_rsdp(offset_xsdt as u64);
 
-        AcpiTable {
+        Ok(AcpiTable {
             rsdp,
             tables: table_bytes,
             table_checksums: checksums,
             table_pointers: pointers,
-        }
+        })
     }
 
     pub fn create_firmware_data(&self, _init_state: &InitState) -> Result<()> {
-        let mut acpi_table = self.create_acpi();
+        let mut acpi_table = self.create_acpi()?;
         let memory = &self.memory;
         memory.add_io_dev(PORT_ACPI_RESET, Arc::new(FadtReset))?;
         memory.add_io_dev(PORT_ACPI_SLEEP_CONTROL, Arc::new(FadtSleepControl))?;
@@ -478,8 +582,8 @@ where
     }
 }
 
-const DSDT_TEMPLATE: [u8; 392] = [
-    0x44, 0x53, 0x44, 0x54, 0x86, 0x01, 0x00, 0x00, 0x02, 0x16, 0x41, 0x4C, 0x49, 0x4F, 0x54, 0x48,
+const DSDT_TEMPLATE: [u8; 436] = [
+    0x44, 0x53, 0x44, 0x54, 0xB4, 0x01, 0x00, 0x00, 0x02, 0x67, 0x41, 0x4C, 0x49, 0x4F, 0x54, 0x48,
     0x41, 0x4C, 0x49, 0x4F, 0x54, 0x48, 0x56, 0x4D, 0x01, 0x00, 0x00, 0x00, 0x49, 0x4E, 0x54, 0x4C,
     0x12, 0x12, 0x25, 0x20, 0x5B, 0x82, 0x37, 0x2E, 0x5F, 0x53, 0x42, 0x5F, 0x43, 0x4F, 0x4D, 0x31,
     0x08, 0x5F, 0x48, 0x49, 0x44, 0x0C, 0x41, 0xD0, 0x05, 0x01, 0x08, 0x5F, 0x55, 0x49, 0x44, 0x01,
@@ -488,13 +592,13 @@ const DSDT_TEMPLATE: [u8; 392] = [
     0x2E, 0x5F, 0x53, 0x42, 0x5F, 0x52, 0x54, 0x43, 0x30, 0x08, 0x5F, 0x48, 0x49, 0x44, 0x0C, 0x41,
     0xD0, 0x0B, 0x00, 0x08, 0x5F, 0x43, 0x52, 0x53, 0x11, 0x0D, 0x0A, 0x0A, 0x47, 0x01, 0x70, 0x00,
     0x70, 0x00, 0x00, 0x02, 0x79, 0x00, 0x08, 0x5F, 0x53, 0x35, 0x5F, 0x12, 0x04, 0x01, 0x0A, 0x05,
-    0x5B, 0x82, 0x44, 0x0F, 0x2E, 0x5F, 0x53, 0x42, 0x5F, 0x50, 0x43, 0x49, 0x30, 0x08, 0x5F, 0x48,
+    0x5B, 0x82, 0x42, 0x12, 0x2E, 0x5F, 0x53, 0x42, 0x5F, 0x50, 0x43, 0x49, 0x30, 0x08, 0x5F, 0x48,
     0x49, 0x44, 0x0C, 0x41, 0xD0, 0x0A, 0x08, 0x08, 0x5F, 0x43, 0x49, 0x44, 0x0C, 0x41, 0xD0, 0x0A,
     0x03, 0x08, 0x5F, 0x53, 0x45, 0x47, 0x00, 0x08, 0x5F, 0x55, 0x49, 0x44, 0x00, 0x14, 0x32, 0x5F,
     0x44, 0x53, 0x4D, 0x04, 0xA0, 0x29, 0x93, 0x68, 0x11, 0x13, 0x0A, 0x10, 0xD0, 0x37, 0xC9, 0xE5,
     0x53, 0x35, 0x7A, 0x4D, 0x91, 0x17, 0xEA, 0x4D, 0x19, 0xC3, 0x43, 0x4D, 0xA0, 0x09, 0x93, 0x6A,
     0x00, 0xA4, 0x11, 0x03, 0x01, 0x21, 0xA0, 0x07, 0x93, 0x6A, 0x0A, 0x05, 0xA4, 0x00, 0xA4, 0x00,
-    0x08, 0x5F, 0x43, 0x52, 0x53, 0x11, 0x40, 0x09, 0x0A, 0x8C, 0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00,
+    0x08, 0x5F, 0x43, 0x52, 0x53, 0x11, 0x4E, 0x0B, 0x0A, 0xBA, 0x88, 0x0D, 0x00, 0x02, 0x0C, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x47, 0x01, 0xF8, 0x0C, 0xF8, 0x0C,
     0x01, 0x08, 0x87, 0x17, 0x00, 0x00, 0x0C, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
     0xFF, 0xFF, 0xFF, 0x9F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x87, 0x17, 0x00, 0x00,
@@ -502,11 +606,15 @@ const DSDT_TEMPLATE: [u8; 392] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x07, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
     0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x01, 0x00, 0x00, 0x88, 0x0D, 0x00, 0x01, 0x0C, 0x03, 0x00, 0x00, 0x00, 0x10, 0xFF, 0xFF,
-    0x00, 0x00, 0x00, 0xF0, 0x79, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x3F, 0x01, 0x01,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
+    0x00, 0x00, 0x88, 0x0D, 0x00, 0x01, 0x0C, 0x03, 0x00, 0x00, 0x00, 0x10, 0xFF, 0xFF, 0x00, 0x00,
+    0x00, 0xF0, 0x79, 0x00,
 ];
 
-const DSDT_OFFSET_PCI_QWORD_MEM: usize = 0x154;
+const DSDT_OFFSET_PCI_QWORD_MEM_PREF: usize = 0x154;
+const DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF: usize = 0x182;
 
 #[cfg(test)]
 #[path = "board_amd64_test.rs"]
