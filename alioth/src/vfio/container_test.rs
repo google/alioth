@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use assert_matches::assert_matches;
 
+use crate::mem::LayoutChanged;
+use crate::mem::mapped::ArcMemPages;
 use crate::sys::vfio::VfioIommu;
 use crate::vfio::Error;
-use crate::vfio::container::Container;
+use crate::vfio::container::{Container, UpdateContainerMapping};
 
 #[test]
 fn test_container_set_iommu_mismatch() {
@@ -37,4 +41,15 @@ fn test_container_set_iommu_mismatch() {
             ..
         })
     );
+}
+
+#[test]
+fn test_update_container_mapping_dev_mem_failure_is_non_fatal() {
+    let tmp_file = tempfile::NamedTempFile::new().unwrap();
+    let container = Arc::new(Container::new(tmp_file.path()).unwrap());
+    let updater = UpdateContainerMapping::new(container);
+    let pages = ArcMemPages::from_anonymous(0x1000, None, None).unwrap();
+
+    assert_matches!(updater.dev_mem_added(0x1_0000_0000, &pages, None), Ok(()));
+    assert_matches!(updater.dev_mem_removed(0x1_0000_0000, &pages, None), Ok(()));
 }
