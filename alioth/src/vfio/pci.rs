@@ -63,7 +63,7 @@ fn create_mapped_bar_pages(
     if region_flags.contains(VfioRegionInfoFlag::WRITE) {
         prot |= PROT_WRITE;
     }
-    let mapped_pages = ArcMemPages::from_file(fd.into(), offset as i64, size, prot)?;
+    let mapped_pages = ArcMemPages::from_file(Arc::new(fd.into()), offset as i64, size, prot)?;
     Ok((mapped_pages, dma_buf))
 }
 
