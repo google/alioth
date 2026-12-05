@@ -44,7 +44,7 @@ fn test_dev_fd_device_impl() {
         .write(true)
         .open(fake_dev.path())
         .unwrap();
-    let kdev = Kdev::new(file);
+    let kdev = Arc::new(Kdev::new(file));
     let dev_fd = DevFd {
         kdev,
         _group: group,

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -32,6 +33,7 @@ use crate::pci::{Pci, PciBar};
 use crate::sys::vfio::{VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfoFlag};
 use crate::vfio::Error;
 use crate::vfio::device::tests::MockVfioDevice;
+use crate::vfio::device::{self, RegionMmap};
 use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev};
 
 /// No hypervisor notifier support, i.e. everything is emulated.
@@ -424,7 +426,7 @@ fn test_vfio_pci_dev_mmap_bar() {
     // Create temp file for mmap
     let tmp_file = tempfile::tempfile().unwrap();
     tmp_file.set_len(0x10000).unwrap();
-    mock.mmap_fds.write().insert(0, tmp_file.into());
+    mock.mmap_fds.write().insert(0, Arc::new(tmp_file));
 
     // BAR 0 with MMAP flag
     mock.add_bar(
@@ -642,4 +644,174 @@ fn test_vfio_pci_bar_notifiers_without_registry() {
         panic!("expected Mem BAR");
     };
     assert_eq!(bar0.callbacks.lock().len(), 1);
+}
+
+#[test]
+fn test_vfio_pci_sparse_multi_fd_bar_and_gaps() {
+    let page = device::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    // Clear MSI-X capability so only sparse mmap drives splitting.
+    let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();
+    header.common.status = Status::empty();
+    header.capability_pointer = 0;
+    config[0..64].copy_from_slice(header.as_bytes());
+    mock.add_config(config);
+
+    // Two distinct backing files with recognizable contents at non-zero fd_offsets.
+    let mut file0 = tempfile::tempfile().unwrap();
+    file0.write_all(&vec![0x11u8; page as usize]).unwrap();
+    file0.write_all(&vec![0x22u8; page as usize]).unwrap();
+    let fd0 = Arc::new(file0);
+
+    let mut file1 = tempfile::tempfile().unwrap();
+    file1.write_all(&vec![0x33u8; page as usize]).unwrap();
+    file1.write_all(&vec![0x44u8; (page * 2) as usize]).unwrap();
+    let fd1 = Arc::new(file1);
+
+    let bar_size = page * 8;
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        bar_size,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        0,
+    );
+    mock.sparse_mmaps.write().insert(
+        VfioPciRegion::BAR0.raw(),
+        vec![
+            RegionMmap {
+                offset: page,
+                size: page,
+                fd_offset: page,
+                fd: fd0,
+            },
+            RegionMmap {
+                offset: page * 4,
+                size: page * 2,
+                fd_offset: page,
+                fd: fd1,
+            },
+        ],
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-sparse-bar"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+    )
+    .unwrap();
+
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR");
+    };
+    // Layout: [Gap 0..1p, DevMem 1p..2p (fd0@1p), Gap 2p..4p, DevMem 4p..6p (fd1@1p), Gap 6p..8p]
+    assert_eq!(bar0.ranges.len(), 5);
+    assert_matches!(&bar0.ranges[0], MemRange::Emulated(e) if e.size() == page);
+    assert_matches!(&bar0.ranges[1], MemRange::DevMem { pages, .. } if pages.size() == page && pages.as_slice()[0] == 0x22);
+    assert_matches!(&bar0.ranges[2], MemRange::Emulated(e) if e.size() == page * 2);
+    assert_matches!(&bar0.ranges[3], MemRange::DevMem { pages, .. } if pages.size() == page * 2 && pages.as_slice()[0] == 0x44);
+    assert_matches!(&bar0.ranges[4], MemRange::Emulated(e) if e.size() == page * 2);
+
+    // Emulated gap reads/writes hit the backend at the right region offsets.
+    let MemRange::Emulated(gap2) = &bar0.ranges[2] else {
+        unreachable!();
+    };
+    assert_matches!(gap2.write(0x10, 4, 0xdead_beef), Ok(Action::None));
+    assert_matches!(gap2.read(0x10, 4), Ok(0xdead_beef));
+}
+
+#[test]
+fn test_vfio_pci_sparse_bar_split_by_msix() {
+    let page = device::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    // Place MSI-X table and PBA in page 2 of BAR 0.
+    let msix_cap = MsixCap {
+        header: PciCapHdr {
+            id: PciCapId::MSIX,
+            next: 0,
+        },
+        control: MsixMsgCtrl::new(4),
+        table_offset: MsixCapOffset::new((page * 2) as u32, 0),
+        pba_offset: MsixCapOffset::new((page * 2 + 0x800) as u32, 0),
+    };
+    config[0x40..0x40 + std::mem::size_of::<MsixCap>()].copy_from_slice(msix_cap.as_bytes());
+    mock.add_config(config);
+
+    // Backing file with distinct byte per page: page 0 = 0xa0, page 1 = 0xa1,
+    // page 2 = 0xa2, page 3 = 0xa3, page 4 = 0xa4.
+    let mut file = tempfile::tempfile().unwrap();
+    for i in 0..5u8 {
+        file.write_all(&vec![0xa0 + i; page as usize]).unwrap();
+    }
+    let fd = Arc::new(file);
+
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page * 6,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        0,
+    );
+    // Sparse area [1p..4p) backed at fd_offset = 1p overlaps MSI-X at [2p..3p).
+    mock.sparse_mmaps.write().insert(
+        VfioPciRegion::BAR0.raw(),
+        vec![RegionMmap {
+            offset: page,
+            size: page * 3,
+            fd_offset: page,
+            fd,
+        }],
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-sparse-msix"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+    )
+    .unwrap();
+
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR");
+    };
+    // Layout: [Gap 0..1p, DevMem 1p..2p (0xa1), MSI-X 2p..3p, DevMem 3p..4p (0xa3), Gap 4p..6p]
+    assert_eq!(bar0.ranges.len(), 5);
+    assert_matches!(&bar0.ranges[0], MemRange::Emulated(e) if e.size() == page);
+    assert_matches!(&bar0.ranges[1], MemRange::DevMem { pages, .. } if pages.size() == page && pages.as_slice()[0] == 0xa1);
+    assert_matches!(&bar0.ranges[2], MemRange::Emulated(e) if e.size() == page);
+    assert_matches!(&bar0.ranges[3], MemRange::DevMem { pages, .. } if pages.size() == page && pages.as_slice()[0] == 0xa3);
+    assert_matches!(&bar0.ranges[4], MemRange::Emulated(e) if e.size() == page * 2);
+}
+
+#[test]
+fn test_vfio_pci_io_bar_ignores_mmap() {
+    let page = device::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();
+    header.common.status = Status::empty();
+    header.capability_pointer = 0;
+    header.bars[0] = BAR_IO;
+    config[0..64].copy_from_slice(header.as_bytes());
+    mock.add_config(config);
+
+    let tmp_file = tempfile::tempfile().unwrap();
+    tmp_file.set_len(page).unwrap();
+    mock.mmap_fds.write().insert(0, Arc::new(tmp_file));
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-io-mmap"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+    )
+    .unwrap();
+    assert_matches!(dev.config.header.bars[0], PciBar::Io(_));
 }

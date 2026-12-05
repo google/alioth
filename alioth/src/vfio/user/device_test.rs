@@ -302,32 +302,31 @@ fn test_vfio_user_device_full_lifecycle() {
     assert_eq!(info.num_regions, 2);
     assert_eq!(info.num_irqs, 2);
 
-    // 2. Test get_region_info
+    // 2. Test get_region_info (including mmaps)
     let reg0 = dev.get_region_info(0).unwrap();
-    assert_eq!(reg0.size, 0x1000);
-    assert!(reg0.flags.contains(VfioRegionInfoFlag::MMAP));
+    assert_eq!(reg0.info.size, 0x1000);
+    assert!(reg0.info.flags.contains(VfioRegionInfoFlag::MMAP));
+    assert_eq!(reg0.mmaps.len(), 1);
+    assert_eq!(reg0.mmaps[0].offset, 0);
+    assert_eq!(reg0.mmaps[0].size, 0x1000);
+    assert_eq!(reg0.mmaps[0].fd_offset, 0);
 
     let reg1 = dev.get_region_info(1).unwrap();
-    assert_eq!(reg1.size, 0x1000);
-    assert!(!reg1.flags.contains(VfioRegionInfoFlag::MMAP));
+    assert_eq!(reg1.info.size, 0x1000);
+    assert!(!reg1.info.flags.contains(VfioRegionInfoFlag::MMAP));
+    assert!(reg1.mmaps.is_empty());
 
-    // 3. Test get_region_mmap
-    let mmap0 = dev.get_region_mmap_fd(0).unwrap();
-    assert!(mmap0.is_some());
-    let mmap1 = dev.get_region_mmap_fd(1).unwrap();
-    assert!(mmap1.is_none());
-
-    // 4. Test get_irq_info
+    // 3. Test get_irq_info
     let irq_info = dev.get_irq_info(0).unwrap();
     assert_eq!(irq_info.count, 4);
 
-    // 5. Test read_region and write_region
+    // 4. Test read_region and write_region
     let mut read_buf = [0u8; 16];
-    dev.read_region(&reg0, 0, &mut read_buf).unwrap();
+    dev.read_region(&reg0.info, 0, &mut read_buf).unwrap();
     assert_eq!(read_buf, [0xaa; 16]);
 
     let write_buf = [0x55; 16];
-    dev.write_region(&reg0, 0, &write_buf).unwrap();
+    dev.write_region(&reg0.info, 0, &write_buf).unwrap();
 
     // 6. Test set_irq_eventfd and disable_irq
     let eventfd_file = tempfile::tempfile().unwrap();

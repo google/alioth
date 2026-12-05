@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::{max, min};
+use std::fs::File;
 use std::mem::size_of;
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
@@ -41,16 +42,21 @@ use crate::pci::{self, Pci, PciBar};
 use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfo, VfioRegionInfoFlag,
 };
-use crate::vfio::device::{Device, RegionNotifier};
+use crate::vfio::device::{self, Device, RegionInfo, RegionMmap, RegionNotifier};
 use crate::vfio::{Result, error};
 use crate::{align_down, align_up, mem};
 
-fn round_up_range(range: Range<usize>) -> Range<usize> {
-    (align_down!(range.start, 12))..(align_up!(range.end, 12))
+fn round_up_range(range: Range<usize>, page_shift: u32, max_end: usize) -> Range<usize> {
+    if range.is_empty() {
+        return 0..0;
+    }
+    let start = align_down!(range.start, page_shift).min(max_end);
+    let end = align_up!(range.end, page_shift).min(max_end);
+    if start < end { start..end } else { 0..0 }
 }
 
 fn create_mapped_bar_pages(
-    fd: OwnedFd,
+    fd: Arc<File>,
     region_flags: VfioRegionInfoFlag,
     offset: u64,
     size: usize,
@@ -63,55 +69,119 @@ fn create_mapped_bar_pages(
     if region_flags.contains(VfioRegionInfoFlag::WRITE) {
         prot |= PROT_WRITE;
     }
-    let mapped_pages = ArcMemPages::from_file(Arc::new(fd.into()), offset as i64, size, prot)?;
+    let mapped_pages = ArcMemPages::from_file(fd, offset as i64, size, prot)?;
     Ok((mapped_pages, dma_buf))
 }
 
-fn create_device_range<D>(
-    dev: Arc<VfioDev<D>>,
-    region_info: Arc<VfioRegionInfo>,
-    offset: usize,
-    size: usize,
+fn create_dev_mem_range<D>(
+    dev: &VfioDev<D>,
+    region_info: &VfioRegionInfo,
+    slice: RegionMmap,
 ) -> Result<MemRange>
 where
     D: Device,
 {
-    if region_info.flags.contains(VfioRegionInfoFlag::MMAP)
-        && let Some(fd) = dev.dev.get_region_mmap_fd(region_info.index)?
+    let size = slice.size as usize;
+    let dma_buf = match dev
+        .dev
+        .get_dma_buf_fd(region_info.index, slice.offset, size)
     {
-        let dma_buf = match dev
-            .dev
-            .get_dma_buf_fd(region_info.index, offset as u64, size)
-        {
-            Ok(fd) => Some(fd),
-            Err(e) => {
-                log::warn!("{}: failed to get dma buf fd: {e:?}", dev.name);
-                None
-            }
-        };
-        let (pages, dma_buf) = create_mapped_bar_pages(
-            fd,
-            region_info.flags,
-            region_info.offset + offset as u64,
-            size,
-            dma_buf,
-        )?;
-        Ok(MemRange::DevMem { pages, dma_buf })
-    } else {
-        log::warn!("{}: region {} is not mappable", dev.name, region_info.index);
-        let pth = PthBarRegion {
-            cdev: dev,
-            size,
-            offset: offset as u64,
-            region: region_info,
-        };
-        Ok(MemRange::Emulated(Arc::new(pth)))
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            log::warn!("{}: failed to get dma buf fd: {e:?}", dev.name);
+            None
+        }
+    };
+    let (pages, dma_buf) =
+        create_mapped_bar_pages(slice.fd, region_info.flags, slice.fd_offset, size, dma_buf)?;
+    Ok(MemRange::DevMem { pages, dma_buf })
+}
+
+fn create_emulated_range<D>(
+    dev: Arc<VfioDev<D>>,
+    region_info: Arc<VfioRegionInfo>,
+    offset: u64,
+    size: u64,
+) -> MemRange
+where
+    D: Device,
+{
+    let pth = PthBarRegion {
+        cdev: dev,
+        size: size as usize,
+        offset,
+        region: region_info,
+    };
+    MemRange::Emulated(Arc::new(pth))
+}
+
+fn normalize_msix_excluded(
+    table_range: &Range<usize>,
+    pba_range: &Range<usize>,
+    region_size: usize,
+) -> Vec<Range<usize>> {
+    let page_shift = device::host_page_size().trailing_zeros();
+    let mut ranges: Vec<Range<usize>> = [
+        round_up_range(table_range.clone(), page_shift, region_size),
+        round_up_range(pba_range.clone(), page_shift, region_size),
+    ]
+    .into_iter()
+    .filter(|r| !r.is_empty())
+    .collect();
+    ranges.sort_by_key(|r| r.start);
+    if ranges.len() == 2 && ranges[1].start <= ranges[0].end {
+        let end = max(ranges[0].end, ranges[1].end);
+        ranges[0].end = end;
+        ranges.pop();
     }
+    ranges
+}
+
+fn subtract_excluded_ranges(mmaps: Vec<RegionMmap>, excluded: &[Range<usize>]) -> Vec<RegionMmap> {
+    let mut slices = Vec::with_capacity(mmaps.len());
+    for m in mmaps {
+        let mut cur_off = m.offset;
+        let cur_end = m.offset + m.size;
+        let mut cur_fd_off = m.fd_offset;
+        for ex in excluded {
+            let ex_start = ex.start as u64;
+            let ex_end = ex.end as u64;
+            if ex_end <= cur_off {
+                continue;
+            }
+            if ex_start >= cur_end {
+                break;
+            }
+            if ex_start > cur_off {
+                slices.push(RegionMmap {
+                    offset: cur_off,
+                    size: ex_start - cur_off,
+                    fd_offset: cur_fd_off,
+                    fd: m.fd.clone(),
+                });
+            }
+            if ex_end >= cur_end {
+                cur_off = cur_end;
+                break;
+            }
+            cur_fd_off += ex_end - cur_off;
+            cur_off = ex_end;
+        }
+        if cur_off < cur_end {
+            slices.push(RegionMmap {
+                offset: cur_off,
+                size: cur_end - cur_off,
+                fd_offset: cur_fd_off,
+                fd: m.fd,
+            });
+        }
+    }
+    slices
 }
 
 fn create_splitted_bar_region<I, M, D>(
     dev: Arc<VfioDev<D>>,
-    region_info: Arc<VfioRegionInfo>,
+    region_info: RegionInfo,
     table_range: Range<usize>,
     pba_range: Range<usize>,
     msix_table: Arc<MsixTableMmio<I>>,
@@ -122,79 +192,80 @@ where
     M: MsiSender<IrqFd = I>,
     D: Device,
 {
-    let table_pages = round_up_range(table_range.clone());
-    let pba_pages = round_up_range(pba_range.clone());
-    let (excluded_page1, excluded_page2) = if table_pages == (0..0) {
-        (0..0, pba_pages)
-    } else if pba_pages == (0..0) {
-        (0..0, table_pages)
-    } else if table_pages.end <= pba_pages.start {
-        (table_pages, pba_pages)
-    } else if pba_pages.end <= table_pages.start {
-        (pba_pages, table_pages)
-    } else {
-        (
-            0..0,
-            min(table_pages.start, pba_pages.start)..max(table_pages.end, pba_pages.end),
-        )
-    };
+    let info = Arc::new(region_info.info);
+    let msix_excluded = normalize_msix_excluded(&table_range, &pba_range, info.size as usize);
+    let dev_mem_slices = subtract_excluded_ranges(region_info.mmaps, &msix_excluded);
+    if dev_mem_slices.is_empty() {
+        log::warn!("{}: region {} is not mappable", dev.name, info.index);
+    }
+
     let mut region = MemRegion {
         callbacks: Mutex::new(vec![]),
         entries: vec![MemRegionEntry {
-            size: region_info.size,
+            size: info.size,
             type_: MemRegionType::Hidden,
         }],
         ranges: vec![],
     };
-    if excluded_page1.start > 0 {
-        region.ranges.push(create_device_range(
+
+    let mut pos: u64 = 0;
+    let mut msix_iter = msix_excluded.into_iter().peekable();
+    let mut dev_mem_iter = dev_mem_slices.into_iter().peekable();
+    loop {
+        let next_is_msix = match (msix_iter.peek(), dev_mem_iter.peek()) {
+            (Some(msix), Some(dev_mem)) => (msix.start as u64) < dev_mem.offset,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if next_is_msix {
+            let ex = msix_iter.next().unwrap();
+            let ex_start = ex.start as u64;
+            let ex_end = ex.end as u64;
+            if ex_start > pos {
+                region.ranges.push(create_emulated_range(
+                    dev.clone(),
+                    info.clone(),
+                    pos,
+                    ex_start - pos,
+                ));
+            }
+            region.ranges.push(MemRange::Emulated(Arc::new(MsixBarMmio {
+                table: msix_table.clone(),
+                table_range: table_range.clone(),
+                msi_sender: msi_sender.clone(),
+                pba: Arc::new([]),
+                pba_range: pba_range.clone(),
+                cdev: dev.clone(),
+                region: info.clone(),
+                region_start: ex.start,
+                region_size: ex.end - ex.start,
+            })));
+            pos = ex_end;
+        } else {
+            let slice = dev_mem_iter.next().unwrap();
+            if slice.offset > pos {
+                region.ranges.push(create_emulated_range(
+                    dev.clone(),
+                    info.clone(),
+                    pos,
+                    slice.offset - pos,
+                ));
+            }
+            let slice_end = slice.offset + slice.size;
+            region
+                .ranges
+                .push(create_dev_mem_range(&dev, &info, slice)?);
+            pos = slice_end;
+        }
+    }
+    if pos < info.size {
+        region.ranges.push(create_emulated_range(
             dev.clone(),
-            region_info.clone(),
-            0,
-            excluded_page1.start,
-        )?);
-    }
-    if excluded_page1.end - excluded_page1.start > 0 {
-        region.ranges.push(MemRange::Emulated(Arc::new(MsixBarMmio {
-            table: msix_table.clone(),
-            table_range: table_range.clone(),
-            msi_sender: msi_sender.clone(),
-            pba: Arc::new([]),
-            pba_range: pba_range.clone(),
-            cdev: dev.clone(),
-            region: region_info.clone(),
-            region_start: excluded_page1.start,
-            region_size: excluded_page1.end - excluded_page1.start,
-        })));
-    }
-    if excluded_page2.start - excluded_page1.end > 0 {
-        region.ranges.push(create_device_range(
-            dev.clone(),
-            region_info.clone(),
-            excluded_page1.end,
-            excluded_page2.start - excluded_page1.end,
-        )?);
-    }
-    if excluded_page2.end - excluded_page2.start > 0 {
-        region.ranges.push(MemRange::Emulated(Arc::new(MsixBarMmio {
-            table: msix_table,
-            table_range,
-            msi_sender,
-            pba: Arc::new([]),
-            pba_range,
-            cdev: dev.clone(),
-            region: region_info.clone(),
-            region_start: excluded_page2.start,
-            region_size: excluded_page2.end - excluded_page2.start,
-        })));
-    }
-    if excluded_page2.end < region_info.size as usize {
-        region.ranges.push(create_device_range(
-            dev.clone(),
-            region_info.clone(),
-            excluded_page2.end,
-            region_info.size as usize - excluded_page2.end,
-        )?);
+            info.clone(),
+            pos,
+            info.size - pos,
+        ));
     }
     Ok(region)
 }
@@ -202,7 +273,7 @@ where
 fn create_bar_region<I, M, D>(
     cdev: Arc<VfioDev<D>>,
     index: u32,
-    region_info: Arc<VfioRegionInfo>,
+    region_info: RegionInfo,
     msix_cap: Option<&MsixCap>,
     msix_table: Arc<MsixTableMmio<I>>,
     msi_sender: Arc<M>,
@@ -483,7 +554,7 @@ where
 
         let msi_sender = Arc::new(msi_sender);
 
-        let region_config = Arc::new(cdev.dev.get_region_info(VfioPciRegion::CONFIG.raw())?);
+        let region_config = Arc::new(cdev.dev.get_region_info(VfioPciRegion::CONFIG.raw())?.info);
 
         let pci_command = Command::IO | Command::MEM | Command::BUS_MASTER | Command::INTX_DISABLE;
         cdev.dev.write(
@@ -636,11 +707,43 @@ where
         let bar_vals = config_header.bars();
 
         for index in VfioPciRegion::BAR0.raw()..=VfioPciRegion::BAR5.raw() {
-            let region_info = Arc::new(cdev.dev.get_region_info(index)?);
-            if region_info.size == 0 {
+            let region_info = cdev.dev.get_region_info(index)?;
+            let region_size = region_info.info.size;
+            if region_size == 0 {
                 continue;
             }
-            let region_size = region_info.size;
+            let bar_val = bar_vals[index as usize];
+            let is_io = bar_val & BAR_IO == BAR_IO;
+            let mut notifiers = match &notifier_reg {
+                Some(_) => cdev.dev.get_region_notifiers(index)?,
+                None => vec![],
+            };
+            if is_io {
+                if !region_info.mmaps.is_empty() {
+                    log::warn!(
+                        "{}: BAR {index}: ignoring {} mmap areas of a port IO BAR",
+                        cdev.name,
+                        region_info.mmaps.len()
+                    );
+                }
+                if !notifiers.is_empty() {
+                    // A notifier of a port IO BAR would need
+                    // KVM_IOEVENTFD_FLAG_PIO, which crate::hv cannot express.
+                    log::warn!(
+                        "{}: BAR {index}: ignoring {} notifiers of a port IO BAR",
+                        cdev.name,
+                        notifiers.len()
+                    );
+                }
+                let pth = PthBarRegion {
+                    cdev: cdev.clone(),
+                    size: region_size as usize,
+                    offset: 0,
+                    region: Arc::new(region_info.info),
+                };
+                bars[index as usize] = PciBar::Io(Arc::new(IoRegion::new(Arc::new(pth))));
+                continue;
+            }
             let mut region = create_bar_region(
                 cdev.clone(),
                 index,
@@ -649,62 +752,35 @@ where
                 msix_table.clone(),
                 msi_sender.clone(),
             )?;
-            let mut notifiers = match &notifier_reg {
-                Some(_) => cdev.dev.get_region_notifiers(index)?,
-                None => vec![],
-            };
-            let bar_val = bar_vals[index as usize];
-            let is_io = bar_val & BAR_IO == BAR_IO;
             if let Some(registry) = &notifier_reg
                 && !notifiers.is_empty()
             {
-                if is_io {
-                    // A notifier of a port IO BAR would need
-                    // KVM_IOEVENTFD_FLAG_PIO, which crate::hv cannot express.
-                    log::warn!(
-                        "{}: BAR {index}: ignoring {} notifiers of a port IO BAR",
-                        cdev.name,
-                        notifiers.len()
-                    );
-                } else {
-                    // The device is not trusted to stay within its own region.
-                    notifiers.retain(|n| {
-                        let within = n
-                            .offset
-                            .checked_add(max(n.size, 1) as u64)
-                            .is_some_and(|end| end <= region_size);
-                        if !within {
-                            log::error!(
-                                "{}: BAR {index}: notifier at {:#x} exceeds the BAR size {region_size:#x}",
-                                cdev.name,
-                                n.offset,
-                            );
-                        }
-                        within
-                    });
-                    if !notifiers.is_empty() {
-                        let callbacks = region.callbacks.get_mut();
-                        callbacks.push(Box::new(RegionNotifierCallback {
-                            name: cdev.name.clone(),
-                            index,
-                            registry: registry.clone(),
-                            notifiers,
-                        }));
+                // The device is not trusted to stay within its own region.
+                notifiers.retain(|n| {
+                    let within = n
+                        .offset
+                        .checked_add(max(n.size, 1) as u64)
+                        .is_some_and(|end| end <= region_size);
+                    if !within {
+                        log::error!(
+                            "{}: BAR {index}: notifier at {:#x} exceeds the BAR size {region_size:#x}",
+                            cdev.name,
+                            n.offset,
+                        );
                     }
+                    within
+                });
+                if !notifiers.is_empty() {
+                    let callbacks = region.callbacks.get_mut();
+                    callbacks.push(Box::new(RegionNotifierCallback {
+                        name: cdev.name.clone(),
+                        index,
+                        registry: registry.clone(),
+                        notifiers,
+                    }));
                 }
             }
-            let index = index as usize;
-            if is_io {
-                let MemRange::Emulated(range) = &region.ranges[0] else {
-                    unreachable!()
-                };
-                bars[index] = PciBar::Io(Arc::new(IoRegion {
-                    range: range.clone(),
-                    callbacks: Mutex::new(vec![]),
-                }))
-            } else {
-                bars[index] = PciBar::Mem(Arc::new(region));
-            }
+            bars[index as usize] = PciBar::Mem(Arc::new(region));
         }
 
         Ok(VfioPciDev {
