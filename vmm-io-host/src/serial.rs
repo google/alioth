@@ -19,8 +19,8 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use libc::{
-    F_GETFL, F_SETFL, O_NONBLOCK, OPOST, STDIN_FILENO, STDOUT_FILENO, TCSANOW, cfmakeraw, fcntl,
-    tcgetattr, tcsetattr, termios,
+    F_GETFL, F_SETFL, O_NONBLOCK, OPOST, POLLERR, POLLHUP, POLLNVAL, POLLOUT, STDIN_FILENO,
+    STDOUT_FILENO, TCSANOW, cfmakeraw, fcntl, poll, pollfd, tcgetattr, tcsetattr, termios,
 };
 use mio::unix::SourceFd;
 use mio::{Interest, Registry, Token};
@@ -113,8 +113,40 @@ impl HostSerialConsole {
 
 impl SerialConsole for HostSerialConsole {
     fn write_byte(&self, byte: u8) -> io::Result<()> {
-        ffi!(unsafe { libc::write(STDOUT_FILENO, &byte as *const u8 as _, 1) })?;
-        Ok(())
+        const MAX_WOULD_BLOCK_RETRIES: usize = 20;
+        const POLL_TIMEOUT_MS: libc::c_int = 50;
+
+        let mut would_block_retries = 0usize;
+        loop {
+            match ffi!(unsafe { libc::write(STDOUT_FILENO, &byte as *const u8 as _, 1) }) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if would_block_retries >= MAX_WOULD_BLOCK_RETRIES {
+                        // Drop the byte rather than crashing the VM on persistent stdout backpressure.
+                        return Ok(());
+                    }
+                    would_block_retries += 1;
+                    let mut pfd = pollfd {
+                        fd: STDOUT_FILENO,
+                        events: POLLOUT,
+                        revents: 0,
+                    };
+                    let prc = unsafe { poll(&mut pfd, 1, POLL_TIMEOUT_MS) };
+                    if prc < 0 {
+                        let poll_err = io::Error::last_os_error();
+                        if poll_err.kind() == ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(poll_err);
+                    }
+                    if prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        return Ok(());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn read_input(&self, data: &mut VecDeque<u8>) -> io::Result<Option<usize>> {
