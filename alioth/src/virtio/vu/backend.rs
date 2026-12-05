@@ -418,7 +418,7 @@ impl VuBackend {
                 let region = &single.region;
                 log::debug!("{name}: add mem: {region:x?}, fd: {}", fd.as_raw_fd());
                 let user_mem = ArcMemPages::from_file(
-                    File::from(fd),
+                    Arc::new(File::from(fd)),
                     region.mmap_offset as i64,
                     region.size as usize,
                     libc::PROT_READ | libc::PROT_WRITE,

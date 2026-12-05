@@ -44,7 +44,7 @@ use crate::mem::{Error, Result, error};
 struct MemPages {
     addr: NonNull<c_void>,
     len: usize,
-    fd: Option<(File, u64)>,
+    fd: Option<(Arc<File>, u64)>,
 }
 
 unsafe impl Send for MemPages {}
@@ -104,7 +104,7 @@ impl ArcMemPages {
         Ok(())
     }
 
-    fn from_raw(addr: *mut c_void, len: usize, fd: Option<(File, u64)>) -> Self {
+    fn from_raw(addr: *mut c_void, len: usize, fd: Option<(Arc<File>, u64)>) -> Self {
         let addr = NonNull::new(addr).expect("address from mmap() should not be null");
         ArcMemPages {
             addr: addr.as_ptr() as usize,
@@ -113,7 +113,7 @@ impl ArcMemPages {
         }
     }
 
-    pub fn from_file(file: File, offset: i64, len: usize, prot: i32) -> Result<Self> {
+    pub fn from_file(file: Arc<File>, offset: i64, len: usize, prot: i32) -> Result<Self> {
         let addr = ffi!(
             unsafe { mmap(null_mut(), len, prot, MAP_SHARED, file.as_raw_fd(), offset) },
             MAP_FAILED
@@ -131,7 +131,7 @@ impl ArcMemPages {
         )?;
         let file = unsafe { File::from_raw_fd(fd) };
         file.set_len(size as _)?;
-        Ok(Self::from_raw(addr, size, Some((file, 0))))
+        Ok(Self::from_raw(addr, size, Some((Arc::new(file), 0))))
     }
 
     pub fn from_anonymous(size: usize, prot: Option<i32>, flags: Option<i32>) -> Result<Self> {
