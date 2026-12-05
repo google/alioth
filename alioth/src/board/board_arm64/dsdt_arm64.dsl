@@ -101,6 +101,13 @@ DefinitionBlock ("dsdt.aml", "DSDT", 2, "ALIOTH", "ALIOTHVM", 0x00000001)
                 0x0000000000000000,
                 0x0000010000000000,
                 ,, , AddressRangeMemory, TypeStatic)
+            QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite,
+                0x0000000000000000,
+                0x0000010100000000,
+                0x000001013FFFFFFF,
+                0x0000000000000000,
+                0x0000000040000000,
+                ,, , AddressRangeMemory, TypeStatic)
             DWordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange,
                 0x00000000,
                 0x00000000,

@@ -388,7 +388,7 @@ impl MemRegionCallback for BarCallback {
         let mut header = self.header.write();
         let (old, _) = header.get_bar(self.index as usize);
         header.set_bar(self.index as usize, addr as u32);
-        if old & BAR_MEM64 == BAR_MEM64 {
+        if old & (BAR_IO | BAR_MEM64) == BAR_MEM64 {
             header.set_bar(self.index as usize + 1, (addr >> 32) as u32);
         }
         Ok(())

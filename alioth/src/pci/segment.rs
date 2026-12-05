@@ -51,6 +51,121 @@ impl Pci for EmptyDevice {
     }
 }
 
+struct BarAlloc<'a> {
+    bdf: Bdf,
+    dev: &'a Arc<dyn Pci>,
+    index: usize,
+    is_mem64: bool,
+    size: u64,
+}
+
+fn collect_bars(devices: &HashMap<Bdf, Arc<dyn Pci>>) -> [Vec<BarAlloc<'_>>; 5] {
+    let mut bar_lists = [const { vec![] }; 5];
+    for (bdf, dev) in devices.iter() {
+        let config = dev.config();
+        let header = config.get_header().data.read();
+        let mut index = 0;
+        while index < 6 {
+            let bar_index = index;
+            index += 1;
+            let (val, mask) = header.get_bar(bar_index);
+            let is_io = val & BAR_IO == BAR_IO;
+            let is_mem64 = !is_io && val & BAR_MEM64 == BAR_MEM64;
+            let mut mask = mask as u64;
+            if is_mem64 {
+                if bar_index + 1 >= 6 {
+                    log::error!("{bdf}: BAR {bar_index} is 64-bit at the last BAR slot");
+                    continue;
+                }
+                let (_, mask_hi) = header.get_bar(bar_index + 1);
+                mask |= (mask_hi as u64) << 32;
+                index += 1;
+            }
+            if mask == 0 {
+                continue;
+            }
+            let is_prefetchable = val & BAR_PREFETCHABLE == BAR_PREFETCHABLE;
+            let bar_list = if is_io {
+                &mut bar_lists[0]
+            } else if is_mem64 && is_prefetchable {
+                &mut bar_lists[4]
+            } else if is_mem64 {
+                &mut bar_lists[3]
+            } else if is_prefetchable {
+                &mut bar_lists[2]
+            } else {
+                &mut bar_lists[1]
+            };
+            bar_list.push(BarAlloc {
+                bdf: *bdf,
+                dev,
+                index: bar_index,
+                is_mem64,
+                size: 1 << mask.trailing_zeros(),
+            });
+        }
+    }
+    for bar_list in bar_lists.iter_mut() {
+        bar_list.sort_by_key(|bar| (u64::MAX - bar.size, bar.bdf, bar.index));
+    }
+    bar_lists
+}
+
+fn place_bars(bar_list: &[BarAlloc<'_>], start: u64, end: u64) {
+    if start >= end {
+        for bar in bar_list {
+            log::error!(
+                "{}: cannot map BAR {} into address range {start:#x}..{end:#x}",
+                bar.bdf,
+                bar.index
+            );
+        }
+        return;
+    }
+
+    // Free intervals [lo, hi), sorted ascending and non-overlapping.
+    // Scanning lowest-first lets smaller BARs reuse alignment slack left ahead
+    // of larger BARs instead of being pushed above them.
+    let mut free = vec![(start, end)];
+    for bar in bar_list {
+        let align_shift = bar.size.trailing_zeros();
+        let placed = free.iter().enumerate().find_map(|(idx, &(lo, hi))| {
+            let aligned = align_up!(lo, align_shift);
+            if aligned < lo {
+                return None;
+            }
+            let next = aligned.checked_add(bar.size)?;
+            (next <= hi).then_some((idx, aligned, next))
+        });
+        let Some((idx, aligned_addr, next_addr)) = placed else {
+            log::error!(
+                "{}: cannot map BAR {} into address range {start:#x}..{end:#x}",
+                bar.bdf,
+                bar.index
+            );
+            continue;
+        };
+        let (lo, hi) = free[idx];
+        match (aligned_addr > lo, next_addr < hi) {
+            (true, true) => {
+                free[idx] = (lo, aligned_addr);
+                free.insert(idx + 1, (next_addr, hi));
+            }
+            (true, false) => free[idx] = (lo, aligned_addr),
+            (false, true) => free[idx] = (next_addr, hi),
+            (false, false) => {
+                free.remove(idx);
+            }
+        }
+        let config = bar.dev.config();
+        let mut header = config.get_header().data.write();
+        header.set_bar(bar.index, aligned_addr as u32);
+        if bar.is_mem64 {
+            header.set_bar(bar.index + 1, (aligned_addr >> 32) as u32);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PciSegment {
     devices: RwLock<HashMap<Bdf, Arc<dyn Pci>>>,
@@ -113,72 +228,34 @@ impl PciSegment {
         }
     }
 
-    /// Assigns addresses to all devices' base address registers
+    /// Assigns addresses to all devices' base address registers.
     ///
-    /// `resources` is an array of 4 `(start, end)` tuples, corresponds to
+    /// `compute_resources` receives the total size of all 64-bit
+    /// non-prefetchable BARs on this segment (which pack with zero internal
+    /// padding when placed largest-first at a base aligned to the largest BAR)
+    /// and returns 5 `(start, end)` tuples corresponding to:
     ///
     /// - IO space,
     /// - 32-bit non-prefetchable memory space,
     /// - 32-bit prefetchable memory space,
+    /// - 64-bit non-prefetchable memory space,
     /// - 64-bit prefetchable memory space,
     ///
     /// respectively.
-    pub fn assign_resources(&self, resources: &[(u64, u64); 4]) {
-        let mut bar_lists = [const { vec![] }; 4];
+    pub fn assign_resources<E>(
+        &self,
+        compute_resources: impl FnOnce(u64) -> Result<[(u64, u64); 5], E>,
+    ) -> Result<[(u64, u64); 5], E> {
         let devices = self.devices.read();
-        for (bdf, dev) in devices.iter() {
-            let config = dev.config();
-            let header = config.get_header().data.read();
-            let mut index = 0;
-            while index < 6 {
-                let bar_index = index;
-                index += 1;
-                let (val, mask) = header.get_bar(bar_index);
-                let mut mask = mask as u64;
-                if val & BAR_MEM64 == BAR_MEM64 {
-                    let (_, mask_hi) = header.get_bar(bar_index + 1);
-                    mask |= (mask_hi as u64) << 32;
-                    index += 1;
-                }
-                if mask == 0 {
-                    continue;
-                }
-                let bar_list = if val & BAR_IO == BAR_IO {
-                    &mut bar_lists[0]
-                } else if val & (BAR_MEM64 | BAR_PREFETCHABLE) == BAR_MEM64 | BAR_PREFETCHABLE {
-                    &mut bar_lists[3]
-                } else if val & (BAR_MEM64 | BAR_PREFETCHABLE) == BAR_MEM64 {
-                    unreachable!("{bdf}: BAR {index} is 64-bit but not prefetchable")
-                } else if val & BAR_PREFETCHABLE == BAR_PREFETCHABLE {
-                    &mut bar_lists[2]
-                } else {
-                    &mut bar_lists[1]
-                };
-                bar_list.push((*bdf, dev, bar_index, 1 << mask.trailing_zeros()));
-            }
-        }
-        for bar_list in bar_lists.iter_mut() {
-            bar_list.sort_by_key(|(bdf, _, index, size)| (u64::MAX - size, *bdf, *index));
-        }
+        let bar_lists = collect_bars(&devices);
+        let non_pref_64 = bar_lists[3]
+            .iter()
+            .fold(0u64, |acc, bar| acc.saturating_add(bar.size));
+        let resources = compute_resources(non_pref_64)?;
         for (bar_list, (start, end)) in zip(bar_lists, resources) {
-            let mut addr = *start;
-            for (bdf, dev, index, size) in bar_list {
-                let config = dev.config();
-                let mut header = config.get_header().data.write();
-                let aligned_addr = align_up!(addr, size.trailing_zeros());
-                if aligned_addr + size > *end {
-                    log::error!(
-                        "{bdf}: cannot map BAR {index} into address range {start:#x}..{end:#x}"
-                    );
-                    continue;
-                }
-                header.set_bar(index, aligned_addr as u32);
-                if aligned_addr > u32::MAX as u64 {
-                    header.set_bar(index + 1, (aligned_addr >> 32) as u32);
-                }
-                addr = aligned_addr + size;
-            }
+            place_bars(&bar_list, start, end);
         }
+        Ok(resources)
     }
 
     pub fn reset(&self) -> Result<()> {

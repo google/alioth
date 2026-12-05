@@ -344,11 +344,22 @@ fn test_io_bar_layout_change() {
     assert_matches!(&memory.io_region_entries()[..], [(0xe000, 0x2)]);
 
     let callback = assert_matches!(
-        header.write(offset_bar(5) as u64, 4, 0xe100),
+        header.write(offset_bar(5) as u64, 4, 0xe104),
         Ok(Action::ChangeLayout { callback } ) => callback
     );
     assert_matches!(callback.change(&memory), Ok(()));
-    assert_matches!(&memory.io_region_entries()[..], [(0xe100, 0x2)]);
+    assert_matches!(&memory.io_region_entries()[..], [(0xe104, 0x2)]);
+    assert_eq!(
+        header.read(offset_bar(5) as u64, 4).unwrap(),
+        0xe104 | BAR_IO as u64
+    );
+
+    let callback = assert_matches!(
+        header.write(offset_bar(5) as u64, 4, 0xe108),
+        Ok(Action::ChangeLayout { callback } ) => callback
+    );
+    assert_matches!(callback.change(&memory), Ok(()));
+    assert_matches!(&memory.io_region_entries()[..], [(0xe108, 0x2)]);
 
     let callback = assert_matches!(
         header.write(CommonHeader::OFFSET_COMMAND as u64, 2, 0),

@@ -36,6 +36,12 @@ bitflags! {
 }
 
 bitflags! {
+    pub struct Cpuid7Index0Ecx(u32) {
+        LA57 = 1 << 16;
+    }
+}
+
+bitflags! {
     pub struct Cpuid7Index0Edx(u32) {
         IBRS_IBPB = 1 << 26;
         SPEC_CTRL_ST_PREDICTORS = 1 << 27;
@@ -44,6 +50,20 @@ bitflags! {
         CORE_CAPABILITIES = 1 << 30;
         SPEC_CTRL_SSBD = 1 << 31;
     }
+}
+
+bitflags! {
+    pub struct CpuidExt1Edx(u32) {
+        PDPE1GB = 1 << 26;
+    }
+}
+
+bitfield! {
+    pub struct CpuidExt8Eax(pub u32);
+    impl new;
+    pub u8, phys_bits, set_phys_bits : 7, 0;
+    pub u8, virt_bits, set_virt_bits : 15, 8;
+    pub u8, guest_phys_bits, set_guest_phys_bits : 23, 16;
 }
 
 bitflags! {

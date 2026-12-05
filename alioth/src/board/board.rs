@@ -19,20 +19,20 @@ mod aarch64;
 #[path = "board_amd64/board_amd64.rs"]
 mod x86_64;
 
+use std::cmp::{max, min};
 use std::ffi::CStr;
 use std::mem::size_of;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
 use libc::{MAP_PRIVATE, MAP_SHARED};
-#[cfg(target_arch = "x86_64")]
-use parking_lot::Mutex;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_aco::Help;
 use snafu::Snafu;
 use zerocopy::{IntoBytes, transmute};
 
+use crate::align_up;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::cpuid::CpuidIn;
 #[cfg(target_arch = "x86_64")]
@@ -86,6 +86,10 @@ pub enum Error {
     Memory { source: Box<crate::mem::Error> },
     #[snafu(display("Invalid CPU topology"))]
     InvalidCpuTopology,
+    #[snafu(display(
+        "Insufficient 64-bit guest physical address space (start {start:#x}, limit {limit:#x})"
+    ))]
+    InsufficientAddressSpace { start: u64, limit: u64 },
     #[snafu(display("Failed to configure fw_cfg device"))]
     FwCfg { error: std::io::Error },
     #[cfg(target_arch = "x86_64")]
@@ -162,7 +166,86 @@ impl CpuSpec {
     }
 }
 
-pub const PCIE_MMIO_64_SIZE: u64 = 1 << 40;
+const PCIE_MMIO_64_NON_PREFETCHABLE_DEFAULT_SIZE: u64 = 1 << 30;
+const PCIE_MMIO_64_NON_PREFETCHABLE_MIN_SIZE: u64 = 1 << 20;
+const PCIE_MMIO_64_START_ALIGN_SHIFT: u32 = 30;
+
+fn prev_pow2(x: u64) -> u64 {
+    if x == 0 {
+        0
+    } else {
+        1u64 << (u64::BITS - 1 - x.leading_zeros())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PcieMmio64 {
+    pub non_pref: (u64, u64),
+    pub pref: (u64, u64),
+}
+
+pub(crate) fn compute_pcie_mmio_64_ranges(
+    ram_end: u64,
+    effective_phys_bits: u8,
+    non_pref_used: u64,
+) -> Result<PcieMmio64> {
+    let gpa_limit = 1u64.checked_shl(effective_phys_bits as u32).unwrap_or(0);
+    let pci_64_start = align_up!(ram_end, PCIE_MMIO_64_START_ALIGN_SHIFT);
+    let Some(avail) = (pci_64_start >= ram_end)
+        .then(|| gpa_limit.checked_sub(pci_64_start))
+        .flatten()
+        .filter(|&a| a >= 2 * PCIE_MMIO_64_NON_PREFETCHABLE_MIN_SIZE)
+    else {
+        return error::InsufficientAddressSpace {
+            start: pci_64_start,
+            limit: gpa_limit,
+        }
+        .fail();
+    };
+
+    let max_non_pref = prev_pow2(avail - 1);
+    let half_avail = prev_pow2(avail / 2);
+    let min_non_pref = min(
+        PCIE_MMIO_64_NON_PREFETCHABLE_DEFAULT_SIZE,
+        prev_pow2(avail / 8),
+    )
+    .max(PCIE_MMIO_64_NON_PREFETCHABLE_MIN_SIZE);
+
+    let boot_req = if non_pref_used == 0 {
+        0
+    } else {
+        non_pref_used
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX)
+    };
+    let desired = max(
+        min_non_pref,
+        non_pref_used
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .unwrap_or(u64::MAX),
+    );
+
+    let non_pref_size = if boot_req <= half_avail {
+        min(desired, half_avail)
+    } else {
+        min(boot_req, max_non_pref)
+    };
+
+    let non_pref_start = gpa_limit - non_pref_size;
+    Ok(PcieMmio64 {
+        non_pref: (non_pref_start, gpa_limit),
+        pref: (pci_64_start, non_pref_start),
+    })
+}
+
+fn patch_dsdt_qword_mem(data: &mut [u8], offset: usize, start: u64, end: u64) {
+    let size = end - start;
+    let max = end - 1;
+    data[offset..(offset + 8)].copy_from_slice(&start.to_le_bytes());
+    data[(offset + 8)..(offset + 16)].copy_from_slice(&max.to_le_bytes());
+    data[(offset + 24)..(offset + 32)].copy_from_slice(&size.to_le_bytes());
+}
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, Help)]
 pub struct PlatformSpec {
@@ -182,8 +265,8 @@ pub struct BoardSpec {
 }
 
 impl BoardSpec {
-    pub fn pcie_mmio_64_start(&self) -> u64 {
-        (self.mem.size.saturating_sub(RAM_32_SIZE) + MEM_64_START).next_power_of_two()
+    pub fn ram_end(&self) -> u64 {
+        MEM_64_START.saturating_add(self.mem.size.saturating_sub(RAM_32_SIZE))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -250,6 +333,7 @@ where
     pub io_devs: RwLock<Vec<(u16, Arc<dyn MmioDev>)>>,
     pub mmio_devs: RwLock<Vec<(u64, Arc<dyn MmioDev>)>>,
     pub pci_bus: PciBus,
+    pcie_mmio_64: Mutex<Option<PcieMmio64>>,
     #[cfg(target_arch = "x86_64")]
     pub fw_cfg: Mutex<Option<Arc<Mutex<FwCfg>>>>,
 }
@@ -281,6 +365,7 @@ where
             io_devs: RwLock::new(Vec::new()),
             mmio_devs: RwLock::new(Vec::new()),
             pci_bus: PciBus::new(),
+            pcie_mmio_64: Mutex::new(None),
             #[cfg(target_arch = "x86_64")]
             fw_cfg: Mutex::new(None),
         };
@@ -288,6 +373,17 @@ where
         board.coco_init()?;
 
         Ok(board)
+    }
+
+    fn pcie_mmio_64_ranges(&self) -> Result<PcieMmio64> {
+        let mut guard = self.pcie_mmio_64.lock();
+        if let Some(ranges) = *guard {
+            return Ok(ranges);
+        }
+        let ranges =
+            compute_pcie_mmio_64_ranges(self.spec.ram_end(), self.effective_phys_bits(), 0)?;
+        *guard = Some(ranges);
+        Ok(ranges)
     }
 
     fn add_pci_devs(&self) -> Result<()> {
@@ -301,19 +397,30 @@ where
                 MemRegionType::Reserved,
             )),
         )?;
-        let pcie_mmio_64_start = self.spec.pcie_mmio_64_start();
-        self.pci_bus.segment.assign_resources(&[
-            (0x1000, 0x10000),
-            (
-                PCIE_MMIO_32_NON_PREFETCHABLE_START,
-                PCIE_MMIO_32_NON_PREFETCHABLE_END,
-            ),
-            (
-                PCIE_MMIO_32_PREFETCHABLE_START,
-                PCIE_MMIO_32_PREFETCHABLE_END,
-            ),
-            (pcie_mmio_64_start, pcie_mmio_64_start + PCIE_MMIO_64_SIZE),
-        ]);
+        let [_, _, _, non_pref, pref] =
+            self.pci_bus
+                .segment
+                .assign_resources(|non_pref_used| -> Result<_> {
+                    let mmio64 = compute_pcie_mmio_64_ranges(
+                        self.spec.ram_end(),
+                        self.effective_phys_bits(),
+                        non_pref_used,
+                    )?;
+                    Ok([
+                        (0x1000, 0x10000),
+                        (
+                            PCIE_MMIO_32_NON_PREFETCHABLE_START,
+                            PCIE_MMIO_32_NON_PREFETCHABLE_END,
+                        ),
+                        (
+                            PCIE_MMIO_32_PREFETCHABLE_START,
+                            PCIE_MMIO_32_PREFETCHABLE_END,
+                        ),
+                        mmio64.non_pref,
+                        mmio64.pref,
+                    ])
+                })?;
+        *self.pcie_mmio_64.lock() = Some(PcieMmio64 { non_pref, pref });
         Ok(())
     }
 

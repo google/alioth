@@ -17,8 +17,12 @@ use std::mem::size_of;
 use rstest::rstest;
 
 use crate::arch::reg::MpidrEl1;
-use crate::board::CpuTopology;
-use crate::board::aarch64::{StaticUefiTables, encode_mpidr};
+use crate::board::aarch64::{
+    DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF, DSDT_OFFSET_PCI_QWORD_MEM_PREF, DSDT_TEMPLATE,
+    StaticUefiTables, encode_mpidr,
+};
+use crate::board::{self, CpuTopology};
+use crate::utils;
 
 #[rstest]
 #[case(CpuTopology{smt: false, cores: 1, sockets: 1, ..Default::default()}, 1, 1)]
@@ -31,4 +35,58 @@ fn test_encode_mpidr(#[case] topology: CpuTopology, #[case] index: u16, #[case] 
 #[test]
 fn test_size() {
     assert_eq!(size_of::<StaticUefiTables>(), 232);
+}
+
+#[test]
+fn test_dsdt_pci_qword_mem_offsets() {
+    assert_eq!(utils::wrapping_sum(&DSDT_TEMPLATE), 0);
+
+    const { assert!(DSDT_OFFSET_PCI_QWORD_MEM_PREF < DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF) };
+    assert_eq!(
+        &DSDT_TEMPLATE[(DSDT_OFFSET_PCI_QWORD_MEM_PREF - 14)..(DSDT_OFFSET_PCI_QWORD_MEM_PREF - 8)],
+        &[0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x07]
+    );
+    assert_eq!(
+        &DSDT_TEMPLATE
+            [(DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF - 14)..(DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF - 8)],
+        &[0x8A, 0x2B, 0x00, 0x00, 0x0C, 0x01]
+    );
+
+    let mut dsdt = DSDT_TEMPLATE;
+    board::patch_dsdt_qword_mem(
+        &mut dsdt,
+        DSDT_OFFSET_PCI_QWORD_MEM_PREF,
+        0x2_0000_0000,
+        0x102_0000_0000,
+    );
+    board::patch_dsdt_qword_mem(
+        &mut dsdt,
+        DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF,
+        0x102_0000_0000,
+        0x108_0000_0000,
+    );
+    let read_u64 = |off: usize| u64::from_le_bytes(dsdt[off..(off + 8)].try_into().unwrap());
+    assert_eq!(read_u64(DSDT_OFFSET_PCI_QWORD_MEM_PREF), 0x2_0000_0000);
+    assert_eq!(
+        read_u64(DSDT_OFFSET_PCI_QWORD_MEM_PREF + 8),
+        0x101_FFFF_FFFF
+    );
+    assert_eq!(read_u64(DSDT_OFFSET_PCI_QWORD_MEM_PREF + 16), 0);
+    assert_eq!(
+        read_u64(DSDT_OFFSET_PCI_QWORD_MEM_PREF + 24),
+        0x100_0000_0000
+    );
+    assert_eq!(
+        read_u64(DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF),
+        0x102_0000_0000
+    );
+    assert_eq!(
+        read_u64(DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF + 8),
+        0x107_FFFF_FFFF
+    );
+    assert_eq!(read_u64(DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF + 16), 0);
+    assert_eq!(
+        read_u64(DSDT_OFFSET_PCI_QWORD_MEM_NON_PREF + 24),
+        0x6_0000_0000
+    );
 }
