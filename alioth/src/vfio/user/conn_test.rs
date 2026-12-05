@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::io::{IoSlice, IoSliceMut};
+use std::mem::size_of;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::thread;
@@ -21,6 +22,7 @@ use assert_matches::assert_matches;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::sync::notifier::Notifier;
+use crate::sys::vfio::{VfioRegionInfo, VfioRegionInfoFlag};
 use crate::utils::uds::{recv_msg_with_fds, send_msg_with_fds};
 use crate::vfio::user::Error;
 use crate::vfio::user::bindings::{
@@ -315,7 +317,7 @@ fn test_vfio_user_get_region_io_fds_short_reply() {
 }
 
 #[test]
-fn test_vfio_user_version_advertises_max_msg_fds() {
+fn test_vfio_user_version_advertises_max_msg_fds_and_sparse_mmap_fds() {
     let (client, server) = UnixStream::pair().unwrap();
     let server_handle = thread::spawn(move || {
         let mut req_header = VfioUserHeader::default();
@@ -332,7 +334,7 @@ fn test_vfio_user_version_advertises_max_msg_fds() {
         let caps = String::from_utf8(cap_buf[..cap_len].to_vec()).unwrap();
 
         let reply_ver = VfioUserVersion { major: 0, minor: 2 };
-        let reply_caps = b"{\"capabilities\":{\"max_msg_fds\":32}}\0";
+        let reply_caps = b"{\"capabilities\":{\"max_msg_fds\":32,\"sparse_mmap_fds\":true}}\0";
         let reply_hdr = VfioUserHeader {
             msg_id: req_header.msg_id,
             cmd: VfioUserCmd::VERSION,
@@ -355,5 +357,105 @@ fn test_vfio_user_version_advertises_max_msg_fds() {
     session.negotiate_version().unwrap();
     let client_caps = server_handle.join().unwrap();
     assert!(client_caps.contains("\"max_msg_fds\":32"));
+    assert!(client_caps.contains("\"sparse_mmap_fds\":true"));
     assert!(client_caps.ends_with('\0'));
+}
+
+fn serve_region_info(
+    server: &UnixStream,
+    info: VfioRegionInfo,
+    cap_payload: &[u8],
+    fds: &[BorrowedFd<'_>],
+) -> VfioRegionInfo {
+    let mut req_header = VfioUserHeader::default();
+    let mut req = VfioRegionInfo::default();
+    let mut req_slice = [
+        IoSliceMut::new(req_header.as_mut_bytes()),
+        IoSliceMut::new(req.as_mut_bytes()),
+    ];
+    recv_msg_with_fds(server, &mut req_slice, &mut []).unwrap();
+    assert_eq!(req_header.cmd, VfioUserCmd::DEVICE_GET_REGION_INFO);
+
+    let full_argsz = size_of::<VfioRegionInfo>() + cap_payload.len();
+    let fits = req.argsz as usize >= full_argsz;
+    let mut reply = info;
+    reply.argsz = full_argsz as u32;
+    if !fits {
+        reply.cap_offset = 0;
+    }
+    let (payload, send_fds): (&[u8], &[BorrowedFd]) =
+        if fits { (cap_payload, fds) } else { (&[], &[]) };
+    let reply_hdr = VfioUserHeader {
+        msg_id: req_header.msg_id,
+        cmd: req_header.cmd,
+        msg_size: (size_of::<VfioUserHeader>() + size_of::<VfioRegionInfo>() + payload.len())
+            as u32,
+        flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
+        error_no: 0,
+    };
+    let slices = [
+        IoSlice::new(reply_hdr.as_bytes()),
+        IoSlice::new(reply.as_bytes()),
+        IoSlice::new(payload),
+    ];
+    send_msg_with_fds(server, &slices, send_fds).unwrap();
+    req
+}
+
+#[test]
+fn test_vfio_user_get_region_info_retry_and_multi_fd() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let f1 = tempfile::tempfile().unwrap();
+    let f2 = tempfile::tempfile().unwrap();
+    let big_cap = vec![0x5au8; 640]; // Exceeds 512-byte initial buffer.
+    let expected_cap = big_cap.clone();
+
+    let server_handle = thread::spawn(move || {
+        let info = VfioRegionInfo {
+            flags: VfioRegionInfoFlag::READ
+                | VfioRegionInfoFlag::WRITE
+                | VfioRegionInfoFlag::MMAP
+                | VfioRegionInfoFlag::CAPS,
+            index: 1,
+            cap_offset: size_of::<VfioRegionInfo>() as u32,
+            size: 0x10000,
+            offset: 0,
+            ..Default::default()
+        };
+        let fds = [f1.as_fd(), f2.as_fd()];
+        let first = serve_region_info(&server, info.clone(), &big_cap, &fds);
+        let second = serve_region_info(&server, info, &big_cap, &fds);
+        (first, second)
+    });
+
+    let session = VfioUserSession::new(client);
+    let (resp, buf, fds) = session.get_region_info(1).unwrap();
+    let (first, second) = server_handle.join().unwrap();
+
+    assert_eq!(first.argsz, 512);
+    assert_eq!(second.argsz as usize, size_of::<VfioRegionInfo>() + 640);
+    assert_eq!(resp.index, 1);
+    assert_eq!(buf.len(), size_of::<VfioRegionInfo>() + 640);
+    assert_eq!(&buf[size_of::<VfioRegionInfo>()..], expected_cap.as_slice());
+    assert_eq!(fds.len(), 2);
+}
+
+#[test]
+fn test_vfio_user_get_region_info_index_mismatch() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let server_handle = thread::spawn(move || {
+        let info = VfioRegionInfo {
+            index: 99,
+            size: 0x1000,
+            ..Default::default()
+        };
+        serve_region_info(&server, info, &[], &[])
+    });
+
+    let session = VfioUserSession::new(client);
+    assert_matches!(
+        session.get_region_info(2),
+        Err(Error::RegionInfo { index: 2, .. })
+    );
+    server_handle.join().unwrap();
 }

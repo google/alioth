@@ -45,6 +45,8 @@ pub enum Error {
         "Region {index}: unexpected sub-region IO fd array, argsz {argsz}, count {count}"
     ))]
     IoFds { index: u32, argsz: u32, count: u32 },
+    #[snafu(display("Region {index}: unexpected region info reply, argsz {argsz}"))]
+    RegionInfo { index: u32, argsz: u32 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
