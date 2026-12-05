@@ -13,8 +13,10 @@
 // limitations under the License.
 
 use std::collections::HashMap;
-use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,11 +29,12 @@ use crate::sys::vfio::{
     VfioRegionInfoFlag,
 };
 use crate::vfio::Result;
-use crate::vfio::device::{Device, RegionNotifier};
+use crate::vfio::device::{Device, Kdev, RegionInfo, RegionMmap, RegionNotifier};
 
 pub type RegionMap = RwLock<HashMap<u32, (VfioRegionInfo, Vec<u8>)>>;
 pub type IrqMap = RwLock<HashMap<u32, VfioIrqInfo>>;
-pub type MmapFdMap = RwLock<HashMap<u32, OwnedFd>>;
+pub type MmapFdMap = RwLock<HashMap<u32, Arc<File>>>;
+pub type SparseMmapMap = RwLock<HashMap<u32, Vec<RegionMmap>>>;
 pub type IrqEventFdList = Mutex<Vec<(u32, u32, Vec<Option<RawFd>>)>>;
 /// Sub-regions [`MockVfioDevice::get_region_notifiers()`] reports, as
 /// `(offset, size, datamatch)`.
@@ -43,6 +46,7 @@ pub struct MockVfioDevice {
     pub regions: RegionMap,
     pub irqs: IrqMap,
     pub mmap_fds: MmapFdMap,
+    pub sparse_mmaps: SparseMmapMap,
     pub resets: AtomicUsize,
     pub irq_eventfds: IrqEventFdList,
     pub disabled_irqs: Mutex<Vec<u32>>,
@@ -66,6 +70,7 @@ impl MockVfioDevice {
             regions: RwLock::new(HashMap::new()),
             irqs: RwLock::new(HashMap::new()),
             mmap_fds: RwLock::new(HashMap::new()),
+            sparse_mmaps: RwLock::new(HashMap::new()),
             resets: AtomicUsize::new(0),
             irq_eventfds: Mutex::new(Vec::new()),
             disabled_irqs: Mutex::new(Vec::new()),
@@ -131,12 +136,30 @@ impl Device for MockVfioDevice {
         Ok(self.info.clone())
     }
 
-    fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo> {
-        let regions = self.regions.read();
-        let (info, _) = regions
-            .get(&index)
-            .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
-        Ok(info.clone())
+    fn get_region_info(&self, index: u32) -> Result<RegionInfo> {
+        let info = {
+            let regions = self.regions.read();
+            let (info, _) = regions
+                .get(&index)
+                .ok_or_else(|| io::Error::from(ErrorKind::NotFound))?;
+            info.clone()
+        };
+        let mmaps = if let Some(areas) = self.sparse_mmaps.read().get(&index) {
+            areas.clone()
+        } else if info.flags.contains(VfioRegionInfoFlag::MMAP)
+            && info.size > 0
+            && let Some(fd) = self.mmap_fds.read().get(&index)
+        {
+            vec![RegionMmap {
+                offset: 0,
+                size: info.size,
+                fd_offset: info.offset,
+                fd: fd.clone(),
+            }]
+        } else {
+            vec![]
+        };
+        Ok(RegionInfo { info, mmaps })
     }
 
     fn get_irq_info(&self, index: u32) -> Result<VfioIrqInfo> {
@@ -199,16 +222,6 @@ impl Device for MockVfioDevice {
         Ok(())
     }
 
-    fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>> {
-        let mmap_fds = self.mmap_fds.read();
-        if let Some(fd) = mmap_fds.get(&index) {
-            let cloned = fd.try_clone()?;
-            Ok(Some(cloned))
-        } else {
-            Ok(None)
-        }
-    }
-
     fn get_dma_buf_fd(&self, _index: u32, _offset: u64, _size: usize) -> Result<OwnedFd> {
         Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
     }
@@ -237,7 +250,7 @@ impl Device for Arc<MockVfioDevice> {
         (**self).get_info()
     }
 
-    fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo> {
+    fn get_region_info(&self, index: u32) -> Result<RegionInfo> {
         (**self).get_region_info(index)
     }
 
@@ -268,10 +281,6 @@ impl Device for Arc<MockVfioDevice> {
 
     fn write_region(&self, region: &VfioRegionInfo, offset: u64, buf: &[u8]) -> Result<()> {
         (**self).write_region(region, offset, buf)
-    }
-
-    fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>> {
-        (**self).get_region_mmap_fd(index)
     }
 
     fn get_dma_buf_fd(&self, index: u32, offset: u64, size: usize) -> Result<OwnedFd> {
@@ -316,4 +325,23 @@ fn test_device_read_write_helpers() {
     // Read/write out of bounds
     assert_matches!(dev.write(&region, 64, 1, 0xab), Err(_));
     assert_matches!(dev.read(&region, 64, 1), Err(_));
+}
+
+#[test]
+fn test_kdev_clone_file() {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&[0x12, 0x34, 0x56, 0x78]).unwrap();
+    let kdev = Arc::new(Kdev::new(file));
+    let raw_fd = kdev.as_fd().as_raw_fd();
+
+    let cloned = kdev.clone_file();
+    assert_eq!(cloned.as_raw_fd(), raw_fd);
+    assert_eq!(Arc::strong_count(&kdev), 2);
+    assert_eq!(Arc::strong_count(&cloned), 2);
+
+    drop(kdev);
+    assert_eq!(Arc::strong_count(&cloned), 1);
+    let mut buf = [0u8; 4];
+    cloned.read_exact_at(&mut buf, 0).unwrap();
+    assert_eq!(buf, [0x12, 0x34, 0x56, 0x78]);
 }

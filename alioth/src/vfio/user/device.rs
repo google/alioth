@@ -14,13 +14,13 @@
 
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
 use std::mem::size_of;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
-use parking_lot::RwLock;
 use zerocopy::IntoBytes;
 
 use crate::errors::BoxTrace;
@@ -28,29 +28,25 @@ use crate::mem;
 use crate::mem::LayoutChanged;
 use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
-use crate::sys::vfio::{VfioDeviceInfo, VfioIrqInfo, VfioIrqSetFlag, VfioRegionInfo};
-use crate::vfio::Result;
-use crate::vfio::device::{Device, RegionNotifier};
+use crate::sys::vfio::{
+    VfioDeviceInfo, VfioIrqInfo, VfioIrqSetFlag, VfioRegionInfo, VfioRegionInfoFlag,
+};
+use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
 use crate::vfio::user::bindings::{
     VfioUserDmaMap, VfioUserDmaMapFlag, VfioUserDmaUnmap, VfioUserIoFdType, VfioUserIoeventFdFlag,
     VfioUserIrqSet, VfioUserRegionAccess,
 };
 use crate::vfio::user::conn::VfioUserSession;
+use crate::vfio::{Result, error};
 
 #[derive(Debug)]
 pub struct VfioUserDevice {
     session: Arc<VfioUserSession>,
-    region_fds: RwLock<HashMap<u32, Option<OwnedFd>>>,
 }
 
 impl VfioUserDevice {
     pub fn new(session: Arc<VfioUserSession>) -> Result<Self> {
-        let dev = VfioUserDevice {
-            session,
-            region_fds: RwLock::new(HashMap::new()),
-        };
-
-        Ok(dev)
+        Ok(VfioUserDevice { session })
     }
 }
 
@@ -67,13 +63,40 @@ impl Device for VfioUserDevice {
         })
     }
 
-    fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo> {
-        let (resp, resp_fd) = self.session.get_region_info(index)?;
-        let mut fds = self.region_fds.write();
-        if let Some(old) = fds.insert(index, resp_fd) {
-            fds.insert(index, old);
-        }
-        Ok(resp)
+    fn get_region_info(&self, index: u32) -> Result<RegionInfo> {
+        let (info, resp_fd) = self.session.get_region_info(index)?;
+        let mmaps = if info.flags.contains(VfioRegionInfoFlag::MMAP) && info.size > 0 {
+            if let Some(fd) = resp_fd {
+                if i64::try_from(info.offset).is_err() {
+                    log::error!(
+                        "vfio-user: region {}: fd_offset {:#x} overflows i64 (size={:#x})",
+                        info.index,
+                        info.offset,
+                        info.size,
+                    );
+                    return error::SparseMmapArea {
+                        index: info.index,
+                        detail: "fd_offset overflow",
+                    }
+                    .fail();
+                }
+                vec![RegionMmap {
+                    offset: 0,
+                    size: info.size,
+                    fd_offset: info.offset,
+                    fd: Arc::new(File::from(fd)),
+                }]
+            } else {
+                log::warn!(
+                    "vfio-user: region {} has MMAP flag but server sent no fd",
+                    info.index
+                );
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+        Ok(RegionInfo { info, mmaps })
     }
 
     fn get_irq_info(&self, index: u32) -> Result<VfioIrqInfo> {
@@ -146,14 +169,6 @@ impl Device for VfioUserDevice {
         };
         self.session.write_region(req, buf)?;
         Ok(())
-    }
-
-    fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>> {
-        if let Some(Some(fd)) = &self.region_fds.read().get(&index) {
-            Ok(Some(fd.try_clone()?))
-        } else {
-            Ok(None)
-        }
     }
 
     fn get_dma_buf_fd(&self, _index: u32, _offset: u64, _size: usize) -> Result<OwnedFd> {

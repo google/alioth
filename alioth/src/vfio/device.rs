@@ -19,6 +19,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+use libc::_SC_PAGESIZE;
+
 use crate::errors::BoxTrace;
 use crate::mem;
 use crate::sync::notifier::Notifier;
@@ -28,7 +30,36 @@ use crate::sys::vfio::{
     VfioRegionInfo, VfioRegionInfoFlag, vfio_device_feature, vfio_device_get_info,
     vfio_device_get_irq_info, vfio_device_get_region_info, vfio_device_reset, vfio_device_set_irqs,
 };
-use crate::vfio::Result;
+use crate::vfio::{Result, error};
+
+/// Returns the host page size in bytes.
+pub(crate) fn host_page_size() -> u64 {
+    let size = unsafe { libc::sysconf(_SC_PAGESIZE) };
+    assert!(size > 0 && (size as u64).is_power_of_two());
+    size as u64
+}
+
+/// A sub-region of a device region that can be directly `mmap()`ed into host
+/// memory.
+#[derive(Debug, Clone)]
+pub struct RegionMmap {
+    /// Offset of the mappable area within the region (BAR).
+    pub offset: u64,
+    /// Size of the mappable area in bytes.
+    pub size: u64,
+    /// Offset within `fd` passed to `mmap()`.
+    pub fd_offset: u64,
+    /// Backing file descriptor, shared when multiple areas reference the same fd.
+    pub fd: Arc<File>,
+}
+
+/// Metadata and mappable sub-regions of a VFIO device region.
+#[derive(Debug)]
+pub struct RegionInfo {
+    pub info: VfioRegionInfo,
+    /// Sorted, non-overlapping mappable sub-regions of this region.
+    pub mmaps: Vec<RegionMmap>,
+}
 
 /// A sub-region of a device region whose accesses the hypervisor can signal
 /// with a notifier, instead of exiting to the VMM and forwarding them to the
@@ -48,7 +79,7 @@ pub struct RegionNotifier {
 
 pub trait Device: Debug + Send + Sync + 'static {
     fn get_info(&self) -> Result<VfioDeviceInfo>;
-    fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo>;
+    fn get_region_info(&self, index: u32) -> Result<RegionInfo>;
     fn get_irq_info(&self, index: u32) -> Result<VfioIrqInfo>;
     fn reset(&self) -> Result<()>;
 
@@ -63,8 +94,6 @@ pub trait Device: Debug + Send + Sync + 'static {
 
     fn read_region(&self, region: &VfioRegionInfo, offset: u64, buf: &mut [u8]) -> Result<()>;
     fn write_region(&self, region: &VfioRegionInfo, offset: u64, buf: &[u8]) -> Result<()>;
-
-    fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>>;
 
     fn get_dma_buf_fd(&self, index: u32, offset: u64, size: usize) -> Result<OwnedFd>;
 
@@ -109,6 +138,7 @@ pub trait Device: Debug + Send + Sync + 'static {
 }
 
 #[derive(Debug)]
+#[repr(transparent)]
 pub(crate) struct Kdev {
     fd: File,
 }
@@ -123,6 +153,14 @@ impl Kdev {
     pub fn new(fd: File) -> Self {
         Self { fd }
     }
+
+    pub fn clone_file(self: &Arc<Self>) -> Arc<File> {
+        let ptr = Arc::into_raw(Arc::clone(self)).cast::<File>();
+        // SAFETY: `Kdev` is `#[repr(transparent)]` over `File` and has no
+        // custom `Drop` impl, so both types have identical layout and drop
+        // behavior, and `ptr` came from `Arc<Kdev>::into_raw`.
+        unsafe { Arc::from_raw(ptr) }
+    }
 }
 
 impl Kdev {
@@ -135,14 +173,37 @@ impl Kdev {
         Ok(info)
     }
 
-    pub fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo> {
-        let mut region = VfioRegionInfo {
+    pub fn get_region_info(self: &Arc<Self>, index: u32) -> Result<RegionInfo> {
+        let mut info = VfioRegionInfo {
             argsz: size_of::<VfioRegionInfo>() as u32,
             index,
             ..Default::default()
         };
-        unsafe { vfio_device_get_region_info(&self.fd, &mut region) }?;
-        Ok(region)
+        unsafe { vfio_device_get_region_info(&self.fd, &mut info) }?;
+        let mmaps = if info.flags.contains(VfioRegionInfoFlag::MMAP) && info.size > 0 {
+            if i64::try_from(info.offset).is_err() {
+                log::error!(
+                    "vfio: region {}: fd_offset {:#x} overflows i64 (size={:#x})",
+                    info.index,
+                    info.offset,
+                    info.size,
+                );
+                return error::SparseMmapArea {
+                    index: info.index,
+                    detail: "fd_offset overflow",
+                }
+                .fail();
+            }
+            vec![RegionMmap {
+                offset: 0,
+                size: info.size,
+                fd_offset: info.offset,
+                fd: self.clone_file(),
+            }]
+        } else {
+            vec![]
+        };
+        Ok(RegionInfo { info, mmaps })
     }
 
     pub fn get_irq_info(&self, index: u32) -> Result<VfioIrqInfo> {
@@ -203,15 +264,6 @@ impl Kdev {
     pub fn write_region(&self, region: &VfioRegionInfo, offset: u64, buf: &[u8]) -> Result<()> {
         self.fd.write_all_at(buf, region.offset + offset)?;
         Ok(())
-    }
-
-    pub fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>> {
-        let region_info = self.get_region_info(index)?;
-        if region_info.flags.contains(VfioRegionInfoFlag::MMAP) {
-            Ok(Some(self.fd.try_clone()?.into()))
-        } else {
-            Ok(None)
-        }
     }
 
     pub fn get_dma_buf_fd(&self, index: u32, offset: u64, size: usize) -> Result<OwnedFd> {

@@ -26,13 +26,13 @@ use crate::sys::vfio::{
     VfioIrqInfo, VfioRegionInfo, vfio_device_attach_iommufd_pt, vfio_device_bind_iommufd,
     vfio_device_detach_iommufd_pt,
 };
-use crate::vfio::device::{Device, Kdev};
+use crate::vfio::device::{Device, Kdev, RegionInfo};
 use crate::vfio::iommu::Ioas;
 use crate::vfio::{Result, error};
 
 #[derive(Debug)]
 pub struct Cdev {
-    kdev: Kdev,
+    kdev: Arc<Kdev>,
     ioas: Option<Arc<Ioas>>,
 }
 
@@ -46,7 +46,7 @@ impl Cdev {
                 path: path.as_ref(),
             })?;
         Ok(Cdev {
-            kdev: Kdev::new(fd),
+            kdev: Arc::new(Kdev::new(fd)),
             ioas: None,
         })
     }
@@ -89,7 +89,7 @@ impl Device for Cdev {
         self.kdev.get_info()
     }
 
-    fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo> {
+    fn get_region_info(&self, index: u32) -> Result<RegionInfo> {
         self.kdev.get_region_info(index)
     }
 
@@ -120,10 +120,6 @@ impl Device for Cdev {
 
     fn write_region(&self, region: &VfioRegionInfo, offset: u64, buf: &[u8]) -> Result<()> {
         self.kdev.write_region(region, offset, buf)
-    }
-
-    fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>> {
-        self.kdev.get_region_mmap_fd(index)
     }
 
     fn get_dma_buf_fd(&self, index: u32, offset: u64, size: usize) -> Result<OwnedFd> {

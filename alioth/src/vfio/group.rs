@@ -25,7 +25,7 @@ use crate::sys::vfio::{
     vfio_group_set_container, vfio_group_unset_container,
 };
 use crate::vfio::container::Container;
-use crate::vfio::device::{Device, Kdev};
+use crate::vfio::device::{Device, Kdev, RegionInfo};
 use crate::vfio::{Result, error};
 
 #[derive(Debug)]
@@ -73,7 +73,7 @@ impl Drop for Group {
 
 #[derive(Debug)]
 pub struct DevFd {
-    kdev: Kdev,
+    kdev: Arc<Kdev>,
     _group: Arc<Group>,
 }
 
@@ -82,7 +82,7 @@ impl DevFd {
         let id_c = CString::new(id).unwrap();
         let fd = unsafe { vfio_group_get_device_fd(&group.fd, id_c.as_ptr()) }?;
         let file = unsafe { File::from_raw_fd(fd) };
-        let kdev = Kdev::new(file);
+        let kdev = Arc::new(Kdev::new(file));
         Ok(DevFd {
             kdev,
             _group: group,
@@ -95,7 +95,7 @@ impl Device for DevFd {
         self.kdev.get_info()
     }
 
-    fn get_region_info(&self, index: u32) -> Result<VfioRegionInfo> {
+    fn get_region_info(&self, index: u32) -> Result<RegionInfo> {
         self.kdev.get_region_info(index)
     }
 
@@ -126,10 +126,6 @@ impl Device for DevFd {
 
     fn write_region(&self, region: &VfioRegionInfo, offset: u64, buf: &[u8]) -> Result<()> {
         self.kdev.write_region(region, offset, buf)
-    }
-
-    fn get_region_mmap_fd(&self, index: u32) -> Result<Option<OwnedFd>> {
-        self.kdev.get_region_mmap_fd(index)
     }
 
     fn get_dma_buf_fd(&self, index: u32, offset: u64, size: usize) -> Result<OwnedFd> {
