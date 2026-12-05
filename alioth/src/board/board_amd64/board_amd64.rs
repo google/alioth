@@ -30,10 +30,13 @@ use crate::arch::cpuid::{
     Cpuid1Ecx, Cpuid7Index0Ecx, CpuidExt1Edx, CpuidExt1fEbx, CpuidExt8Eax, CpuidIn,
 };
 use crate::arch::layout::{
-    APIC_START, BIOS_DATA_END, EBDA_END, EBDA_START, IOAPIC_START, MEM_64_START, PORT_ACPI_RESET,
+    APIC_START, BIOS_DATA_END, EBDA_END, EBDA_START, IOAPIC_START, MEM_64_START, PCIE_CONFIG_END,
+    PCIE_CONFIG_START, PCIE_MMIO_32_NON_PREFETCHABLE_END, PCIE_MMIO_32_NON_PREFETCHABLE_START,
+    PCIE_MMIO_32_PREFETCHABLE_END, PCIE_MMIO_32_PREFETCHABLE_START, PORT_ACPI_RESET,
     PORT_ACPI_SLEEP_CONTROL, PORT_ACPI_SLEEP_STATUS, PORT_ACPI_TIMER, RAM_32_SIZE,
 };
 use crate::board::{self, Board, BoardSpec, CpuTopology, Result, default_acpi_header, error};
+use crate::device::fw_cfg::{HostBridgeFlags, HostBridgeInfo};
 use crate::device::ioapic::IoApic;
 use crate::firmware::acpi::AcpiTable;
 use crate::firmware::acpi::bindings::{
@@ -567,6 +570,28 @@ where
         if let Some(fw_cfg) = &*self.fw_cfg.lock() {
             let mut dev = fw_cfg.lock();
             dev.add_acpi(acpi_table).context(error::FwCfg)?;
+            let mmio64 = self.pcie_mmio_64_ranges()?;
+            dev.add_host_bridge_info(&HostBridgeInfo {
+                version: 0,
+                attributes: 0,
+                flags: HostBridgeFlags::empty(),
+                bus_nr_start: 0,
+                bus_nr_last: 0,
+                padding: [0; 2],
+                io_start: 0x1000,
+                io_size: 0xf000,
+                mem_start: PCIE_MMIO_32_NON_PREFETCHABLE_START,
+                mem_size: PCIE_MMIO_32_NON_PREFETCHABLE_END - PCIE_MMIO_32_NON_PREFETCHABLE_START,
+                pmem_start: PCIE_MMIO_32_PREFETCHABLE_START,
+                pmem_size: PCIE_MMIO_32_PREFETCHABLE_END - PCIE_MMIO_32_PREFETCHABLE_START,
+                mem_above_4g_start: mmio64.non_pref.0,
+                mem_above_4g_size: mmio64.non_pref.1 - mmio64.non_pref.0,
+                pmem_above_4g_start: mmio64.pref.0,
+                pmem_above_4g_size: mmio64.pref.1 - mmio64.pref.0,
+                pcie_config_start: PCIE_CONFIG_START,
+                pcie_config_size: PCIE_CONFIG_END - PCIE_CONFIG_START,
+            })
+            .context(error::FwCfg)?;
             let mem_regions = memory.mem_region_entries();
             dev.add_e820(&mem_regions).context(error::FwCfg)?;
             dev.add_ram_size(self.spec.mem.size);

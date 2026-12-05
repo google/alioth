@@ -40,11 +40,11 @@ use crate::firmware::acpi::AcpiTable;
 use crate::loader::linux::bootparams::{
     BootE820Entry, BootParams, E820_ACPI, E820_PMEM, E820_RAM, E820_RESERVED,
 };
-use crate::mem;
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::RamBus;
 use crate::mem::{MemRegionEntry, MemRegionType};
 use crate::utils::endian::{Bu16, Bu32, Bu64, Lu16, Lu32, Lu64};
+use crate::{bitflags, consts, mem};
 
 use self::acpi::create_acpi_loader;
 
@@ -83,6 +83,51 @@ pub const FW_CFG_DMA_SIGNATURE: [u8; 8] = *b"QEMU CFG";
 pub const FW_CFG_FEATURE: [u8; 4] = [0b11, 0, 0, 0];
 
 pub const FILE_NAME_SIZE: usize = 56;
+
+consts! {
+    pub struct HardwareInfoType(u64) {
+        HOST_BRIDGE = 1;
+    }
+}
+
+bitflags! {
+    pub struct HostBridgeFlags(u32) {
+        DMA_ABOVE_4G = 1 << 0;
+        NO_EXTENDED_CONFIG_SPACE = 1 << 1;
+        COMBINE_MEM_PMEM = 1 << 2;
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, IntoBytes, Immutable)]
+struct HardwareInfoHeader {
+    type_: HardwareInfoType,
+    size: u64,
+}
+
+/// EDK2 OvmfPkg `HOST_BRIDGE_INFO` structure passed via `etc/hardware-info`.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, IntoBytes, Immutable)]
+pub struct HostBridgeInfo {
+    pub version: u64,
+    pub attributes: u64,
+    pub flags: HostBridgeFlags,
+    pub bus_nr_start: u8,
+    pub bus_nr_last: u8,
+    pub padding: [u8; 2],
+    pub io_start: u64,
+    pub io_size: u64,
+    pub mem_start: u64,
+    pub mem_size: u64,
+    pub pmem_start: u64,
+    pub pmem_size: u64,
+    pub mem_above_4g_start: u64,
+    pub mem_above_4g_size: u64,
+    pub pmem_above_4g_start: u64,
+    pub pmem_above_4g_size: u64,
+    pub pcie_config_start: u64,
+    pub pcie_config_size: u64,
+}
 
 fn create_file_name(name: &str) -> [u8; FILE_NAME_SIZE] {
     let mut c_name = [0u8; FILE_NAME_SIZE];
@@ -296,6 +341,21 @@ impl FwCfg {
         self.add_item(table_loader)?;
         self.add_item(acpi_rsdp)?;
         self.add_item(apci_tables)
+    }
+
+    pub(crate) fn add_host_bridge_info(&mut self, info: &HostBridgeInfo) -> Result<()> {
+        let header = HardwareInfoHeader {
+            type_: HardwareInfoType::HOST_BRIDGE,
+            size: size_of::<HostBridgeInfo>() as u64,
+        };
+        let mut bytes =
+            Vec::with_capacity(size_of::<HardwareInfoHeader>() + size_of::<HostBridgeInfo>());
+        bytes.extend_from_slice(header.as_bytes());
+        bytes.extend_from_slice(info.as_bytes());
+        self.add_item(FwCfgItem {
+            name: "etc/hardware-info".to_owned(),
+            content: FwCfgContent::Bytes(bytes),
+        })
     }
 
     pub fn add_kernel_data(&mut self, p: &Path) -> Result<()> {
