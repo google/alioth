@@ -25,7 +25,7 @@ pub const VFIO_TYPE: u8 = b';';
 pub const IOMMUFD_TYPE: u8 = b';';
 
 #[repr(C)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default, KnownLayout, Immutable, FromBytes, IntoBytes)]
 pub struct VfioInfoCapHeader {
     pub id: u16,
     pub version: u16,
@@ -91,10 +91,34 @@ pub struct VfioRegionInfo {
     pub offset: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, KnownLayout, Immutable, FromBytes, IntoBytes)]
+pub struct VfioRegionInfoCaps {
+    pub info: VfioRegionInfo,
+    pub caps: [u64],
+}
+
 consts! {
     pub struct VfioRegionInfoCap(u16) {
+        SPARSE_MMAP = 1;
+        TYPE = 2;
         MSIX_MAPPABLE = 3;
     }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, KnownLayout, Immutable, FromBytes, IntoBytes)]
+pub struct VfioRegionSparseMmapArea {
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, KnownLayout, Immutable, FromBytes, IntoBytes)]
+pub struct VfioRegionInfoCapSparseMmap {
+    pub header: VfioInfoCapHeader,
+    pub nr_areas: u32,
+    pub reserved: u32,
 }
 
 bitflags! {
@@ -315,7 +339,7 @@ ioctl_writeread!(
 ioctl_writeread!(
     vfio_device_get_region_info,
     ioctl_io(VFIO_TYPE, 108),
-    VfioRegionInfo
+    VfioRegionInfoCaps
 );
 ioctl_writeread!(
     vfio_device_get_irq_info,

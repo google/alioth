@@ -51,6 +51,8 @@ pub enum Error {
     SetContainerIommu { current: VfioIommu, new: VfioIommu },
     #[snafu(display("vfio-user error"), context(false))]
     VfioUser { source: Box<user::Error> },
+    #[snafu(display("Region {index}: invalid capability chain: {detail}"))]
+    RegionCap { index: u32, detail: &'static str },
     #[snafu(display("Region {index}: invalid sparse mmap area: {detail}"))]
     SparseMmapArea { index: u32, detail: &'static str },
 }
