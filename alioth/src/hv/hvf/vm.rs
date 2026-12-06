@@ -16,7 +16,6 @@ use std::cmp;
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::ptr::null_mut;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -35,8 +34,9 @@ use crate::sys::hvf::{
     HvMemoryFlag, hv_gic_config_create, hv_gic_config_set_distributor_base,
     hv_gic_config_set_msi_interrupt_range, hv_gic_config_set_msi_region_base,
     hv_gic_config_set_redistributor_base, hv_gic_create, hv_gic_get_spi_interrupt_range,
-    hv_gic_send_msi, hv_gic_set_spi, hv_vcpus_exit, hv_vm_create, hv_vm_destroy, hv_vm_map,
-    hv_vm_unmap,
+    hv_gic_send_msi, hv_gic_set_spi, hv_vcpus_exit, hv_vm_config_create,
+    hv_vm_config_get_max_ipa_size, hv_vm_config_set_ipa_size, hv_vm_create, hv_vm_destroy,
+    hv_vm_map, hv_vm_unmap,
 };
 
 #[derive(Debug)]
@@ -202,17 +202,37 @@ pub enum VcpuEvent {
     Interrupt,
 }
 
+const PARANGE_BITS: [u8; 6] = [48, 44, 42, 40, 36, 32];
+
+pub(crate) fn clamp_parange_bits(max_ipa_bits: u32) -> u8 {
+    PARANGE_BITS
+        .into_iter()
+        .find(|&bits| (bits as u32) <= max_ipa_bits)
+        .unwrap_or(32)
+}
+
 #[derive(Debug)]
 pub struct HvfVm {
+    ipa_bits: u8,
     gic_config: Mutex<(OsObject, bool)>,
     pub vcpus: Arc<Mutex<HashMap<MpidrEl1, Arc<VcpuHandle>>>>,
 }
 
 impl HvfVm {
     pub fn new() -> Result<Self> {
-        let ret = unsafe { hv_vm_create(null_mut()) };
+        let mut max_ipa_bits = 0u32;
+        let ret = unsafe { hv_vm_config_get_max_ipa_size(&mut max_ipa_bits) };
+        check_ret(ret).context(error::CreateVm)?;
+        let ipa_bits = clamp_parange_bits(max_ipa_bits);
+        let config = OsObject {
+            addr: unsafe { hv_vm_config_create() } as usize,
+        };
+        let ret = unsafe { hv_vm_config_set_ipa_size(config.addr as *mut _, ipa_bits as u32) };
+        check_ret(ret).context(error::CreateVm)?;
+        let ret = unsafe { hv_vm_create(config.addr as *mut _) };
         check_ret(ret).context(error::CreateVm)?;
         Ok(HvfVm {
+            ipa_bits,
             gic_config: Mutex::new((OsObject { addr: 0 }, false)),
             vcpus: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -237,6 +257,10 @@ impl Vm for HvfVm {
     type MsiSender = HvfMsiSender;
     type NotifierRegistry = HvfNotifierRegistry;
     type Vcpu = HvfVcpu;
+
+    fn ipa_bits(&self) -> u8 {
+        self.ipa_bits
+    }
 
     fn create_notifier_registry(&self) -> Result<Self::NotifierRegistry> {
         // Hypervisor.framework has no KVM_IOEVENTFD equivalent.
@@ -373,3 +397,7 @@ impl Vm for HvfVm {
         Err(ErrorKind::Unsupported.into()).context(error::CreateDevice)
     }
 }
+
+#[cfg(test)]
+#[path = "vm_test.rs"]
+mod tests;

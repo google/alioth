@@ -396,6 +396,9 @@ pub trait Vm: Debug + Send + Sync + 'static {
     fn tdx_finalize_vm(&self) -> Result<()>;
 
     #[cfg(target_arch = "aarch64")]
+    fn ipa_bits(&self) -> u8;
+
+    #[cfg(target_arch = "aarch64")]
     type GicV2: GicV2;
     #[cfg(target_arch = "aarch64")]
     fn create_gic_v2(&self, distributor_base: u64, cpu_interface_base: u64) -> Result<Self::GicV2>;
