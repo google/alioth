@@ -21,7 +21,6 @@ use crate::mem::emulated::Mmio;
 pub mod clock;
 pub mod cmos;
 pub mod console;
-#[cfg(target_arch = "x86_64")]
 #[path = "fw_cfg/fw_cfg.rs"]
 pub mod fw_cfg;
 pub mod fw_dbg;
