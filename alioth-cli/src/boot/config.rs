@@ -17,7 +17,6 @@ use std::path::Path;
 
 use alioth::board::BoardSpec;
 use alioth::device::console::ConsoleSpec;
-#[cfg(target_arch = "x86_64")]
 use alioth::device::fw_cfg::FwCfgItemSpec;
 use alioth::loader::PayloadSpec;
 #[cfg(target_os = "linux")]
@@ -108,7 +107,6 @@ pub struct VmSpec {
     pub balloon: Option<BalloonSpec>,
     pub pvpanic: bool,
 
-    #[cfg(target_arch = "x86_64")]
     pub fw_cfg: Vec<FwCfgItemSpec>,
 
     #[cfg(target_os = "linux")]

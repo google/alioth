@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use alioth::board::{BoardSpec, CpuSpec, CpuTopology, PlatformSpec};
-#[cfg(target_arch = "x86_64")]
 use alioth::device::fw_cfg::{FwCfgContentSpec, FwCfgItemSpec};
 use alioth::device::net::MacAddr;
 use alioth::loader::{Executable, PayloadSpec};
@@ -57,7 +56,6 @@ fn test_parse_args() {
         pvpanic: true,
         #[cfg(target_arch = "aarch64")]
         platform: Some("acpi=true".into()),
-        #[cfg(target_arch = "x86_64")]
         fw_cfg: vec![
             "name=item1,file=file1".into(),
             "name=item2,string=string2".into(),
@@ -188,7 +186,6 @@ fn test_parse_args() {
             free_page_reporting: true,
         }),
         pvpanic: true,
-        #[cfg(target_arch = "x86_64")]
         fw_cfg: vec![
             FwCfgItemSpec {
                 name: "item1".into(),

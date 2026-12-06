@@ -17,18 +17,20 @@ use std::mem::{offset_of, size_of, size_of_val};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
+use snafu::ResultExt;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, transmute};
 
 use crate::arch::layout::{
-    ACPI_LIMIT, ACPI_START, DEVICE_TREE_LIMIT, DEVICE_TREE_START, GIC_DIST_START, GIC_MSI_START,
-    GIC_V2_CPU_INTERFACE_START, GIC_V3_REDIST_START, IO_END, IO_START, KERNEL_IMAGE_START,
-    MEM_64_START, PCIE_CONFIG_START, PCIE_MMIO_32_NON_PREFETCHABLE_END,
-    PCIE_MMIO_32_NON_PREFETCHABLE_START, PCIE_MMIO_32_PREFETCHABLE_END,
-    PCIE_MMIO_32_PREFETCHABLE_START, PL011_START, PL031_START, RAM_32_SIZE, RAM_32_START,
-    UEFI_LIMIT, UEFI_START,
+    ACPI_LIMIT, ACPI_START, DEVICE_TREE_LIMIT, DEVICE_TREE_START, FW_CFG_SIZE, FW_CFG_START,
+    GIC_DIST_START, GIC_MSI_START, GIC_V2_CPU_INTERFACE_START, GIC_V3_REDIST_START, IO_END,
+    IO_START, KERNEL_IMAGE_START, MEM_64_START, PCIE_CONFIG_END, PCIE_CONFIG_START,
+    PCIE_MMIO_32_NON_PREFETCHABLE_END, PCIE_MMIO_32_NON_PREFETCHABLE_START,
+    PCIE_MMIO_32_PREFETCHABLE_END, PCIE_MMIO_32_PREFETCHABLE_START, PL011_START, PL031_START,
+    RAM_32_SIZE, RAM_32_START, UEFI_LIMIT, UEFI_START,
 };
 use crate::arch::reg::MpidrEl1;
-use crate::board::{self, Board, BoardSpec, CpuTopology, Result, default_acpi_header};
+use crate::board::{self, Board, BoardSpec, CpuTopology, Result, default_acpi_header, error};
+use crate::device::fw_cfg::{FwCfg, HostBridgeFlags};
 use crate::firmware::acpi::AcpiTable;
 use crate::firmware::acpi::bindings::{
     AcpiAccessWidth, AcpiFadtArmBootFlag, AcpiFadtFlag, AcpiGenericAddress, AcpiGtdtFlag,
@@ -154,24 +156,25 @@ where
         let low_mem_size = std::cmp::min(mem_size, RAM_32_SIZE);
         let pages_low = self.create_ram_pages(low_mem_size, c"ram-low")?;
         let acpi_size = KERNEL_IMAGE_START - RAM_32_START;
-        let region_low = if self.spec.platform.acpi && low_mem_size > acpi_size {
-            MemRegion {
-                ranges: vec![MemRange::Ram(pages_low)],
-                entries: vec![
-                    MemRegionEntry {
-                        size: acpi_size,
-                        type_: MemRegionType::Acpi,
-                    },
-                    MemRegionEntry {
-                        size: low_mem_size - acpi_size,
-                        type_: MemRegionType::Ram,
-                    },
-                ],
-                callbacks: Mutex::new(vec![]),
-            }
-        } else {
-            MemRegion::with_ram(pages_low, MemRegionType::Ram)
-        };
+        let region_low =
+            if !self.is_firmware_boot() && self.spec.platform.acpi && low_mem_size > acpi_size {
+                MemRegion {
+                    ranges: vec![MemRange::Ram(pages_low)],
+                    entries: vec![
+                        MemRegionEntry {
+                            size: acpi_size,
+                            type_: MemRegionType::Acpi,
+                        },
+                        MemRegionEntry {
+                            size: low_mem_size - acpi_size,
+                            type_: MemRegionType::Ram,
+                        },
+                    ],
+                    callbacks: Mutex::new(vec![]),
+                }
+            } else {
+                MemRegion::with_ram(pages_low, MemRegionType::Ram)
+            };
         memory.add_region(RAM_32_START, Arc::new(region_low))?;
 
         let high_mem_size = mem_size.saturating_sub(RAM_32_SIZE);
@@ -188,6 +191,11 @@ where
 
     pub fn coco_init(&self) -> Result<()> {
         Ok(())
+    }
+
+    pub(crate) fn add_fw_cfg(&self, fw_cfg: Arc<Mutex<FwCfg>>) {
+        self.mmio_devs.write().push((FW_CFG_START, fw_cfg.clone()));
+        *self.fw_cfg.lock() = Some(fw_cfg);
     }
 
     pub fn arch_init(&self) -> Result<()> {
@@ -776,41 +784,47 @@ where
         let Some(payload) = payload.as_ref() else {
             return;
         };
-        if !matches!(payload.executable, Some(Executable::Linux(_))) {
-            return;
-        }
         let mut node = Node::default();
-        if let Some(cmdline) = &payload.cmdline {
-            let cmdline = cmdline.to_string();
-            node.props.insert("bootargs", PropVal::String(cmdline));
-        }
-        if let Some(initramfs_range) = &init_state.initramfs {
-            node.props
-                .insert("linux,initrd-start", PropVal::U64(initramfs_range.start));
-            node.props
-                .insert("linux,initrd-end", PropVal::U64(initramfs_range.end));
-        }
-        if let Some(mmap_size) = uefi_mmap_size {
-            let mmap_start = UEFI_START + size_of::<StaticUefiTables>() as u64;
-            node.props
-                .insert("linux,uefi-system-table", PropVal::U64(UEFI_START));
-            node.props
-                .insert("linux,uefi-mmap-start", PropVal::U64(mmap_start));
-            node.props
-                .insert("linux,uefi-mmap-size", PropVal::U32(mmap_size as u32));
-            node.props.insert(
-                "linux,uefi-mmap-desc-size",
-                PropVal::U32(size_of::<EfiMemoryDesc>() as u32),
-            );
-            node.props.insert(
-                "linux,uefi-mmap-desc-ver",
-                PropVal::U32(EFI_MEMORY_DESCRIPTOR_VERSION),
-            );
-        } else {
+        if payload.firmware.is_some() {
             node.props.insert(
                 "stdout-path",
                 PropVal::String(format!("/pl011@{PL011_START:x}")),
             );
+        } else if matches!(payload.executable, Some(Executable::Linux(_))) {
+            if let Some(cmdline) = &payload.cmdline {
+                let cmdline = cmdline.to_string();
+                node.props.insert("bootargs", PropVal::String(cmdline));
+            }
+            if let Some(initramfs_range) = &init_state.initramfs {
+                node.props
+                    .insert("linux,initrd-start", PropVal::U64(initramfs_range.start));
+                node.props
+                    .insert("linux,initrd-end", PropVal::U64(initramfs_range.end));
+            }
+            if let Some(mmap_size) = uefi_mmap_size {
+                let mmap_start = UEFI_START + size_of::<StaticUefiTables>() as u64;
+                node.props
+                    .insert("linux,uefi-system-table", PropVal::U64(UEFI_START));
+                node.props
+                    .insert("linux,uefi-mmap-start", PropVal::U64(mmap_start));
+                node.props
+                    .insert("linux,uefi-mmap-size", PropVal::U32(mmap_size as u32));
+                node.props.insert(
+                    "linux,uefi-mmap-desc-size",
+                    PropVal::U32(size_of::<EfiMemoryDesc>() as u32),
+                );
+                node.props.insert(
+                    "linux,uefi-mmap-desc-ver",
+                    PropVal::U32(EFI_MEMORY_DESCRIPTOR_VERSION),
+                );
+            } else {
+                node.props.insert(
+                    "stdout-path",
+                    PropVal::String(format!("/pl011@{PL011_START:x}")),
+                );
+            }
+        } else {
+            return;
         }
         root.nodes.push(("chosen".to_owned(), node));
     }
@@ -1093,7 +1107,10 @@ where
             props: HashMap::from([
                 ("compatible", PropVal::Str("pci-host-ecam-generic")),
                 ("device_type", PropVal::Str("pci")),
-                ("reg", PropVal::U64List(vec![PCIE_CONFIG_START, 256 << 20])),
+                (
+                    "reg",
+                    PropVal::U64List(vec![PCIE_CONFIG_START, PCIE_CONFIG_END - PCIE_CONFIG_START]),
+                ),
                 ("bus-range", PropVal::U32List(vec![0, max_bus as u32])),
                 ("#address-cells", PropVal::U32(3)),
                 ("#size-cells", PropVal::U32(2)),
@@ -1152,6 +1169,19 @@ where
         Ok(())
     }
 
+    // Documentation/devicetree/bindings/firmware/qemu,fw-cfg-mmio.yaml
+    fn create_fw_cfg_node(&self, root: &mut Node) {
+        let node = Node {
+            props: HashMap::from([
+                ("compatible", PropVal::Str("qemu,fw-cfg-mmio")),
+                ("reg", PropVal::U64List(vec![FW_CFG_START, FW_CFG_SIZE])),
+                ("dma-coherent", PropVal::Empty),
+            ]),
+            nodes: Vec::new(),
+        };
+        root.nodes.push((format!("fw-cfg@{FW_CFG_START:x}"), node));
+    }
+
     pub fn create_firmware_data(&self, init_state: &InitState) -> Result<()> {
         let ram = self.memory.ram_bus();
         let mut device_tree = DeviceTree::new();
@@ -1159,7 +1189,8 @@ where
         root.props.insert("#address-cells", PropVal::U32(2));
         root.props.insert("#size-cells", PropVal::U32(2));
 
-        if self.spec.platform.acpi {
+        let is_firmware_boot = self.is_firmware_boot();
+        if !is_firmware_boot && self.spec.platform.acpi {
             let mut acpi_table = self.create_acpi()?;
             let rsdp_size = size_of::<AcpiTableRsdp>();
             let tables_len = acpi_table.tables().len();
@@ -1198,6 +1229,30 @@ where
             self.create_clock_node(root);
             self.create_timer_node(root);
             self.create_psci_node(root);
+            if self.fw_cfg.lock().is_some() {
+                self.create_fw_cfg_node(root);
+            }
+        }
+
+        if let Some(fw_cfg) = &*self.fw_cfg.lock() {
+            let mut dev = fw_cfg.lock();
+            if is_firmware_boot && self.spec.platform.acpi {
+                dev.add_acpi(self.create_acpi()?).context(error::FwCfg)?;
+            }
+            if self.arch.msi.is_some()
+                && let Some(max_bus) = self.pci_bus.segment.max_bus()
+            {
+                let host_bridge = self.host_bridge_info(
+                    HostBridgeFlags::DMA_ABOVE_4G,
+                    max_bus,
+                    0,
+                    IO_END - IO_START,
+                )?;
+                dev.add_host_bridge_info(&host_bridge)
+                    .context(error::FwCfg)?;
+            }
+            dev.add_ram_size(self.spec.mem.size);
+            dev.add_cpu_count(self.spec.cpu.count);
         }
 
         log::debug!("device tree: {device_tree:#x?}");
