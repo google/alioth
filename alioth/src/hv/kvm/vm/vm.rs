@@ -457,10 +457,10 @@ impl KvmVm {
     pub fn new(kvm: &Kvm, spec: &VmSpec) -> Result<Self> {
         let vcpu_mmap_size =
             unsafe { kvm_get_vcpu_mmap_size(&kvm.fd) }.context(error::CreateVm)? as usize;
-        let kvm_vm_type = Self::determine_vm_type(spec);
+        let kvm_vm_type = Self::vm_type(kvm, spec);
         let vm_fd = unsafe { kvm_create_vm(&kvm.fd, kvm_vm_type) }.context(error::CreateVm)?;
         let fd = unsafe { OwnedFd::from_raw_fd(vm_fd) };
-        let arch = VmArch::new(kvm, spec)?;
+        let arch = VmArch::new(kvm, spec, kvm_vm_type)?;
         let memfd = Self::create_guest_memfd(spec, &fd)?;
         let kvm_vm = KvmVm {
             vm: Arc::new(VmInner {
@@ -697,6 +697,11 @@ impl Vm for KvmVm {
     #[cfg(target_arch = "x86_64")]
     fn tdx_finalize_vm(&self) -> Result<()> {
         KvmVm::tdx_finalize_vm(self)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn ipa_bits(&self) -> u8 {
+        self.vm.arch.ipa_bits
     }
 
     #[cfg(target_arch = "aarch64")]

@@ -92,7 +92,10 @@ bitflags! {
 #[link(name = "Hypervisor", kind = "framework")]
 unsafe extern "C" {
     pub fn os_release(object: *mut c_void);
-    pub fn hv_vm_create(config: *mut i32) -> i32;
+    pub fn hv_vm_create(config: *mut c_void) -> i32;
+    pub fn hv_vm_config_create() -> *mut c_void;
+    pub fn hv_vm_config_get_max_ipa_size(ipa_bit_length: &mut u32) -> i32;
+    pub fn hv_vm_config_set_ipa_size(config: *mut c_void, ipa_bit_length: u32) -> i32;
     pub fn hv_vm_destroy() -> i32;
     pub fn hv_vcpu_create(vcpu: &mut u64, exit: &mut *mut HvVcpuExit, config: *mut c_void) -> i32;
     pub fn hv_vcpu_destroy(vcpu: u64) -> i32;

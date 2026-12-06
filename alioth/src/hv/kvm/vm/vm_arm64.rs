@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::num::NonZero;
 use std::os::fd::OwnedFd;
 
 use crate::hv::kvm::Result;
@@ -19,8 +20,8 @@ use crate::hv::kvm::device::KvmDevice;
 use crate::hv::kvm::vm::KvmVm;
 use crate::hv::{GicV2, GicV2m, GicV3, Its, Kvm, VmSpec};
 use crate::sys::kvm::{
-    KvmDevArmVgicCtrl, KvmDevArmVgicGrp, KvmDevType, KvmVgicAddrType, KvmVgicV3RedistRegion,
-    KvmVmType,
+    KvmCap, KvmDevArmVgicCtrl, KvmDevArmVgicGrp, KvmDevType, KvmVgicAddrType,
+    KvmVgicV3RedistRegion, KvmVmType,
 };
 
 pub fn translate_msi_addr(addr_lo: u32, addr_hi: u32) -> (u32, u32) {
@@ -175,18 +176,48 @@ impl Its for KvmIts {
     }
 }
 
+const DEFAULT_IPA_BITS: u8 = 40;
+const MIN_IPA_BITS: i32 = 32;
+const MAX_IPA_BITS: u8 = 48;
+
+pub(crate) fn ipa_vm_type(max_ipa_bits: Option<i32>) -> (KvmVmType, u8) {
+    match max_ipa_bits {
+        Some(bits) if bits >= MIN_IPA_BITS => {
+            let ipa_bits = u8::try_from(bits).unwrap_or(MAX_IPA_BITS).min(MAX_IPA_BITS);
+            (KvmVmType(ipa_bits as u64), ipa_bits)
+        }
+        _ => (KvmVmType(0), DEFAULT_IPA_BITS),
+    }
+}
+
 #[derive(Debug)]
-pub struct VmArch;
+pub struct VmArch {
+    pub ipa_bits: u8,
+}
 
 impl VmArch {
-    pub fn new(_kvm: &Kvm, _spec: &VmSpec) -> Result<Self> {
-        Ok(VmArch)
+    pub fn new(_kvm: &Kvm, _spec: &VmSpec, vm_type: KvmVmType) -> Result<Self> {
+        let ipa_bits = if vm_type.0 != 0 {
+            vm_type.0 as u8
+        } else {
+            DEFAULT_IPA_BITS
+        };
+        Ok(VmArch { ipa_bits })
     }
 }
 
 impl KvmVm {
-    pub fn determine_vm_type(_spec: &VmSpec) -> KvmVmType {
-        KvmVmType(0)
+    pub fn vm_type(kvm: &Kvm, _spec: &VmSpec) -> KvmVmType {
+        let cap = kvm
+            .check_extension(KvmCap::ARM_VM_IPA_SIZE)
+            .ok()
+            .map(NonZero::get);
+        let (vm_type, ipa_bits) = ipa_vm_type(cap);
+        log::debug!(
+            "KVM ARM IPA width: {ipa_bits} bits (vm_type={:#x})",
+            vm_type.0
+        );
+        vm_type
     }
 
     pub fn create_guest_memfd(_spec: &VmSpec, _fd: &OwnedFd) -> Result<Option<OwnedFd>> {
@@ -197,3 +228,7 @@ impl KvmVm {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "vm_arm64_test.rs"]
+mod tests;

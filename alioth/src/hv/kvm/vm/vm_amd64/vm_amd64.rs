@@ -48,7 +48,7 @@ pub struct VmArch {
 }
 
 impl VmArch {
-    pub fn new(kvm: &Kvm, spec: &VmSpec) -> Result<Self> {
+    pub fn new(kvm: &Kvm, spec: &VmSpec, _vm_type: KvmVmType) -> Result<Self> {
         let Some(coco) = &spec.coco else {
             return Ok(VmArch::default());
         };
@@ -65,6 +65,10 @@ impl VmArch {
 }
 
 impl KvmVm {
+    pub fn vm_type(_kvm: &Kvm, spec: &VmSpec) -> KvmVmType {
+        Self::determine_vm_type(spec)
+    }
+
     pub fn determine_vm_type(spec: &VmSpec) -> KvmVmType {
         let Some(coco) = &spec.coco else {
             return KvmVmType::DEFAULT;

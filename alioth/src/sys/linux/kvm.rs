@@ -40,7 +40,8 @@ consts! {
     }
 }
 #[cfg(target_arch = "aarch64")]
-pub struct KvmVmType(#[allow(dead_code)] pub u64);
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct KvmVmType(pub u64);
 
 pub const KVM_MAX_CPUID_ENTRIES: usize = 256;
 
@@ -525,6 +526,7 @@ consts! {
         SPLIT_IRQCHIP = 121;
         X2APIC_API = 129;
         NESTED_STATE = 157;
+        ARM_VM_IPA_SIZE = 165;
         EXIT_HYPERCALL = 201;
         // GUEST_MEMFD = 234;
         // VM_TYPES = 235;
