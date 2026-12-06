@@ -22,14 +22,13 @@ use std::thread;
 use std::time::Duration;
 
 use flume::{Receiver, Sender};
-#[cfg(target_os = "linux")]
 use parking_lot::Mutex;
 use snafu::{ResultExt, Snafu};
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::layout::{PL011_START, PL031_START};
 #[cfg(target_arch = "x86_64")]
-use crate::arch::layout::{PORT_CMOS_REG, PORT_COM1, PORT_FW_CFG_SELECTOR, PORT_FWDBG};
+use crate::arch::layout::{PORT_CMOS_REG, PORT_COM1, PORT_FWDBG};
 use crate::board::{Board, BoardSpec};
 use crate::cpu::{Context, State, VcpuHandle, stop_vcpus, vcpu_thread};
 use crate::device::MmioDev;
@@ -37,7 +36,6 @@ use crate::device::clock::SystemClock;
 #[cfg(target_arch = "x86_64")]
 use crate::device::cmos::Cmos;
 use crate::device::console::{ConsoleSpec, LogConsole, PtyConsole, StdioConsole};
-#[cfg(target_arch = "x86_64")]
 use crate::device::fw_cfg::{FwCfg, FwCfgItemSpec};
 #[cfg(target_arch = "x86_64")]
 use crate::device::fw_dbg::FwDbg;
@@ -262,7 +260,6 @@ where
         self.add_pci_dev(None, pci_dev)
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub fn add_fw_cfg(
         &self,
         specs: impl Iterator<Item = FwCfgItemSpec>,
@@ -274,9 +271,7 @@ where
         let fw_cfg = Arc::new(Mutex::new(
             FwCfg::new(self.ctx.board.memory.ram_bus(), items).context(error::FwCfg)?,
         ));
-        let mut io_devs = self.ctx.board.io_devs.write();
-        io_devs.push((PORT_FW_CFG_SELECTOR, fw_cfg.clone()));
-        *self.ctx.board.fw_cfg.lock() = Some(fw_cfg.clone());
+        self.ctx.board.add_fw_cfg(fw_cfg.clone());
         Ok(fw_cfg)
     }
 

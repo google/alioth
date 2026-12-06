@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 use alioth::board::PlatformSpec;
 use alioth::board::{BoardSpec, CpuSpec};
 use alioth::device::console::ConsoleSpec;
-#[cfg(target_arch = "x86_64")]
 use alioth::device::fw_cfg::FwCfgItemSpec;
 use alioth::errors::{DebugTrace, trace_error};
 #[cfg(target_os = "macos")]
@@ -130,7 +129,6 @@ pub struct BootArgs {
     ))]
     platform: Option<Box<str>>,
 
-    #[cfg(target_arch = "x86_64")]
     #[arg(long, help(
         help_text::<FwCfgItemSpec>("Add an extra item to the fw_cfg device.")
     ), value_name = "ITEM")]
@@ -315,7 +313,6 @@ fn parse_args(mut args: BootArgs, objects: HashMap<&str, &str>) -> Result<VmSpec
         ..Default::default()
     };
 
-    #[cfg(target_arch = "x86_64")]
     for arg in args.fw_cfg {
         let param = serde_aco::from_args(&arg, &objects).context(error::ParseArg { arg })?;
         spec.fw_cfg.push(param);
@@ -405,10 +402,9 @@ fn create<H: Hypervisor>(hypervisor: &H, spec: VmSpec) -> Result<Machine<H>, ali
         vm.add_fw_dbg()?;
     }
 
-    #[cfg(target_arch = "x86_64")]
     if spec.payload.firmware.is_some() || !spec.fw_cfg.is_empty() {
         vm.add_fw_cfg(spec.fw_cfg.into_iter())?;
-    };
+    }
 
     if let Some(entropy_spec) = spec.entropy {
         vm.add_virtio_dev("virtio-entropy", entropy_spec)?;

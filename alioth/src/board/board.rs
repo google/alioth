@@ -29,7 +29,7 @@ use libc::{MAP_PRIVATE, MAP_SHARED};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_aco::Help;
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 use zerocopy::{IntoBytes, transmute};
 
 use crate::align_up;
@@ -38,20 +38,19 @@ use crate::arch::cpuid::CpuidIn;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::layout::PORT_PCI_ADDRESS;
 use crate::arch::layout::{
-    MEM_64_START, PCIE_CONFIG_START, PCIE_MMIO_32_NON_PREFETCHABLE_END,
+    MEM_64_START, PCIE_CONFIG_END, PCIE_CONFIG_START, PCIE_MMIO_32_NON_PREFETCHABLE_END,
     PCIE_MMIO_32_NON_PREFETCHABLE_START, PCIE_MMIO_32_PREFETCHABLE_END,
     PCIE_MMIO_32_PREFETCHABLE_START, RAM_32_SIZE,
 };
 use crate::device::MmioDev;
-#[cfg(target_arch = "x86_64")]
-use crate::device::fw_cfg::FwCfg;
+use crate::device::fw_cfg::{FwCfg, HostBridgeFlags, HostBridgeInfo};
 use crate::errors::{DebugTrace, trace_error};
 use crate::firmware::acpi::bindings::{
     AcpiMcfgAllocation, AcpiSignature, AcpiTableHeader, AcpiTableMcfg1, AcpiTableRsdp,
     MCFG_REVISION, RSDP_REVISION, SIG_RSDP,
 };
 use crate::hv::{CocoSpec, Hypervisor, MemMapOption, Vm, VmSpec};
-use crate::loader::PayloadSpec;
+use crate::loader::{Executable, PayloadSpec};
 use crate::mem::mapped::ArcMemPages;
 use crate::mem::{self, LayoutChanged, MemBackend, MemRegion, MemRegionType, MemSpec, Memory};
 use crate::pci::bus::PciBus;
@@ -334,7 +333,6 @@ where
     pub mmio_devs: RwLock<Vec<(u64, Arc<dyn MmioDev>)>>,
     pub pci_bus: PciBus,
     pcie_mmio_64: Mutex<Option<PcieMmio64>>,
-    #[cfg(target_arch = "x86_64")]
     pub fw_cfg: Mutex<Option<Arc<Mutex<FwCfg>>>>,
 }
 
@@ -366,7 +364,6 @@ where
             mmio_devs: RwLock::new(Vec::new()),
             pci_bus: PciBus::new(),
             pcie_mmio_64: Mutex::new(None),
-            #[cfg(target_arch = "x86_64")]
             fw_cfg: Mutex::new(None),
         };
 
@@ -384,6 +381,60 @@ where
             compute_pcie_mmio_64_ranges(self.spec.ram_end(), self.effective_phys_bits(), 0)?;
         *guard = Some(ranges);
         Ok(ranges)
+    }
+
+    pub(crate) fn host_bridge_info(
+        &self,
+        flags: HostBridgeFlags,
+        bus_nr_last: u8,
+        io_start: u64,
+        io_size: u64,
+    ) -> Result<HostBridgeInfo> {
+        let mmio64 = self.pcie_mmio_64_ranges()?;
+        Ok(HostBridgeInfo {
+            version: 0,
+            attributes: 0,
+            flags,
+            bus_nr_start: 0,
+            bus_nr_last,
+            padding: [0; 2],
+            io_start,
+            io_size,
+            mem_start: PCIE_MMIO_32_NON_PREFETCHABLE_START,
+            mem_size: PCIE_MMIO_32_NON_PREFETCHABLE_END - PCIE_MMIO_32_NON_PREFETCHABLE_START,
+            pmem_start: PCIE_MMIO_32_PREFETCHABLE_START,
+            pmem_size: PCIE_MMIO_32_PREFETCHABLE_END - PCIE_MMIO_32_PREFETCHABLE_START,
+            mem_above_4g_start: mmio64.non_pref.0,
+            mem_above_4g_size: mmio64.non_pref.1 - mmio64.non_pref.0,
+            pmem_above_4g_start: mmio64.pref.0,
+            pmem_above_4g_size: mmio64.pref.1 - mmio64.pref.0,
+            pcie_config_start: PCIE_CONFIG_START,
+            pcie_config_size: PCIE_CONFIG_END - PCIE_CONFIG_START,
+        })
+    }
+
+    pub(crate) fn is_firmware_boot(&self) -> bool {
+        self.payload
+            .read()
+            .as_ref()
+            .is_some_and(|p| p.firmware.is_some())
+    }
+
+    pub(crate) fn setup_fw_cfg(&self, payload: &PayloadSpec) -> Result<()> {
+        let Some(dev) = &*self.fw_cfg.lock() else {
+            return Ok(());
+        };
+        let mut dev = dev.lock();
+        if let Some(Executable::Linux(image)) = &payload.executable {
+            dev.add_kernel_data(image).context(error::FwCfg)?;
+        }
+        if let Some(cmdline) = &payload.cmdline {
+            dev.add_kernel_cmdline(cmdline).context(error::FwCfg)?;
+        }
+        if let Some(initramfs) = &payload.initramfs {
+            dev.add_initramfs_data(initramfs).context(error::FwCfg)?;
+        }
+        Ok(())
     }
 
     fn add_pci_devs(&self) -> Result<()> {

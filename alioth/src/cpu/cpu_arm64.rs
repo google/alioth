@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::cpu::{Result, VcpuHandle, VcpuThread};
 use crate::hv::{Vcpu, Vm};
-use crate::loader::{InitState, PayloadSpec};
+use crate::loader::{InitState, PayloadSpec, firmware};
 
 impl<V: Vm> VcpuThread<V> {
     pub(crate) fn init_vcpu(&mut self) -> Result<()> {
@@ -37,8 +37,10 @@ impl<V: Vm> VcpuThread<V> {
         Ok(())
     }
 
-    pub(crate) fn setup_firmware(&self, _: &Path, _: &PayloadSpec) -> Result<InitState> {
-        unimplemented!()
+    pub(crate) fn setup_firmware(&self, fw: &Path, payload: &PayloadSpec) -> Result<InitState> {
+        let (init_state, _rom) = firmware::load(&self.ctx.board.memory, fw)?;
+        self.ctx.board.setup_fw_cfg(payload)?;
+        Ok(init_state)
     }
 
     pub(crate) fn reset_vcpu(&mut self) -> Result<()> {
