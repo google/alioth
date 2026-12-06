@@ -23,12 +23,12 @@ use parking_lot::Mutex;
 use rstest::rstest;
 use tempfile::TempDir;
 
-use crate::arch::layout::{PORT_FW_CFG_DMA_HI, PORT_FW_CFG_DMA_LO, PORT_FW_CFG_SELECTOR};
+use crate::device::fw_cfg::arch::tests as arch_tests;
 use crate::device::fw_cfg::{
-    FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FW_CFG_SIGNATURE, FwCfg, FwCfgContent, FwCfgDmaAccess,
-    FwCfgItem, HardwareInfoHeader, HardwareInfoType, HostBridgeFlags, HostBridgeInfo,
+    FW_CFG_FILE_DIR, FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FW_CFG_SIGNATURE, FwCfg, FwCfgContent,
+    FwCfgDmaAccess, FwCfgItem, HardwareInfoHeader, HardwareInfoType, HostBridgeFlags,
+    HostBridgeInfo,
 };
-use crate::mem::emulated::Mmio;
 use crate::mem::mapped::{ArcMemPages, RamBus};
 
 fn create_file_with_content(content: &str) -> io::Result<File> {
@@ -137,7 +137,7 @@ fn test_fw_cfg_content_access_advances_offset_and_eof() {
     assert_eq!(access.read(&mut eof).unwrap(), 0);
 }
 
-fn create_test_ram_bus() -> Arc<RamBus> {
+pub(super) fn create_test_ram_bus() -> Arc<RamBus> {
     const PAGE_SIZE: usize = 0x1000;
     let bus = Arc::new(RamBus::new());
     let prot = PROT_READ | PROT_WRITE;
@@ -150,14 +150,7 @@ fn create_test_ram_bus() -> Arc<RamBus> {
 
 fn run_dma(dev: &Mutex<FwCfg>, bus: &RamBus, dma_gpa: u64, access: &FwCfgDmaAccess) -> u32 {
     bus.write_t(dma_gpa, access).unwrap();
-    let dma_hi_off = (PORT_FW_CFG_DMA_HI - PORT_FW_CFG_SELECTOR) as u64;
-    let dma_lo_off = (PORT_FW_CFG_DMA_LO - PORT_FW_CFG_SELECTOR) as u64;
-    let hi = (dma_gpa >> 32) as u32;
-    let lo = (dma_gpa & 0xffff_ffff) as u32;
-    if hi != 0 {
-        dev.write(dma_hi_off, 4, hi.to_be() as u64).unwrap();
-    }
-    dev.write(dma_lo_off, 4, lo.to_be() as u64).unwrap();
+    arch_tests::trigger_dma(dev, dma_gpa);
     let resp: FwCfgDmaAccess = bus.read_t(dma_gpa).unwrap();
     resp.control.into()
 }
@@ -175,7 +168,7 @@ fn test_fw_cfg_dma_read_zero_fills_past_eof() {
 
     // Unset known item (empty slice): destination buffer must be zero-filled.
     bus.write_t(buf_gpa, &0xdead_beef_u32).unwrap();
-    dev.write(0, 2, FW_CFG_INITRD_SIZE as u64).unwrap();
+    arch_tests::select_item(&dev, FW_CFG_INITRD_SIZE);
     let access = FwCfgDmaAccess {
         control: (1u32 << 1).into(), // READ
         length: 4u32.into(),
@@ -186,7 +179,7 @@ fn test_fw_cfg_dma_read_zero_fills_past_eof() {
 
     // Partial read past EOF: copies item bytes and zero-fills remainder.
     bus.write_t(buf_gpa, &[0xaa_u8; 6]).unwrap();
-    dev.write(0, 2, FW_CFG_FILE_FIRST as u64).unwrap();
+    arch_tests::select_item(&dev, FW_CFG_FILE_FIRST);
     let access = FwCfgDmaAccess {
         control: (1u32 << 1).into(), // READ
         length: 6u32.into(),
@@ -207,7 +200,7 @@ fn test_fw_cfg_dma_resets_address_after_transfer() {
     // Perform a >4 GiB DMA transfer (writes both DMA_HI and DMA_LO).
     let high_dma_gpa = 0x2_0000_0000;
     let high_buf_gpa = 0x2_0000_0100;
-    dev.write(0, 2, FW_CFG_SIGNATURE as u64).unwrap();
+    arch_tests::select_item(&dev, FW_CFG_SIGNATURE);
     let high_access = FwCfgDmaAccess {
         control: (1u32 << 1).into(), // READ
         length: 4u32.into(),
@@ -219,7 +212,7 @@ fn test_fw_cfg_dma_resets_address_after_transfer() {
     // Follow with a 32-bit DMA transfer (writes only DMA_LO); upper bits must be 0.
     let low_dma_gpa = 0x1000;
     let low_buf_gpa = 0x1100;
-    dev.write(0, 2, FW_CFG_SIGNATURE as u64).unwrap();
+    arch_tests::select_item(&dev, FW_CFG_SIGNATURE);
     let low_access = FwCfgDmaAccess {
         control: (1u32 << 1).into(), // READ
         length: 4u32.into(),
@@ -241,7 +234,7 @@ fn test_fw_cfg_dma_select() {
     let buf_gpa = 0x1100;
 
     // Advance offset on FW_CFG_FILE_FIRST via SKIP, then re-select via DMA SELECT | READ.
-    dev.write(0, 2, FW_CFG_FILE_FIRST as u64).unwrap();
+    arch_tests::select_item(&dev, FW_CFG_FILE_FIRST);
     let skip_access = FwCfgDmaAccess {
         control: (1u32 << 2).into(), // SKIP
         length: 2u32.into(),
@@ -290,7 +283,7 @@ fn test_fw_cfg_dma_write_unsupported_and_skip_saturates() {
     assert_eq!(run_dma(&dev, &bus, dma_gpa, &write_access), 1);
 
     // Large DMA SKIP saturates data_offset instead of overflowing.
-    dev.write(0, 2, FW_CFG_SIGNATURE as u64).unwrap();
+    arch_tests::select_item(&dev, FW_CFG_SIGNATURE);
     let skip_access = FwCfgDmaAccess {
         control: (1u32 << 2).into(), // SKIP
         length: u32::MAX.into(),
@@ -350,4 +343,50 @@ fn test_fw_cfg_add_host_bridge_info() {
     assert_eq!(read_u64(16 + 72), 0x1_0000_0000);
     assert_eq!(read_u64(16 + 88), 0x1_4000_0000);
     assert_eq!(read_u64(16 + 96), 0x100_0000_0000);
+}
+
+#[test]
+fn test_fw_cfg_add_item_replaces_existing() {
+    let bus = create_test_ram_bus();
+    let mut fw_cfg = FwCfg::new(
+        bus.clone(),
+        vec![FwCfgItem {
+            name: "etc/table-loader".to_owned(),
+            content: FwCfgContent::Slice(b"old"),
+        }],
+    )
+    .unwrap();
+
+    fw_cfg
+        .add_item(FwCfgItem {
+            name: "etc/table-loader".to_owned(),
+            content: FwCfgContent::Slice(b"updated"),
+        })
+        .unwrap();
+
+    let dev = Mutex::new(fw_cfg);
+    let dma_gpa = 0x1000;
+    let buf_gpa = 0x1100;
+
+    let read_dir = FwCfgDmaAccess {
+        control: (((FW_CFG_FILE_DIR as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+        length: 10u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &read_dir), 0);
+    let dir: [u8; 10] = bus.read_t(buf_gpa).unwrap();
+    assert_eq!(u32::from_be_bytes(dir[0..4].try_into().unwrap()), 1);
+    assert_eq!(u32::from_be_bytes(dir[4..8].try_into().unwrap()), 7);
+    assert_eq!(
+        u16::from_be_bytes(dir[8..10].try_into().unwrap()),
+        FW_CFG_FILE_FIRST
+    );
+
+    let read_item = FwCfgDmaAccess {
+        control: (((FW_CFG_FILE_FIRST as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+        length: 7u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &read_item), 0);
+    assert_eq!(bus.read_t::<[u8; 7]>(buf_gpa).unwrap(), *b"updated");
 }

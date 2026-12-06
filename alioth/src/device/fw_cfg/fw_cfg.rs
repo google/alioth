@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(target_arch = "aarch64")]
+#[path = "fw_cfg_arm64.rs"]
+mod aarch64;
 pub mod acpi;
+#[cfg(target_arch = "x86_64")]
+#[path = "fw_cfg_amd64.rs"]
+mod x86_64;
 
 use std::ffi::CString;
 use std::fs::File;
@@ -31,22 +37,17 @@ use serde::{Deserialize, Deserializer};
 use serde_aco::Help;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::arch::layout::{
-    PORT_FW_CFG_DATA, PORT_FW_CFG_DMA_HI, PORT_FW_CFG_DMA_LO, PORT_FW_CFG_SELECTOR,
-};
 use crate::device::{self, MmioDev, Pause};
 use crate::firmware::acpi::AcpiTable;
-#[cfg(target_arch = "x86_64")]
-use crate::loader::linux::bootparams::{
-    BootE820Entry, BootParams, E820_ACPI, E820_PMEM, E820_RAM, E820_RESERVED,
-};
-use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::RamBus;
-use crate::mem::{MemRegionEntry, MemRegionType};
 use crate::utils::endian::{Bu16, Bu32, Bu64, Lu16, Lu32, Lu64};
-use crate::{bitflags, consts, mem};
+use crate::{bitflags, consts};
 
+#[cfg(all(test, target_arch = "aarch64"))]
+use self::aarch64 as arch;
 use self::acpi::create_acpi_loader;
+#[cfg(all(test, target_arch = "x86_64"))]
+use self::x86_64 as arch;
 
 pub const SELECTOR_WR: u16 = 1 << 14;
 
@@ -312,38 +313,14 @@ impl FwCfg {
         self.known_items[FW_CFG_NB_CPUS as usize] = FwCfgContent::Lu16(count.into());
     }
 
-    pub(crate) fn add_e820(&mut self, mem_regions: &[(u64, MemRegionEntry)]) -> Result<()> {
-        let mut bytes = vec![];
-        for (addr, region) in mem_regions.iter() {
-            let type_ = match region.type_ {
-                MemRegionType::Ram => E820_RAM,
-                MemRegionType::Reserved => E820_RESERVED,
-                MemRegionType::Acpi => E820_ACPI,
-                MemRegionType::Pmem => E820_PMEM,
-                MemRegionType::Hidden => continue,
-            };
-            let entry = BootE820Entry {
-                addr: *addr,
-                size: region.size,
-                type_,
-            };
-            bytes.extend_from_slice(entry.as_bytes());
-        }
-        let item = FwCfgItem {
-            name: "etc/e820".to_owned(),
-            content: FwCfgContent::Bytes(bytes),
-        };
-        self.add_item(item)
-    }
-
-    pub(crate) fn add_acpi(&mut self, acpi_table: AcpiTable) -> Result<()> {
+    pub fn add_acpi(&mut self, acpi_table: AcpiTable) -> Result<()> {
         let [table_loader, acpi_rsdp, apci_tables] = create_acpi_loader(acpi_table);
         self.add_item(table_loader)?;
         self.add_item(acpi_rsdp)?;
         self.add_item(apci_tables)
     }
 
-    pub(crate) fn add_host_bridge_info(&mut self, info: &HostBridgeInfo) -> Result<()> {
+    pub fn add_host_bridge_info(&mut self, info: &HostBridgeInfo) -> Result<()> {
         let header = HardwareInfoHeader {
             type_: HardwareInfoType::HOST_BRIDGE,
             size: size_of::<HostBridgeInfo>() as u64,
@@ -356,26 +333,6 @@ impl FwCfg {
             name: "etc/hardware-info".to_owned(),
             content: FwCfgContent::Bytes(bytes),
         })
-    }
-
-    pub fn add_kernel_data(&mut self, p: &Path) -> Result<()> {
-        let file = File::open(p)?;
-        let mut buffer = vec![0u8; size_of::<BootParams>()];
-        file.read_exact_at(&mut buffer, 0)?;
-        let bp = BootParams::mut_from_bytes(&mut buffer).unwrap();
-        if bp.hdr.setup_sects == 0 {
-            bp.hdr.setup_sects = 4;
-        }
-        bp.hdr.type_of_loader = 0xff;
-        let kernel_start = (bp.hdr.setup_sects as usize + 1) * 512;
-        self.known_items[FW_CFG_SETUP_SIZE as usize] =
-            FwCfgContent::Lu32((buffer.len() as u32).into());
-        self.known_items[FW_CFG_SETUP_DATA as usize] = FwCfgContent::Bytes(buffer);
-        self.known_items[FW_CFG_KERNEL_SIZE as usize] =
-            FwCfgContent::Lu32((file.metadata()?.len() as u32 - kernel_start as u32).into());
-        self.known_items[FW_CFG_KERNEL_DATA as usize] =
-            FwCfgContent::File(kernel_start as u64, file);
-        Ok(())
     }
 
     pub fn add_initramfs_data(&mut self, p: &Path) -> Result<()> {
@@ -398,9 +355,22 @@ impl FwCfg {
     }
 
     pub fn add_item(&mut self, item: FwCfgItem) -> Result<()> {
+        let size = item.content.size()?;
+        if let Some(index) = self.items.iter().position(|e| e.name == item.name) {
+            let entry_offset = size_of::<FwCfgFilesHeader>() + index * size_of::<FwCfgFile>();
+            let cfg_file = FwCfgFile {
+                size: size.into(),
+                select: (FW_CFG_FILE_FIRST + index as u16).into(),
+                _reserved: 0,
+                name: create_file_name(&item.name),
+            };
+            let entry_end = entry_offset + size_of::<FwCfgFile>();
+            self.get_file_dir_mut()[entry_offset..entry_end].copy_from_slice(cfg_file.as_bytes());
+            self.items[index] = item;
+            return Ok(());
+        }
         let index = self.items.len();
         let c_name = create_file_name(&item.name);
-        let size = item.content.size()?;
         let cfg_file = FwCfgFile {
             size: size.into(),
             select: (FW_CFG_FILE_FIRST + index as u16).into(),
@@ -519,65 +489,6 @@ impl FwCfg {
             return;
         }
         log::warn!("fw_cfg: write data no op.")
-    }
-}
-
-impl Mmio for Mutex<FwCfg> {
-    fn size(&self) -> u64 {
-        16
-    }
-
-    fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
-        let mut fw_cfg = self.lock();
-        let port = offset as u16 + PORT_FW_CFG_SELECTOR;
-        let ret = match (port, size) {
-            (PORT_FW_CFG_SELECTOR, _) => {
-                log::error!("fw_cfg: selector registeris write-only.");
-                0
-            }
-            (PORT_FW_CFG_DATA, 1) => fw_cfg.read_data() as u64,
-            (PORT_FW_CFG_DMA_HI, 4) => {
-                let addr = fw_cfg.dma_address;
-                let addr_hi = (addr >> 32) as u32;
-                addr_hi.to_be() as u64
-            }
-            (PORT_FW_CFG_DMA_LO, 4) => {
-                let addr = fw_cfg.dma_address;
-                let addr_lo = (addr & 0xffff_ffff) as u32;
-                addr_lo.to_be() as u64
-            }
-            _ => {
-                log::error!("fw_cfg: read unknown port {port:#x} with size {size}.");
-                0
-            }
-        };
-        Ok(ret)
-    }
-
-    fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
-        let mut fw_cfg = self.lock();
-        let port = offset as u16 + PORT_FW_CFG_SELECTOR;
-        match (port, size) {
-            (PORT_FW_CFG_SELECTOR, 2) => {
-                fw_cfg.selector = val as u16;
-                fw_cfg.data_offset = 0;
-            }
-            (PORT_FW_CFG_DATA, 1) => fw_cfg.write_data(val as u8),
-            (PORT_FW_CFG_DMA_HI, 4) => {
-                fw_cfg.dma_address &= 0xffff_ffff;
-                fw_cfg.dma_address |= (u32::from_be(val as u32) as u64) << 32;
-            }
-            (PORT_FW_CFG_DMA_LO, 4) => {
-                fw_cfg.dma_address &= !0xffff_ffff;
-                fw_cfg.dma_address |= u32::from_be(val as u32) as u64;
-                fw_cfg.do_dma();
-            }
-            _ => log::error!(
-                "fw_cfg: write 0x{val:0width$x} to unknown port {port:#x}.",
-                width = 2 * size as usize,
-            ),
-        };
-        Ok(Action::None)
     }
 }
 
