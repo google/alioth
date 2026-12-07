@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+#include <linux/errno.h>
 #include <linux/linkage.h>
 #include <linux/objtool.h>
+#include <asm/alternative.h>
 #include <asm/asm.h>
+#include <asm/cpufeatures.h>
 #include <asm/ibt.h>
 #include <asm/nospec-branch.h>
+#include <asm/segment.h>
 
 .section .noinstr.text, "ax"
 
@@ -14,9 +18,10 @@
  *
  * Caller holds local IRQs disabled and has already `vmptrld`'d the active VMCS.
  * Returns:
- *   0 = guest entered and exited via `.Lvmx_vmexit`
- *   1 = VMfailValid (CF=0, ZF=1; VM_INSTRUCTION_ERROR 0x4400 holds reason)
- *   2 = VMfailInvalid (CF=1)
+ *   0       = guest entered and exited via `.Lvmx_vmexit`
+ *   1       = VMfailValid (CF=0, ZF=1; VM_INSTRUCTION_ERROR 0x4400 holds reason)
+ *   2       = VMfailInvalid (CF=1)
+ *   -EFAULT = fault caught by _ASM_EXTABLE on VMX instruction
  */
 SYM_FUNC_START(airlock_vmx_vmenter)
 	push %rbp
@@ -26,16 +31,18 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	push %r13
 	push %r12
 	push %rbx
-	push %rdi		/* [rsp + 0] = gprs */
+	push %rdi		/* [rsp + 8] = gprs     */
+	push %rsi		/* [rsp + 0] = launched */
 
 	/* HOST_RSP (0x6c14) = %rsp, HOST_RIP (0x6c16) = .Lvmx_vmexit */
 	mov  $0x6c14, %eax
-	vmwrite %rsp, %rax
+1:	vmwrite %rsp, %rax
+	jna  .Lvmx_fail
 	lea  .Lvmx_vmexit(%rip), %rcx
 	mov  $0x6c16, %eax
-	vmwrite %rcx, %rax
+2:	vmwrite %rcx, %rax
+	jna  .Lvmx_fail
 
-	test %esi, %esi
 	mov    0(%rdi), %rax
 	mov    8(%rdi), %rcx
 	mov   16(%rdi), %rdx
@@ -52,23 +59,31 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	mov  120(%rdi), %r15
 	mov   56(%rdi), %rdi
 
+	ALTERNATIVE_2 "", \
+		"verw .Lairlock_vmx_verw_sel(%rip)", X86_FEATURE_CLEAR_CPU_BUF_VM_MMIO, \
+		"verw .Lairlock_vmx_verw_sel(%rip)", X86_FEATURE_CLEAR_CPU_BUF_VM
+
+	cmpl $0, (%rsp)
 	jz   .Ldo_vmlaunch
-	vmresume
+3:	vmresume
 	jmp  .Lvmx_fail
 .Ldo_vmlaunch:
-	vmlaunch
+4:	vmlaunch
 .Lvmx_fail:
 	jc   .Lvmx_fail_invalid
-	mov  $1, %eax
+	mov  $1, %ebx
 	jmp  .Lvmx_out
 .Lvmx_fail_invalid:
-	mov  $2, %eax
+	mov  $2, %ebx
+	jmp  .Lvmx_out
+.Lvmx_fault:
+	mov  $-EFAULT, %ebx
 	jmp  .Lvmx_out
 
 .Lvmx_vmexit:
 	ENDBR
 	push %rdi
-	mov   8(%rsp), %rdi
+	mov  16(%rsp), %rdi
 	mov  %rax,   0(%rdi)
 	mov  %rcx,   8(%rdi)
 	mov  %rdx,  16(%rdi)
@@ -86,22 +101,35 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	pop  %rax
 	mov  %rax,  56(%rdi)
 
-	FILL_RETURN_BUFFER %rax, RSB_CLEAR_LOOPS, X86_FEATURE_RSB_VMEXIT
+	xor  %ebx, %ebx
+.Lvmx_out:
+	FILL_RETURN_BUFFER %rax, RSB_CLEAR_LOOPS, X86_FEATURE_RSB_VMEXIT, X86_FEATURE_RSB_VMEXIT_LITE
 	VALIDATE_UNRET_END
 	CALL_UNTRAIN_RET
 
+	/*
+	 * Zero all guest GPRs (including RAX and callee-saved RBX/RBP/R12..R15;
+	 * EBX temporarily carries the return code until restored) before
+	 * popping host callee-saved registers.
+	 */
 	xor  %eax, %eax
-.Lvmx_out:
 	xor  %ecx, %ecx
 	xor  %edx, %edx
+	xor  %ebp, %ebp
 	xor  %esi, %esi
 	xor  %edi, %edi
 	xor  %r8d, %r8d
 	xor  %r9d, %r9d
 	xor  %r10d, %r10d
 	xor  %r11d, %r11d
+	xor  %r12d, %r12d
+	xor  %r13d, %r13d
+	xor  %r14d, %r14d
+	xor  %r15d, %r15d
 
-	add  $8, %rsp
+	mov  %ebx, %eax
+
+	add  $16, %rsp
 	pop  %rbx
 	pop  %r12
 	pop  %r13
@@ -109,5 +137,16 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	pop  %r15
 	pop  %rbp
 	RET
+
+	_ASM_EXTABLE(1b, .Lvmx_fault)
+	_ASM_EXTABLE(2b, .Lvmx_fault)
+	_ASM_EXTABLE(3b, .Lvmx_fault)
+	_ASM_EXTABLE(4b, .Lvmx_fault)
 SYM_FUNC_END(airlock_vmx_vmenter)
 STACK_FRAME_NON_STANDARD airlock_vmx_vmenter
+
+.pushsection .rodata, "a"
+.align 2
+.Lairlock_vmx_verw_sel:
+	.word __KERNEL_DS
+.popsection

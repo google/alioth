@@ -16,6 +16,7 @@
 #include <linux/cpufeature.h>
 #include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
+#include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/eventfd.h>
 #include <linux/file.h>
@@ -32,6 +33,7 @@
 #include <linux/kmsan-checks.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -53,27 +55,34 @@
 #include <linux/smp.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/syscore_ops.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 
+#include <asm/asm.h>
 #include <asm/cpu.h>
+#include <asm/debugreg.h>
 #include <asm/desc.h>
 #include <asm/fpu/api.h>
 #include <asm/ibt.h>
 #include <asm/msr.h>
 #include <asm/msr-index.h>
+#include <asm/nospec-branch.h>
 #include <asm/pgtable.h>
+#include <asm/processor.h>
 #include <asm/processor-flags.h>
 #include <asm/segment.h>
 #include <asm/set_memory.h>
+#include <asm/spec-ctrl.h>
 #include <asm/special_insns.h>
+#include <asm/svm.h>
 #include <asm/tlbflush.h>
 #include <asm/tsc.h>
 
 #include "airlock_kapi.h"
 
-extern void airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa);
+extern int airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa);
 extern int airlock_vmx_vmenter(u64 *gprs, int launched);
 static u64 airlock_wasm_sleep_begin(void);
 static void airlock_wasm_sleep_end(u64 saved);
@@ -142,10 +151,13 @@ static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_vmx_vpid_owners);
 static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
 static DEFINE_PER_CPU(bool, airlock_svm_owned);
+static DEFINE_PER_CPU(bool, airlock_bp_spec_reduce_set);
 static DEFINE_MUTEX(airlock_svm_lock);
 static unsigned int airlock_svm_active_vms;
-static bool airlock_svm_kvm_present;
+static unsigned int airlock_svm_active_vms_fast;
+static bool airlock_svm_kvm_present = IS_BUILTIN(CONFIG_KVM_AMD);
 static bool airlock_svm_claim_enabled;
+static bool airlock_rebooting;
 static int airlock_svm_cpuhp_state = -1;
 
 u32 airlock_kapi_num_possible_cpus(void)
@@ -334,6 +346,7 @@ static void airlock_svm_release_this_cpu(void *unused)
     if (efer & EFER_SVME)
         wrmsrq(MSR_EFER, efer & ~EFER_SVME);
     per_cpu(airlock_svm_owned, cpu) = false;
+    per_cpu(airlock_bp_spec_reduce_set, cpu) = false;
 }
 
 static void airlock_svm_claim_locked(void)
@@ -356,7 +369,7 @@ static int airlock_svm_cpu_online(unsigned int cpu)
 
     (void)cpu;
     local_irq_save(flags);
-    if (READ_ONCE(airlock_svm_claim_enabled))
+    if (!READ_ONCE(airlock_rebooting) && READ_ONCE(airlock_svm_claim_enabled))
         airlock_svm_claim_this_cpu(NULL);
     local_irq_restore(flags);
     return 0;
@@ -381,7 +394,10 @@ static void airlock_svm_vm_get(void)
     cpus_read_lock();
     mutex_lock(&airlock_svm_lock);
     airlock_svm_active_vms++;
-    if (airlock_svm_active_vms == 1 && !airlock_svm_kvm_present)
+    WRITE_ONCE(airlock_svm_active_vms_fast, airlock_svm_active_vms);
+    if (!READ_ONCE(airlock_rebooting) &&
+        airlock_svm_active_vms == 1 &&
+        !READ_ONCE(airlock_svm_kvm_present))
         airlock_svm_claim_locked();
     mutex_unlock(&airlock_svm_lock);
     cpus_read_unlock();
@@ -394,11 +410,58 @@ static void airlock_svm_vm_put(void)
 
     cpus_read_lock();
     mutex_lock(&airlock_svm_lock);
-    if (airlock_svm_active_vms > 0 && --airlock_svm_active_vms == 0)
+    if (airlock_svm_active_vms > 0)
+        airlock_svm_active_vms--;
+    WRITE_ONCE(airlock_svm_active_vms_fast, airlock_svm_active_vms);
+    if (airlock_svm_active_vms == 0)
         airlock_svm_release_locked();
     mutex_unlock(&airlock_svm_lock);
     cpus_read_unlock();
 }
+
+/*
+ * `syscore` suspend/resume runs with IRQs disabled on CPU 0 without mutexes.
+ * Release host EFER.SVME / VM_HSAVE_PA before suspend/shutdown and reclaim on
+ * resume using lockless READ_ONCE state if VMs remain active without kvm_amd.
+ */
+static int airlock_syscore_suspend(void *data)
+{
+    (void)data;
+    if (boot_cpu_has(X86_FEATURE_SVM) && this_cpu_read(airlock_svm_owned))
+        airlock_svm_release_this_cpu(NULL);
+    return 0;
+}
+
+static void airlock_syscore_resume(void *data)
+{
+    (void)data;
+    if (!boot_cpu_has(X86_FEATURE_SVM))
+        return;
+
+    this_cpu_write(airlock_bp_spec_reduce_set, false);
+    if (!READ_ONCE(airlock_rebooting) &&
+        READ_ONCE(airlock_svm_active_vms_fast) > 0 &&
+        !READ_ONCE(airlock_svm_kvm_present))
+        airlock_svm_claim_this_cpu(NULL);
+}
+
+static void airlock_syscore_shutdown(void *data)
+{
+    (void)data;
+    WRITE_ONCE(airlock_rebooting, true);
+    if (boot_cpu_has(X86_FEATURE_SVM) && this_cpu_read(airlock_svm_owned))
+        airlock_svm_release_this_cpu(NULL);
+}
+
+static const struct syscore_ops airlock_syscore_ops = {
+    .suspend  = airlock_syscore_suspend,
+    .resume   = airlock_syscore_resume,
+    .shutdown = airlock_syscore_shutdown,
+};
+
+static struct syscore airlock_syscore = {
+    .ops = &airlock_syscore_ops,
+};
 
 /* =========================================================================
  * Waitqueues (`airlock_wq`) & Kernel Threads (`airlock_kthread`)
@@ -640,6 +703,30 @@ void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
     kernel_fpu_end();
 }
 
+static noinline void airlock_svm_write_tsc_ratio(u64 ratio)
+{
+    wrmsrq(MSR_AMD64_TSC_RATIO, ratio);
+}
+
+static __always_inline int airlock_clgi_safe(void)
+{
+    asm goto("1: clgi\n\t"
+             _ASM_EXTABLE(1b, %l[fault])
+             ::: "memory" : fault);
+    return 0;
+fault:
+    return -EFAULT;
+}
+
+static __always_inline void airlock_stgi_safe(void)
+{
+    asm goto("1: stgi\n\t"
+             _ASM_EXTABLE(1b, %l[fault])
+             ::: "memory" : fault);
+fault:
+    return;
+}
+
 int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u32 *last_pcpu, u64 vcpu_uid)
@@ -655,8 +742,10 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
         WRITE_ONCE(*on_cpu_slot, cpu);
         smp_mb();
 
-        if (need_resched() || signal_pending(current) || kthread_should_stop() ||
-            READ_ONCE(*kick_flag) != 0) {
+        if (unlikely(READ_ONCE(airlock_rebooting))) {
+            aborted = -EFAULT;
+        } else if (need_resched() || signal_pending(current) || kthread_should_stop() ||
+                   READ_ONCE(*kick_flag) != 0) {
             aborted = 1;
         } else {
             u64 my_vmsave = per_cpu(airlock_host_vmsave_pa, cpu);
@@ -664,6 +753,22 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
             u32 guest_asid = *(const u32 *)((const u8 *)vmcb_va + AIRLOCK_VMCB_GUEST_ASID_OFFSET);
             u64 *asid_owner = &this_cpu_ptr(&airlock_svm_asid_owners)
                                    ->owner[guest_asid & (AIRLOCK_TLB_OWNER_SLOTS - 1)];
+            unsigned long host_debugctl = get_debugctlmsr();
+            int vm_rc;
+
+            if (cpu_feature_enabled(X86_FEATURE_SRSO_BP_SPEC_REDUCE) &&
+                unlikely(!this_cpu_read(airlock_bp_spec_reduce_set))) {
+                u64 bp_cfg = 0;
+
+                rdmsrq(MSR_ZEN4_BP_CFG, bp_cfg);
+                if (!(bp_cfg & BIT_ULL(MSR_ZEN4_BP_CFG_BP_SPEC_REDUCE_BIT)))
+                    wrmsrq(MSR_ZEN4_BP_CFG,
+                           bp_cfg | BIT_ULL(MSR_ZEN4_BP_CFG_BP_SPEC_REDUCE_BIT));
+                this_cpu_write(airlock_bp_spec_reduce_set, true);
+            }
+
+            if (unlikely(host_debugctl))
+                update_debugctlmsr(0);
 
             if (likely(owned)) {
                 if (*last_pcpu != cpu || *asid_owner != vcpu_uid)
@@ -676,22 +781,32 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                  * so `VMRUN` records host IF=1 in `VM_HSAVE_PA` (required with `V_INTR_MASKING=1`
                  * so host physical interrupts break out of guest execution even if guest IF=0).
                  */
-                asm volatile("clgi" ::: "memory");
-                raw_local_irq_enable();
+                vm_rc = airlock_clgi_safe();
+                if (likely(vm_rc == 0)) {
+                    raw_local_irq_enable();
 
-                airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
+                    amd_clear_divider();
+                    vm_rc = airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
 
-                if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
-                    wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+                    if (vm_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
+                        wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
 
-                raw_local_irq_disable();
-                asm volatile("stgi" ::: "memory");
+                    raw_local_irq_disable();
+                    airlock_stgi_safe();
+                }
             } else {
                 u64 orig_efer = 0, orig_hsave = 0;
+                u64 def_tsc_ratio = SVM_TSC_RATIO_DEFAULT;
+                u64 orig_tsc_ratio = def_tsc_ratio;
                 u64 my_hsave = per_cpu(airlock_hsave_pa, cpu);
 
                 rdmsrq(MSR_EFER, orig_efer);
                 rdmsrq(MSR_VM_HSAVE_PA, orig_hsave);
+                if (cpu_feature_enabled(X86_FEATURE_TSCRATEMSR)) {
+                    rdmsrq(MSR_AMD64_TSC_RATIO, orig_tsc_ratio);
+                    if (unlikely(orig_tsc_ratio != def_tsc_ratio))
+                        airlock_svm_write_tsc_ratio(def_tsc_ratio);
+                }
 
                 /*
                  * Flush this ASID when the vCPU migrated pCPUs, another vCPU owns
@@ -709,22 +824,41 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                 if (orig_hsave != my_hsave)
                     wrmsrq(MSR_VM_HSAVE_PA, my_hsave);
 
-                asm volatile("clgi" ::: "memory");
-                raw_local_irq_enable();
+                vm_rc = airlock_clgi_safe();
+                if (likely(vm_rc == 0)) {
+                    raw_local_irq_enable();
 
-                airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
+                    amd_clear_divider();
+                    vm_rc = airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
 
-                if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
-                    wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
+                    if (vm_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
+                        wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
 
-                raw_local_irq_disable();
-                asm volatile("stgi" ::: "memory");
+                    raw_local_irq_disable();
+                    airlock_stgi_safe();
+                }
 
+                if (unlikely(orig_tsc_ratio != def_tsc_ratio))
+                    airlock_svm_write_tsc_ratio(orig_tsc_ratio);
                 if (orig_hsave != my_hsave)
                     wrmsrq(MSR_VM_HSAVE_PA, orig_hsave);
                 if (!(orig_efer & EFER_SVME))
                     wrmsrq(MSR_EFER, orig_efer);
             }
+
+            if (vm_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_EXIT_TO_USER))
+                this_cpu_write(x86_ibpb_exit_to_user, true);
+
+            /*
+             * MSR_IA32_SPEC_CTRL (0x48) is intercepted in Airlock's MSRPM so
+             * guests cannot modify it (and KVM restores host SPEC_CTRL on every
+             * exit), avoiding an unconditional RDMSR per VM-exit.
+             */
+            if (unlikely(host_debugctl))
+                update_debugctlmsr(host_debugctl);
+
+            if (vm_rc != 0)
+                aborted = vm_rc;
         }
 
         WRITE_ONCE(*on_cpu_slot, U32_MAX);
@@ -868,39 +1002,69 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
 
 static __always_inline int airlock_vmx_on(u64 pa)
 {
+    int ret = -EFAULT;
     u8 err = 0;
 
-    asm volatile("vmxon %[pa]; setna %[err]"
-                 : [err] "=rm"(err)
+    asm volatile("1: vmxon %[pa]\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
                  : [pa] "m"(pa)
                  : "cc", "memory");
+    if (ret)
+        return ret;
     return err ? -EIO : 0;
 }
 
-static __always_inline void airlock_vmx_off(void)
+static __always_inline int airlock_vmx_off(void)
 {
-    asm volatile("vmxoff" ::: "cc", "memory");
+    int ret = -EFAULT;
+
+    asm volatile("1: vmxoff\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret)
+                 :
+                 : "cc", "memory");
+    return ret;
 }
 
 static __always_inline int airlock_vmx_clear(u64 pa)
 {
+    int ret = -EFAULT;
     u8 err = 0;
 
-    asm volatile("vmclear %[pa]; setna %[err]"
-                 : [err] "=rm"(err)
+    asm volatile("1: vmclear %[pa]\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
                  : [pa] "m"(pa)
                  : "cc", "memory");
+    if (ret)
+        return ret;
     return err ? -EIO : 0;
 }
 
 static __always_inline int airlock_vmx_ptrld(u64 pa)
 {
+    int ret = -EFAULT;
     u8 err = 0;
 
-    asm volatile("vmptrld %[pa]; setna %[err]"
-                 : [err] "=rm"(err)
+    asm volatile("1: vmptrld %[pa]\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
                  : [pa] "m"(pa)
                  : "cc", "memory");
+    if (ret)
+        return ret;
     return err ? -EIO : 0;
 }
 
@@ -908,24 +1072,47 @@ static __always_inline u64 airlock_vmx_ptrst(void)
 {
     u64 pa = ~0ULL;
 
-    asm volatile("vmptrst %[pa]" : [pa] "=m"(pa) :: "cc", "memory");
+    asm volatile("1: vmptrst %[pa]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [pa] "+m"(pa)
+                 :
+                 : "cc", "memory");
     return pa;
 }
 
-static __always_inline void airlock_vmwrite(unsigned long field, u64 val)
+static __always_inline int airlock_vmwrite(unsigned long field, u64 val)
 {
-    asm volatile("vmwrite %1, %0" :: "r"(field), "rm"(val) : "cc");
+    int ret = -EFAULT;
+    u8 err = 0;
+
+    asm volatile("1: vmwrite %[val], %[field]\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
+                 : [field] "r"(field), [val] "rm"(val)
+                 : "cc");
+    if (ret)
+        return ret;
+    return err ? -EIO : 0;
 }
 
 static __always_inline u64 airlock_vmread(unsigned long field)
 {
     u64 val = 0;
 
-    asm volatile("vmread %1, %0" : "=rm"(val) : "r"(field) : "cc");
+    asm volatile("1: vmread %[field], %[val]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [val] "+r"(val)
+                 : [field] "r"(field)
+                 : "cc");
     return val;
 }
 
-static __always_inline void airlock_invept(u64 eptp)
+static __always_inline int airlock_invept(u64 eptp)
 {
     struct {
         u64 eptp;
@@ -933,6 +1120,8 @@ static __always_inline void airlock_invept(u64 eptp)
     } desc = { .eptp = eptp, .rsvd = 0 };
     u64 ept_cap = 0;
     unsigned long type;
+    int ret = -EFAULT;
+    u8 err = 0;
 
     rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
     if (ept_cap & (1ULL << 25))
@@ -940,14 +1129,23 @@ static __always_inline void airlock_invept(u64 eptp)
     else if (ept_cap & (1ULL << 26))
         type = 2UL; /* all-context */
     else
-        return;
+        return 0;
 
     /* `invept (%rcx), %rax` = 66 0f 38 80 01 */
-    asm volatile(".byte 0x66, 0x0f, 0x38, 0x80, 0x01"
-                 :: "a"(type), "c"(&desc) : "cc", "memory");
+    asm volatile("1: .byte 0x66, 0x0f, 0x38, 0x80, 0x01\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
+                 : "a"(type), "c"(&desc)
+                 : "cc", "memory");
+    if (ret)
+        return ret;
+    return err ? -EIO : 0;
 }
 
-static __always_inline void airlock_invvpid_all(void)
+static __always_inline int airlock_invvpid_all(void)
 {
     struct {
         u64 vpid;
@@ -955,16 +1153,27 @@ static __always_inline void airlock_invvpid_all(void)
     } desc = { 0, 0 };
     u64 ept_cap = 0;
     unsigned long type = 2UL;
+    int ret = -EFAULT;
+    u8 err = 0;
 
     rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
     if (!(ept_cap & (1ULL << 42)))
-        return;
+        return 0;
     /* `invvpid (%rcx), %rax` = 66 0f 38 81 01 */
-    asm volatile(".byte 0x66, 0x0f, 0x38, 0x81, 0x01"
-                 :: "a"(type), "c"(&desc) : "cc", "memory");
+    asm volatile("1: .byte 0x66, 0x0f, 0x38, 0x81, 0x01\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
+                 : "a"(type), "c"(&desc)
+                 : "cc", "memory");
+    if (ret)
+        return ret;
+    return err ? -EIO : 0;
 }
 
-static __always_inline void airlock_invvpid_single(u16 vpid)
+static __always_inline int airlock_invvpid_single(u16 vpid)
 {
     struct {
         u64 vpid;
@@ -972,15 +1181,24 @@ static __always_inline void airlock_invvpid_single(u16 vpid)
     } desc = { (u64)vpid, 0 };
     u64 ept_cap = 0;
     unsigned long type = 1UL;
+    int ret = -EFAULT;
+    u8 err = 0;
 
     rdmsrq(AIRLOCK_MSR_IA32_VMX_EPT_VPID_CAP, ept_cap);
-    if (!(ept_cap & (1ULL << 41))) {
-        airlock_invvpid_all();
-        return;
-    }
+    if (!(ept_cap & (1ULL << 41)))
+        return airlock_invvpid_all();
     /* `invvpid (%rcx), %rax` = 66 0f 38 81 01 */
-    asm volatile(".byte 0x66, 0x0f, 0x38, 0x81, 0x01"
-                 :: "a"(type), "c"(&desc) : "cc", "memory");
+    asm volatile("1: .byte 0x66, 0x0f, 0x38, 0x81, 0x01\n\t"
+                 "setna %[err]\n\t"
+                 "xor %[ret], %[ret]\n\t"
+                 "2:\n\t"
+                 _ASM_EXTABLE(1b, 2b)
+                 : [ret] "+r"(ret), [err] "+rm"(err)
+                 : "a"(type), "c"(&desc)
+                 : "cc", "memory");
+    if (ret)
+        return ret;
+    return err ? -EIO : 0;
 }
 
 static __always_inline unsigned long airlock_read_cr4_raw(void)
@@ -1003,6 +1221,7 @@ static int airlock_vmx_enter_root_irqoff(u32 cpu, unsigned long *out_orig_cr4,
     u64 vx_pa = per_cpu(airlock_vmxon_pa, cpu);
     u64 feat_ctl = 0, basic = 0, cr4_f0 = 0, cr4_f1 = 0;
     unsigned long orig_cr4, new_cr4;
+    int rc;
 
     if (!vx_page || !vx_pa)
         return -ENOMEM;
@@ -1031,9 +1250,10 @@ static int airlock_vmx_enter_root_irqoff(u32 cpu, unsigned long *out_orig_cr4,
     new_cr4 = ((orig_cr4 | X86_CR4_VMXE | (unsigned long)cr4_f0) & (unsigned long)cr4_f1);
     airlock_write_cr4_raw(new_cr4);
 
-    if (airlock_vmx_on(vx_pa) != 0) {
+    rc = airlock_vmx_on(vx_pa);
+    if (rc != 0) {
         airlock_write_cr4_raw(orig_cr4);
-        return -EIO;
+        return rc;
     }
     *out_did_vmxon = true;
     return 0;
@@ -1043,7 +1263,7 @@ static __always_inline void airlock_vmx_leave_root_irqoff(unsigned long orig_cr4
                                                           bool did_vmxon)
 {
     if (did_vmxon) {
-        airlock_vmx_off();
+        (void)airlock_vmx_off();
         airlock_write_cr4_raw(orig_cr4);
     }
 }
@@ -1062,8 +1282,15 @@ static __always_inline u64 airlock_read_tss_base(const struct desc_ptr *gdt, u16
            (u64)(*(const u16 *)(p + 2));
 }
 
-static void airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
-                                         const struct desc_ptr *host_idt)
+#define AIRLOCK_VMWRITE_OR_RET(field, val)            \
+    do {                                              \
+        int __rc = airlock_vmwrite((field), (val));   \
+        if (unlikely(__rc != 0))                      \
+            return __rc;                              \
+    } while (0)
+
+static int airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
+                                        const struct desc_ptr *host_idt)
 {
     u16 tr_sel = (u16)native_store_tr();
     u64 sysenter_cs = 0, sysenter_esp = 0, sysenter_eip = 0;
@@ -1078,40 +1305,53 @@ static void airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
     rdmsrq(MSR_FS_BASE, host_fs_base);
     rdmsrq(MSR_GS_BASE, host_gs_base);
 
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_CS_SEL, __KERNEL_CS);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_SS_SEL, __KERNEL_DS);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_DS_SEL, 0);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_ES_SEL, 0);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_FS_SEL, 0);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_GS_SEL, 0);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_TR_SEL, tr_sel & ~7U);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CS_SEL, __KERNEL_CS);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SS_SEL, __KERNEL_DS);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_DS_SEL, 0);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_ES_SEL, 0);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_FS_SEL, 0);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GS_SEL, 0);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_TR_SEL, tr_sel & ~7U);
 
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_CR0, read_cr0());
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_CR3, __read_cr3());
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_CR4, airlock_read_cr4_raw());
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_FS_BASE, host_fs_base);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_GS_BASE, host_gs_base);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_TR_BASE, airlock_read_tss_base(host_gdt, tr_sel));
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_GDTR_BASE, host_gdt->address);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_IDTR_BASE, host_idt->address);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_SYSENTER_CS, (u32)sysenter_cs);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_SYSENTER_ESP, sysenter_esp);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_SYSENTER_EIP, sysenter_eip);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_IA32_PAT, host_pat);
-    airlock_vmwrite(AIRLOCK_VMCS_HOST_IA32_EFER, host_efer);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR0, read_cr0());
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR3, __read_cr3());
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR4, airlock_read_cr4_raw());
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_FS_BASE, host_fs_base);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GS_BASE, host_gs_base);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_TR_BASE, airlock_read_tss_base(host_gdt, tr_sel));
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GDTR_BASE, host_gdt->address);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IDTR_BASE, host_idt->address);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_CS, (u32)sysenter_cs);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_ESP, sysenter_esp);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_EIP, sysenter_eip);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IA32_PAT, host_pat);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IA32_EFER, host_efer);
+    return 0;
 }
 
-static __always_inline void airlock_vmx_write_seg(unsigned long sel_f,
-                                                  unsigned long base_f,
-                                                  unsigned long lim_f,
-                                                  unsigned long ar_f,
-                                                  const struct airlock_vmx_seg *s)
+static __always_inline int airlock_vmx_write_seg(unsigned long sel_f,
+                                                 unsigned long base_f,
+                                                 unsigned long lim_f,
+                                                 unsigned long ar_f,
+                                                 const struct airlock_vmx_seg *s)
 {
-    airlock_vmwrite(sel_f, s->selector);
-    airlock_vmwrite(base_f, s->base);
-    airlock_vmwrite(lim_f, s->limit);
-    airlock_vmwrite(ar_f, s->ar);
+    AIRLOCK_VMWRITE_OR_RET(sel_f, s->selector);
+    AIRLOCK_VMWRITE_OR_RET(base_f, s->base);
+    AIRLOCK_VMWRITE_OR_RET(lim_f, s->limit);
+    AIRLOCK_VMWRITE_OR_RET(ar_f, s->ar);
+    return 0;
 }
+
+#undef AIRLOCK_VMWRITE_OR_RET
+
+#define AIRLOCK_VMWRITE_OR_CLEAR(field, val)          \
+    do {                                              \
+        int __rc = airlock_vmwrite((field), (val));   \
+        if (unlikely(__rc != 0)) {                    \
+            result = __rc;                            \
+            goto out_clear_vmcs;                      \
+        }                                             \
+    } while (0)
 
 int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                                u64 vmcs_pa, void *vmcs_va,
@@ -1143,8 +1383,10 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
         WRITE_ONCE(*on_cpu_slot, cpu);
         smp_mb();
 
-        if (need_resched() || signal_pending(current) || kthread_should_stop() ||
-            READ_ONCE(*kick_flag) != 0) {
+        if (unlikely(READ_ONCE(airlock_rebooting))) {
+            result = -EFAULT;
+        } else if (need_resched() || signal_pending(current) || kthread_should_stop() ||
+                   READ_ONCE(*kick_flag) != 0) {
             result = 1;
         } else {
             result = airlock_vmx_enter_root_irqoff(cpu, &orig_cr4, &did_vmxon);
@@ -1154,7 +1396,9 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                 u64 host_star = 0, host_lstar = 0, host_cstar = 0, host_sfmask = 0;
                 u64 host_kgs = 0;
                 unsigned long host_cr2;
+                unsigned long host_debugctl;
                 u32 dirty = st->dirty_mask;
+                int rc;
 
                 native_store_gdt(&host_gdt);
                 store_idt(&host_idt);
@@ -1164,86 +1408,100 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
 
                     rdmsrq(AIRLOCK_MSR_IA32_VMX_BASIC, basic);
                     *(u32 *)vmcs_va = (u32)(basic & 0x7fffffffULL);
-                    if (airlock_vmx_clear(vmcs_pa) != 0) {
-                        result = -EIO;
-                        goto out_leave_vmx;
+                    rc = airlock_vmx_clear(vmcs_pa);
+                    if (rc != 0) {
+                        result = rc;
+                        goto out_restore_saved_vmcs;
                     }
                     *vmcs_initialized = 1;
                     dirty = AIRLOCK_VMX_DIRTY_ALL;
                 }
 
-                if (airlock_vmx_ptrld(vmcs_pa) != 0) {
-                    result = -EIO;
-                    goto out_leave_vmx;
+                rc = airlock_vmx_ptrld(vmcs_pa);
+                if (rc != 0) {
+                    result = rc;
+                    goto out_restore_saved_vmcs;
                 }
 
                 if (dirty & AIRLOCK_VMX_DIRTY_INIT) {
-                    airlock_vmwrite(AIRLOCK_VMCS_LINK_POINTER, ~0ULL);
-                    airlock_vmwrite(AIRLOCK_VMCS_PIN_BASED_CTLS, st->pin_ctls);
-                    airlock_vmwrite(AIRLOCK_VMCS_SECONDARY_CTLS, st->proc2_ctls);
-                    airlock_vmwrite(AIRLOCK_VMCS_EXCEPTION_BITMAP, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_PF_EC_MASK, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_PF_EC_MATCH, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_CR3_TARGET_COUNT, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_VM_EXIT_CTLS, st->exit_ctls);
-                    airlock_vmwrite(AIRLOCK_VMCS_EXIT_MSR_STORE_CNT, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_EXIT_MSR_LOAD_CNT, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_ENTRY_MSR_LOAD_CNT, 0);
-                    airlock_vmwrite(AIRLOCK_VMCS_MSR_BITMAP, st->msr_bitmap_pa);
-                    airlock_vmwrite(AIRLOCK_VMCS_CR0_GH_MASK, cr0_gh_mask);
-                    airlock_vmwrite(AIRLOCK_VMCS_CR4_GH_MASK, cr4_gh_mask);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_PENDING_DBG, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_LINK_POINTER, ~0ULL);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_PIN_BASED_CTLS, st->pin_ctls);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_SECONDARY_CTLS, st->proc2_ctls);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_EXCEPTION_BITMAP, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_PF_EC_MASK, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_PF_EC_MATCH, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_CR3_TARGET_COUNT, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_VM_EXIT_CTLS, st->exit_ctls);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_EXIT_MSR_STORE_CNT, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_EXIT_MSR_LOAD_CNT, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_ENTRY_MSR_LOAD_CNT, 0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_MSR_BITMAP, st->msr_bitmap_pa);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_CR0_GH_MASK, cr0_gh_mask);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_CR4_GH_MASK, cr4_gh_mask);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_PENDING_DBG, 0);
                     if (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID)
-                        airlock_vmwrite(AIRLOCK_VMCS_VPID, st->vpid);
+                        AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_VPID, st->vpid);
                 }
 
                 /* Always refresh per-CPU host state (kthread may migrate across CPUs). */
-                airlock_vmx_write_host_state(&host_gdt, &host_idt);
+                rc = airlock_vmx_write_host_state(&host_gdt, &host_idt);
+                if (unlikely(rc != 0)) {
+                    result = rc;
+                    goto out_clear_vmcs;
+                }
 
                 if (dirty & AIRLOCK_VMX_DIRTY_EPTP)
-                    airlock_vmwrite(AIRLOCK_VMCS_EPT_POINTER, st->eptp);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_EPT_POINTER, st->eptp);
                 if (dirty & AIRLOCK_VMX_DIRTY_TSC_OFFSET)
-                    airlock_vmwrite(AIRLOCK_VMCS_TSC_OFFSET, st->tsc_offset);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_TSC_OFFSET, st->tsc_offset);
                 if (dirty & AIRLOCK_VMX_DIRTY_RIP_RFLAGS) {
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_RIP, st->rip);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_RFLAGS, st->rflags | 0x2ULL);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_RIP, st->rip);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_RFLAGS, st->rflags | 0x2ULL);
                 }
                 if (dirty & AIRLOCK_VMX_DIRTY_RSP)
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_RSP, st->gprs[4]);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_RSP, st->gprs[4]);
                 if (dirty & AIRLOCK_VMX_DIRTY_CRS) {
                     u64 hw_cr0 = ((st->cr0 & ~(X86_CR0_CD | X86_CR0_NW)) | cr0_f0) & cr0_f1;
                     u64 hw_cr4 = (st->cr4 | cr4_f0) & cr4_f1;
 
-                    airlock_vmwrite(AIRLOCK_VMCS_CR0_READ_SHADOW, st->cr0);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_CR0, hw_cr0);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_CR3, st->cr3);
-                    airlock_vmwrite(AIRLOCK_VMCS_CR4_READ_SHADOW, st->cr4);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_CR4, hw_cr4);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_DR7, st->dr7);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_CR0_READ_SHADOW, st->cr0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_CR0, hw_cr0);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_CR3, st->cr3);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_CR4_READ_SHADOW, st->cr4);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_CR4, hw_cr4);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_DR7, st->dr7);
                 }
                 if (dirty & AIRLOCK_VMX_DIRTY_SEGS) {
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_CS_SEL, AIRLOCK_VMCS_GUEST_CS_BASE,
-                                          AIRLOCK_VMCS_GUEST_CS_LIMIT, AIRLOCK_VMCS_GUEST_CS_AR, &st->cs);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_SS_SEL, AIRLOCK_VMCS_GUEST_SS_BASE,
-                                          AIRLOCK_VMCS_GUEST_SS_LIMIT, AIRLOCK_VMCS_GUEST_SS_AR, &st->ss);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_DS_SEL, AIRLOCK_VMCS_GUEST_DS_BASE,
-                                          AIRLOCK_VMCS_GUEST_DS_LIMIT, AIRLOCK_VMCS_GUEST_DS_AR, &st->ds);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_ES_SEL, AIRLOCK_VMCS_GUEST_ES_BASE,
-                                          AIRLOCK_VMCS_GUEST_ES_LIMIT, AIRLOCK_VMCS_GUEST_ES_AR, &st->es);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_FS_SEL, AIRLOCK_VMCS_GUEST_FS_BASE,
-                                          AIRLOCK_VMCS_GUEST_FS_LIMIT, AIRLOCK_VMCS_GUEST_FS_AR, &st->fs);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_GS_SEL, AIRLOCK_VMCS_GUEST_GS_BASE,
-                                          AIRLOCK_VMCS_GUEST_GS_LIMIT, AIRLOCK_VMCS_GUEST_GS_AR, &st->gs);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_TR_SEL, AIRLOCK_VMCS_GUEST_TR_BASE,
-                                          AIRLOCK_VMCS_GUEST_TR_LIMIT, AIRLOCK_VMCS_GUEST_TR_AR, &st->tr);
-                    airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_LDTR_SEL, AIRLOCK_VMCS_GUEST_LDTR_BASE,
-                                          AIRLOCK_VMCS_GUEST_LDTR_LIMIT, AIRLOCK_VMCS_GUEST_LDTR_AR, &st->ldtr);
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_CS_SEL, AIRLOCK_VMCS_GUEST_CS_BASE,
+                                               AIRLOCK_VMCS_GUEST_CS_LIMIT, AIRLOCK_VMCS_GUEST_CS_AR, &st->cs);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_SS_SEL, AIRLOCK_VMCS_GUEST_SS_BASE,
+                                               AIRLOCK_VMCS_GUEST_SS_LIMIT, AIRLOCK_VMCS_GUEST_SS_AR, &st->ss);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_DS_SEL, AIRLOCK_VMCS_GUEST_DS_BASE,
+                                               AIRLOCK_VMCS_GUEST_DS_LIMIT, AIRLOCK_VMCS_GUEST_DS_AR, &st->ds);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_ES_SEL, AIRLOCK_VMCS_GUEST_ES_BASE,
+                                               AIRLOCK_VMCS_GUEST_ES_LIMIT, AIRLOCK_VMCS_GUEST_ES_AR, &st->es);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_FS_SEL, AIRLOCK_VMCS_GUEST_FS_BASE,
+                                               AIRLOCK_VMCS_GUEST_FS_LIMIT, AIRLOCK_VMCS_GUEST_FS_AR, &st->fs);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_GS_SEL, AIRLOCK_VMCS_GUEST_GS_BASE,
+                                               AIRLOCK_VMCS_GUEST_GS_LIMIT, AIRLOCK_VMCS_GUEST_GS_AR, &st->gs);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_TR_SEL, AIRLOCK_VMCS_GUEST_TR_BASE,
+                                               AIRLOCK_VMCS_GUEST_TR_LIMIT, AIRLOCK_VMCS_GUEST_TR_AR, &st->tr);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
+                    rc = airlock_vmx_write_seg(AIRLOCK_VMCS_GUEST_LDTR_SEL, AIRLOCK_VMCS_GUEST_LDTR_BASE,
+                                               AIRLOCK_VMCS_GUEST_LDTR_LIMIT, AIRLOCK_VMCS_GUEST_LDTR_AR, &st->ldtr);
+                    if (unlikely(rc != 0)) { result = rc; goto out_clear_vmcs; }
                 }
                 if (dirty & AIRLOCK_VMX_DIRTY_DT) {
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_GDTR_BASE, st->gdtr_base);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_GDTR_LIMIT, st->gdtr_limit);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IDTR_BASE, st->idtr_base);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IDTR_LIMIT, st->idtr_limit);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_GDTR_BASE, st->gdtr_base);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_GDTR_LIMIT, st->gdtr_limit);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_IDTR_BASE, st->idtr_base);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_IDTR_LIMIT, st->idtr_limit);
                 }
                 if (dirty & (AIRLOCK_VMX_DIRTY_MSRS | AIRLOCK_VMX_DIRTY_CRS)) {
                     u32 entry_ctls = st->entry_ctls_base;
@@ -1253,12 +1511,12 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                     else
                         entry_ctls &= ~AIRLOCK_VM_ENTRY_IA32E_MODE;
 
-                    airlock_vmwrite(AIRLOCK_VMCS_VM_ENTRY_CTLS, entry_ctls);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IA32_EFER, st->efer);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_IA32_PAT, st->pat);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_SYSENTER_CS, (u32)st->sysenter_cs);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_SYSENTER_ESP, st->sysenter_esp);
-                    airlock_vmwrite(AIRLOCK_VMCS_GUEST_SYSENTER_EIP, st->sysenter_eip);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_VM_ENTRY_CTLS, entry_ctls);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_IA32_EFER, st->efer);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_IA32_PAT, st->pat);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_SYSENTER_CS, (u32)st->sysenter_cs);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_SYSENTER_ESP, st->sysenter_esp);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_SYSENTER_EIP, st->sysenter_eip);
                 }
                 st->dirty_mask = 0;
 
@@ -1269,16 +1527,16 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                         proc_ctls |= AIRLOCK_CPU_BASED_INTR_WINDOW;
                     else
                         proc_ctls &= ~AIRLOCK_CPU_BASED_INTR_WINDOW;
-                    airlock_vmwrite(AIRLOCK_VMCS_PROC_BASED_CTLS, proc_ctls);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_PROC_BASED_CTLS, proc_ctls);
                 }
 
-                airlock_vmwrite(AIRLOCK_VMCS_GUEST_INTR_STATE, st->interruptibility_state);
-                airlock_vmwrite(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE, st->activity_state);
-                airlock_vmwrite(AIRLOCK_VMCS_ENTRY_INTR_INFO, st->entry_intr_info);
+                AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_INTR_STATE, st->interruptibility_state);
+                AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE, st->activity_state);
+                AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_ENTRY_INTR_INFO, st->entry_intr_info);
                 if (st->entry_intr_info & (1U << 31)) {
                     if (st->entry_intr_info & (1U << 11))
-                        airlock_vmwrite(AIRLOCK_VMCS_ENTRY_EXC_ERR, st->entry_exception_err);
-                    airlock_vmwrite(AIRLOCK_VMCS_ENTRY_INSN_LEN, st->entry_insn_len);
+                        AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_ENTRY_EXC_ERR, st->entry_exception_err);
+                    AIRLOCK_VMWRITE_OR_CLEAR(AIRLOCK_VMCS_ENTRY_INSN_LEN, st->entry_insn_len);
                 }
                 st->entry_intr_info = 0;
 
@@ -1288,14 +1546,17 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                     bool vpid_enabled = (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID) != 0;
 
                     if (st->flush_ept) {
-                        airlock_invept(st->eptp);
+                        rc = airlock_invept(st->eptp);
+                        if (unlikely(rc < 0)) { result = rc; goto out_clear_vmcs; }
                         if (vpid_enabled) {
-                            airlock_invvpid_all();
+                            rc = airlock_invvpid_all();
+                            if (unlikely(rc < 0)) { result = rc; goto out_clear_vmcs; }
                             *vpid_owner = st->vcpu_uid;
                         }
                         st->flush_ept = 0;
                     } else if (vpid_enabled && (*vpid_owner != st->vcpu_uid || !did_vmxon)) {
-                        airlock_invvpid_single(st->vpid);
+                        rc = airlock_invvpid_single(st->vpid);
+                        if (unlikely(rc < 0)) { result = rc; goto out_clear_vmcs; }
                         *vpid_owner = st->vcpu_uid;
                     }
                 }
@@ -1303,6 +1564,10 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                 host_cr2 = read_cr2();
                 if (host_cr2 != st->cr2)
                     write_cr2(st->cr2);
+
+                host_debugctl = get_debugctlmsr();
+                if (unlikely(host_debugctl))
+                    update_debugctlmsr(0);
 
                 rdmsrq(MSR_STAR, host_star);
                 rdmsrq(MSR_LSTAR, host_lstar);
@@ -1319,11 +1584,18 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                 {
                     int enter_rc = airlock_vmx_vmenter(st->gprs, 0);
 
-                    if (cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
+                    if (enter_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
                         wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
 
                     native_load_gdt(&host_gdt);
                     native_load_idt(&host_idt);
+                    /*
+                     * `invalidate_tss_limit()` -> `force_reload_TR()` calls
+                     * `load_direct_gdt()` (`EXPORT_SYMBOL_FOR_KVM`); mark TSS
+                     * limit invalid directly via globally exported
+                     * `__tss_limit_invalid` for kthread vCPUs until Phase 3.
+                     */
+                    this_cpu_write(__tss_limit_invalid, true);
 
                     st->cr2 = read_cr2();
                     if (st->cr2 != host_cr2)
@@ -1340,7 +1612,12 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                     wrmsrq(MSR_SYSCALL_MASK, host_sfmask);
                     wrmsrq(MSR_KERNEL_GS_BASE, host_kgs);
 
-                    if (enter_rc != 0) {
+                    if (unlikely(host_debugctl))
+                        update_debugctlmsr(host_debugctl);
+
+                    if (enter_rc < 0) {
+                        result = enter_rc;
+                    } else if (enter_rc != 0) {
                         st->vmx_insn_err = (enter_rc == 1) ?
                             (u32)airlock_vmread(AIRLOCK_VMCS_VM_INSN_ERR) : 0xffffU;
                         st->exit_reason = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_REASON);
@@ -1352,6 +1629,9 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
                     } else {
                         u32 basic_reason;
                         u64 hw_cr0, hw_cr4;
+
+                        if (cpu_feature_enabled(X86_FEATURE_IBPB_EXIT_TO_USER))
+                            this_cpu_write(x86_ibpb_exit_to_user, true);
 
                         st->vmx_insn_err = 0;
                         st->exit_reason = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_REASON);
@@ -1439,9 +1719,9 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *st,
 out_clear_vmcs:
                 /* Flush VMCS back to RAM (`clear` state) before leaving VMX root / migrating. */
                 (void)airlock_vmx_clear(vmcs_pa);
+out_restore_saved_vmcs:
                 if (!did_vmxon && saved_vmcs_pa != ~0ULL && saved_vmcs_pa != vmcs_pa)
                     (void)airlock_vmx_ptrld(saved_vmcs_pa);
-out_leave_vmx:
                 airlock_vmx_leave_root_irqoff(orig_cr4, did_vmxon);
             }
         }
@@ -1452,6 +1732,8 @@ out_leave_vmx:
 
     return result;
 }
+
+#undef AIRLOCK_VMWRITE_OR_CLEAR
 
 /* =========================================================================
  * W^X Executable `.cwasm` Backing (`vmap` 4 KiB PTEs + `lookup_address`)
@@ -2882,6 +3164,11 @@ struct airlock_pci_dev {
     struct airlock_iommu_ctx *iommu_ctx;
     uintptr_t                 hv_ptr;
     u16                       bdf;
+    bool                      unplugged;
+    bool                      pci_enabled;
+    bool                      auto_bound;
+    bool                      was_pci_stub;
+    bool                      orig_had_override;
     void __iomem             *bar_iomap[6];
     u64                       bar_size[6];
     u64                       bar_pio_base[6];
@@ -2893,6 +3180,183 @@ struct airlock_pci_dev {
     bool                      msix_allocated;
     struct airlock_msix_slot  msix_slots[AIRLOCK_MAX_MSIX_VECS];
 };
+
+/*
+ * Global lock order across PCI / IOMMU passthrough helpers:
+ *   airlock_pci_bind_lock -> device_lock(&pdev->dev) -> airlock_pci_lock
+ *   -> adev->lock -> airlock_iommu_owner_lock -> iommu_group->mutex
+ *
+ * Linux driver core callbacks (.probe/.remove/.shutdown) enter with
+ * device_lock(&pdev->dev) held and must never acquire airlock_pci_bind_lock.
+ */
+static DEFINE_MUTEX(airlock_pci_bind_lock);
+static DEFINE_MUTEX(airlock_pci_lock);
+static DEFINE_MUTEX(airlock_iommu_owner_lock);
+static LIST_HEAD(airlock_iommu_owners);
+
+struct airlock_iommu_owner_entry {
+    struct list_head          node;
+    struct iommu_group       *group;
+    void                     *owner;
+    struct airlock_iommu_ctx *ctx;
+    unsigned int              owner_refcnt;
+    unsigned int              attach_refcnt;
+};
+
+static struct airlock_iommu_owner_entry *
+airlock_find_iommu_owner_locked(struct iommu_group *grp)
+{
+    struct airlock_iommu_owner_entry *entry;
+
+    lockdep_assert_held(&airlock_iommu_owner_lock);
+    list_for_each_entry(entry, &airlock_iommu_owners, node) {
+        if (entry->group == grp)
+            return entry;
+    }
+    return NULL;
+}
+
+static int airlock_iommu_group_open(struct iommu_group *grp,
+                                    struct airlock_iommu_ctx *ctx,
+                                    uintptr_t hv_ptr,
+                                    struct airlock_pci_dev *adev)
+{
+    void *owner = hv_ptr ? (void *)hv_ptr : (void *)adev;
+    struct airlock_iommu_owner_entry *entry;
+    int ret = 0;
+
+    mutex_lock(&airlock_iommu_owner_lock);
+    entry = airlock_find_iommu_owner_locked(grp);
+    if (entry) {
+        if (entry->owner != owner) {
+            ret = -EPERM;
+            goto out_unlock;
+        }
+        if (entry->attach_refcnt > 0 && entry->ctx != ctx &&
+            (!entry->ctx || entry->ctx->domain != ctx->domain)) {
+            ret = -EBUSY;
+            goto out_unlock;
+        }
+        if (entry->attach_refcnt == 0) {
+            ret = iommu_attach_group(ctx->domain, grp);
+            if (ret)
+                goto out_unlock;
+            if (ctx->domain->ops && ctx->domain->ops->enforce_cache_coherency)
+                (void)ctx->domain->ops->enforce_cache_coherency(ctx->domain);
+            entry->ctx = ctx;
+        }
+        entry->owner_refcnt++;
+        entry->attach_refcnt++;
+        goto out_unlock;
+    }
+
+    entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+    if (!entry) {
+        ret = -ENOMEM;
+        goto out_unlock;
+    }
+
+    ret = iommu_group_claim_dma_owner(grp, owner);
+    if (ret) {
+        kfree(entry);
+        goto out_unlock;
+    }
+
+    ret = iommu_attach_group(ctx->domain, grp);
+    if (ret) {
+        iommu_group_release_dma_owner(grp);
+        kfree(entry);
+        goto out_unlock;
+    }
+    if (ctx->domain->ops && ctx->domain->ops->enforce_cache_coherency)
+        (void)ctx->domain->ops->enforce_cache_coherency(ctx->domain);
+
+    entry->group = grp;
+    entry->owner = owner;
+    entry->ctx = ctx;
+    entry->owner_refcnt = 1;
+    entry->attach_refcnt = 1;
+    list_add(&entry->node, &airlock_iommu_owners);
+
+out_unlock:
+    mutex_unlock(&airlock_iommu_owner_lock);
+    return ret;
+}
+
+static void airlock_iommu_group_close(struct iommu_group *grp,
+                                      struct airlock_iommu_ctx *ctx)
+{
+    struct airlock_iommu_owner_entry *entry;
+
+    if (!grp)
+        return;
+
+    mutex_lock(&airlock_iommu_owner_lock);
+    entry = airlock_find_iommu_owner_locked(grp);
+    if (!entry)
+        goto out_unlock;
+
+    if (ctx && entry->attach_refcnt > 0) {
+        entry->attach_refcnt--;
+        if (entry->attach_refcnt == 0 && entry->ctx && entry->ctx->domain) {
+            iommu_detach_group(entry->ctx->domain, grp);
+            entry->ctx = NULL;
+        }
+    }
+
+    if (entry->owner_refcnt > 0) {
+        entry->owner_refcnt--;
+        if (entry->owner_refcnt == 0) {
+            iommu_group_release_dma_owner(grp);
+            list_del(&entry->node);
+            kfree(entry);
+        }
+    }
+
+out_unlock:
+    mutex_unlock(&airlock_iommu_owner_lock);
+}
+
+static int airlock_iommu_group_switch(struct iommu_group *grp,
+                                      struct airlock_iommu_ctx *new_ctx)
+{
+    struct airlock_iommu_owner_entry *entry;
+    struct airlock_iommu_ctx *old_ctx;
+    int ret = 0;
+
+    mutex_lock(&airlock_iommu_owner_lock);
+    entry = airlock_find_iommu_owner_locked(grp);
+    if (!entry) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
+    old_ctx = entry->ctx;
+    if (old_ctx == new_ctx)
+        goto out_unlock;
+    if (entry->attach_refcnt > 1) {
+        if (!old_ctx || old_ctx->domain != new_ctx->domain) {
+            ret = -EBUSY;
+            goto out_unlock;
+        }
+        goto out_unlock;
+    }
+
+    if (old_ctx && old_ctx->domain)
+        iommu_detach_group(old_ctx->domain, grp);
+    ret = iommu_attach_group(new_ctx->domain, grp);
+    if (ret) {
+        if (old_ctx && old_ctx->domain)
+            (void)iommu_attach_group(old_ctx->domain, grp);
+        goto out_unlock;
+    }
+    if (new_ctx->domain->ops && new_ctx->domain->ops->enforce_cache_coherency)
+        (void)new_ctx->domain->ops->enforce_cache_coherency(new_ctx->domain);
+    entry->ctx = new_ctx;
+
+out_unlock:
+    mutex_unlock(&airlock_iommu_owner_lock);
+    return ret;
+}
 
 int airlock_kapi_iommu_alloc_for_bdf(u16 bdf, struct airlock_iommu_ctx **out_ctx)
 {
@@ -3101,9 +3565,36 @@ static void airlock_pci_probe_virtio_common(struct airlock_pci_dev *adev)
     }
 }
 
+static void airlock_pci_quiesce_hw_locked(struct airlock_pci_dev *adev)
+{
+    lockdep_assert_held(&adev->lock);
+    pci_clear_master(adev->pdev);
+    airlock_pci_release_msix_locked(adev);
+    pci_intx(adev->pdev, 0);
+}
+
+static void airlock_pci_teardown_bars_locked(struct airlock_pci_dev *adev)
+{
+    int i;
+
+    for (i = 0; i < 6; i++) {
+        if (adev->bar_iomap[i]) {
+            pci_iounmap(adev->pdev, adev->bar_iomap[i]);
+            adev->bar_iomap[i] = NULL;
+        }
+    }
+    if (adev->pci_enabled) {
+        pci_disable_device(adev->pdev);
+        adev->pci_enabled = false;
+    }
+}
+
 static void airlock_pci_reset_hw_locked(struct airlock_pci_dev *adev)
 {
     u16 cmd = 0;
+
+    device_lock_assert(&adev->pdev->dev);
+    lockdep_assert_held(&adev->lock);
 
     pci_clear_master(adev->pdev);
     airlock_pci_release_msix_locked(adev);
@@ -3121,7 +3612,7 @@ static void airlock_pci_reset_hw_locked(struct airlock_pci_dev *adev)
         }
     } else {
         /* Best-effort hardware FLR / PM reset for physical bare-metal PCIe endpoints. */
-        (void)pci_reset_function(adev->pdev);
+        (void)pci_reset_function_locked(adev->pdev);
     }
 
     pci_intx(adev->pdev, 0);
@@ -3129,6 +3620,106 @@ static void airlock_pci_reset_hw_locked(struct airlock_pci_dev *adev)
         cmd = (cmd & ~PCI_COMMAND_MASTER) |
               PCI_COMMAND_MEMORY | PCI_COMMAND_IO | PCI_COMMAND_INTX_DISABLE;
         pci_write_config_word(adev->pdev, PCI_COMMAND, cmd);
+    }
+}
+
+static int airlock_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id);
+static void airlock_pci_remove(struct pci_dev *pdev);
+static void airlock_pci_shutdown(struct pci_dev *pdev);
+
+static struct pci_driver airlock_pci_driver = {
+    .name               = "airlock-pci",
+    .id_table           = NULL, /* only explicit driver_override binding */
+    .probe              = airlock_pci_probe,
+    .remove             = airlock_pci_remove,
+    .shutdown           = airlock_pci_shutdown,
+    .driver_managed_dma = true,
+};
+
+static int airlock_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+    (void)id;
+    if (device_match_driver_override(&pdev->dev, &airlock_pci_driver.driver) <= 0)
+        return -ENODEV;
+
+    mutex_lock(&airlock_pci_lock);
+    pci_set_drvdata(pdev, NULL);
+    mutex_unlock(&airlock_pci_lock);
+    return 0;
+}
+
+static void airlock_pci_remove(struct pci_dev *pdev)
+{
+    struct airlock_pci_dev *adev;
+
+    mutex_lock(&airlock_pci_lock);
+    adev = pci_get_drvdata(pdev);
+    pci_set_drvdata(pdev, NULL);
+    if (adev) {
+        mutex_lock(&adev->lock);
+        if (!adev->unplugged) {
+            adev->unplugged = true;
+            airlock_pci_quiesce_hw_locked(adev);
+            airlock_pci_teardown_bars_locked(adev);
+        }
+        mutex_unlock(&adev->lock);
+    }
+    mutex_unlock(&airlock_pci_lock);
+}
+
+static void airlock_pci_shutdown(struct pci_dev *pdev)
+{
+    struct airlock_pci_dev *adev;
+
+    mutex_lock(&airlock_pci_lock);
+    adev = pci_get_drvdata(pdev);
+    if (adev) {
+        mutex_lock(&adev->lock);
+        airlock_pci_quiesce_hw_locked(adev);
+        mutex_unlock(&adev->lock);
+    } else {
+        pci_clear_master(pdev);
+        pci_intx(pdev, 0);
+    }
+    mutex_unlock(&airlock_pci_lock);
+}
+
+static void airlock_pci_restore_driver_locked(struct pci_dev *pdev,
+                                              bool auto_bound,
+                                              bool was_pci_stub,
+                                              bool orig_had_override)
+{
+    bool is_ours;
+
+    lockdep_assert_held(&airlock_pci_bind_lock);
+    if (!auto_bound || !pdev)
+        return;
+
+    device_lock(&pdev->dev);
+    is_ours = (pdev->dev.driver == &airlock_pci_driver.driver);
+    device_unlock(&pdev->dev);
+    if (!is_ours)
+        return;
+
+    /*
+     * Set target driver_override before releasing airlock-pci so non-stub
+     * drivers (e.g., virtio-pci) cannot bind during the transition back to
+     * pci-stub, or clear override so unbound devices stay unbound.
+     */
+    if (was_pci_stub)
+        (void)device_set_driver_override(&pdev->dev, "pci-stub");
+    else
+        (void)device_set_driver_override(&pdev->dev, "");
+
+    device_release_driver(&pdev->dev);
+
+    if (was_pci_stub && device_is_registered(&pdev->dev)) {
+        int ret = device_attach(&pdev->dev);
+
+        if (ret < 0)
+            pci_warn(pdev, "failed to reattach pci-stub on close (%d)\n", ret);
+        if (!orig_had_override && ret > 0)
+            (void)device_set_driver_override(&pdev->dev, "");
     }
 }
 
@@ -3140,7 +3731,7 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
     struct pci_dev *pdev;
     struct iommu_group *grp;
     struct airlock_pci_dev *adev;
-    bool driver_ok;
+    bool auto_bound = false, was_pci_stub = false, orig_had_override = false;
     u64 wasm_saved;
     int ret, i, nvec;
 
@@ -3163,33 +3754,97 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
         goto out;
     }
 
+    mutex_lock(&airlock_pci_bind_lock);
     device_lock(&pdev->dev);
-    driver_ok = (!pdev->dev.driver ||
-                 strcmp(pdev->dev.driver->name, "pci-stub") == 0);
-    device_unlock(&pdev->dev);
-    if (!driver_ok) {
-        pr_err("BDF 0000:%02x:%02x.%u is still bound to an active L1 driver; unbind or bind pci-stub first\n",
-               bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7);
+    if (pdev->dev.driver == &airlock_pci_driver.driver) {
+        auto_bound = false;
+        was_pci_stub = false;
+    } else if (!pdev->dev.driver) {
+        auto_bound = true;
+        was_pci_stub = false;
+    } else if (strcmp(pdev->dev.driver->name, "pci-stub") == 0) {
+        auto_bound = true;
+        was_pci_stub = true;
+        orig_had_override = device_has_driver_override(&pdev->dev);
+    } else {
+        pr_err("BDF 0000:%02x:%02x.%u is still bound to active L1 driver '%s'; unbind or bind pci-stub/airlock-pci first\n",
+               bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7, pdev->dev.driver->name);
+        device_unlock(&pdev->dev);
+        mutex_unlock(&airlock_pci_bind_lock);
         pci_dev_put(pdev);
         ret = -EBUSY;
         goto out;
     }
 
+    if (auto_bound) {
+        device_unlock(&pdev->dev);
+
+        if (was_pci_stub)
+            device_release_driver(&pdev->dev);
+
+        ret = device_set_driver_override(&pdev->dev, "airlock-pci");
+        if (ret) {
+            if (was_pci_stub && device_is_registered(&pdev->dev)) {
+                int r2;
+
+                (void)device_set_driver_override(&pdev->dev, "pci-stub");
+                r2 = device_attach(&pdev->dev);
+                if (!orig_had_override && r2 > 0)
+                    (void)device_set_driver_override(&pdev->dev, "");
+            }
+            mutex_unlock(&airlock_pci_bind_lock);
+            pci_dev_put(pdev);
+            goto out;
+        }
+
+        ret = device_attach(&pdev->dev);
+        device_lock(&pdev->dev);
+        if (pdev->dev.driver != &airlock_pci_driver.driver) {
+            bool has_drv;
+
+            device_unlock(&pdev->dev);
+            if (device_match_driver_override(&pdev->dev, &airlock_pci_driver.driver) > 0)
+                (void)device_set_driver_override(&pdev->dev, was_pci_stub ? "pci-stub" : "");
+            if (was_pci_stub && device_is_registered(&pdev->dev)) {
+                device_lock(&pdev->dev);
+                has_drv = (pdev->dev.driver != NULL);
+                device_unlock(&pdev->dev);
+                if (!has_drv) {
+                    int r2 = device_attach(&pdev->dev);
+
+                    if (!orig_had_override && r2 > 0)
+                        (void)device_set_driver_override(&pdev->dev, "");
+                }
+            }
+            mutex_unlock(&airlock_pci_bind_lock);
+            pci_dev_put(pdev);
+            ret = (ret < 0) ? ret : -EBUSY;
+            goto out;
+        }
+    }
+
+    mutex_lock(&airlock_pci_lock);
+    if (pci_get_drvdata(pdev) != NULL) {
+        mutex_unlock(&airlock_pci_lock);
+        pr_err("BDF 0000:%02x:%02x.%u is already opened by an active Airlock VM\n",
+               bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7);
+        ret = -EBUSY;
+        goto err_unlock_dev;
+    }
+    mutex_unlock(&airlock_pci_lock);
+
     grp = iommu_group_get(&pdev->dev);
     if (!grp) {
         pr_err("BDF 0000:%02x:%02x.%u has no IOMMU group; refusing un-isolated passthrough\n",
                bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7);
-        pci_dev_put(pdev);
         ret = -EOPNOTSUPP;
-        goto out;
+        goto err_unlock_dev;
     }
 
     adev = kzalloc(sizeof(*adev), GFP_KERNEL);
     if (!adev) {
-        iommu_group_put(grp);
-        pci_dev_put(pdev);
         ret = -ENOMEM;
-        goto out;
+        goto err_put_grp;
     }
     mutex_init(&adev->lock);
     for (i = 0; i < AIRLOCK_MAX_MSIX_VECS; i++)
@@ -3199,26 +3854,21 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
     adev->iommu_ctx = iommu_ctx;
     adev->hv_ptr = hv_ptr;
     adev->bdf = bdf;
+    adev->auto_bound = auto_bound;
+    adev->was_pci_stub = was_pci_stub;
+    adev->orig_had_override = orig_had_override;
 
-    ret = iommu_group_claim_dma_owner(grp, adev);
+    ret = airlock_iommu_group_open(grp, iommu_ctx, hv_ptr, adev);
     if (ret) {
-        pr_err("BDF 0000:%02x:%02x.%u: iommu_group_claim_dma_owner failed (%d)\n",
+        pr_err("BDF 0000:%02x:%02x.%u: IOMMU group ownership/attach failed (%d)\n",
                bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7, ret);
         goto err_free_adev;
     }
 
-    ret = iommu_attach_group(iommu_ctx->domain, grp);
-    if (ret) {
-        pr_err("BDF 0000:%02x:%02x.%u: iommu_attach_group failed (%d)\n",
-               bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7, ret);
-        goto err_release_owner;
-    }
-    if (iommu_ctx->domain->ops && iommu_ctx->domain->ops->enforce_cache_coherency)
-        (void)iommu_ctx->domain->ops->enforce_cache_coherency(iommu_ctx->domain);
-
     ret = pci_enable_device(pdev);
     if (ret)
-        goto err_detach_group;
+        goto err_release_iommu;
+    adev->pci_enabled = true;
 
     for (i = 0; i < 6; i++) {
         unsigned long flags = pci_resource_flags(pdev, i);
@@ -3261,7 +3911,16 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
         adev->msix_nvec = min_t(int, nvec, AIRLOCK_MAX_MSIX_VECS);
 
     airlock_pci_probe_virtio_common(adev);
+    mutex_lock(&adev->lock);
     airlock_pci_reset_hw_locked(adev);
+    mutex_unlock(&adev->lock);
+
+    mutex_lock(&airlock_pci_lock);
+    pci_set_drvdata(pdev, adev);
+    mutex_unlock(&airlock_pci_lock);
+
+    device_unlock(&pdev->dev);
+    mutex_unlock(&airlock_pci_bind_lock);
 
     pr_info("attached passthrough PCI 0000:%02x:%02x.%u (%04x:%04x, msix_vecs=%d)\n",
             bdf >> 8, (bdf >> 3) & 0x1f, bdf & 0x7,
@@ -3271,22 +3930,20 @@ int airlock_kapi_pci_open(u16 bdf, struct airlock_iommu_ctx *iommu_ctx,
     goto out;
 
 err_unmap_bars:
-    for (i = 0; i < 6; i++) {
-        if (adev->bar_iomap[i]) {
-            pci_iounmap(pdev, adev->bar_iomap[i]);
-            adev->bar_iomap[i] = NULL;
-        }
-    }
-    pci_disable_device(pdev);
-err_detach_group:
-    iommu_detach_group(iommu_ctx->domain, grp);
-err_release_owner:
-    iommu_group_release_dma_owner(grp);
+    memset(out_bars, 0, sizeof(struct airlock_kapi_bar_desc) * 6);
+    airlock_pci_teardown_bars_locked(adev);
+err_release_iommu:
+    airlock_iommu_group_close(grp, iommu_ctx);
 err_free_adev:
     mutex_destroy(&adev->lock);
-    iommu_group_put(grp);
-    pci_dev_put(pdev);
     kfree(adev);
+err_put_grp:
+    iommu_group_put(grp);
+err_unlock_dev:
+    device_unlock(&pdev->dev);
+    airlock_pci_restore_driver_locked(pdev, auto_bound, was_pci_stub, orig_had_override);
+    mutex_unlock(&airlock_pci_bind_lock);
+    pci_dev_put(pdev);
 out:
     airlock_wasm_sleep_end(wasm_saved);
     return ret;
@@ -3294,32 +3951,46 @@ out:
 
 void airlock_kapi_pci_close(struct airlock_pci_dev *adev)
 {
+    struct pci_dev *pdev;
+    bool was_unplugged, auto_bound, was_pci_stub, orig_had_override;
     u64 wasm_saved;
-    int i;
 
     if (!adev)
         return;
 
+    pdev = adev->pdev;
     wasm_saved = airlock_wasm_sleep_begin();
+    mutex_lock(&airlock_pci_bind_lock);
+    device_lock(&pdev->dev);
+
+    mutex_lock(&airlock_pci_lock);
+    if (pci_get_drvdata(pdev) == adev)
+        pci_set_drvdata(pdev, NULL);
+    mutex_unlock(&airlock_pci_lock);
+
     mutex_lock(&adev->lock);
-    airlock_pci_reset_hw_locked(adev);
-    for (i = 0; i < 6; i++) {
-        if (adev->bar_iomap[i]) {
-            pci_iounmap(adev->pdev, adev->bar_iomap[i]);
-            adev->bar_iomap[i] = NULL;
-        }
+    was_unplugged = adev->unplugged;
+    auto_bound = adev->auto_bound;
+    was_pci_stub = adev->was_pci_stub;
+    orig_had_override = adev->orig_had_override;
+    if (!was_unplugged) {
+        airlock_pci_reset_hw_locked(adev);
+        airlock_pci_teardown_bars_locked(adev);
     }
-    pci_disable_device(adev->pdev);
-    if (adev->iommu_ctx && adev->iommu_ctx->domain && adev->group)
-        iommu_detach_group(adev->iommu_ctx->domain, adev->group);
     if (adev->group) {
-        iommu_group_release_dma_owner(adev->group);
+        airlock_iommu_group_close(adev->group, adev->iommu_ctx);
         iommu_group_put(adev->group);
         adev->group = NULL;
     }
-    pci_dev_put(adev->pdev);
     adev->pdev = NULL;
     mutex_unlock(&adev->lock);
+
+    device_unlock(&pdev->dev);
+    if (auto_bound && !was_unplugged)
+        airlock_pci_restore_driver_locked(pdev, true, was_pci_stub, orig_had_override);
+    mutex_unlock(&airlock_pci_bind_lock);
+
+    pci_dev_put(pdev);
     airlock_wasm_sleep_end(wasm_saved);
 
     mutex_destroy(&adev->lock);
@@ -3332,24 +4003,20 @@ int airlock_kapi_pci_set_iommu(struct airlock_pci_dev *adev,
     u64 wasm_saved;
     int ret = 0;
 
-    if (!adev || !new_ctx || !new_ctx->domain || !adev->group)
+    if (!adev || !new_ctx || !new_ctx->domain)
         return -EINVAL;
 
     wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
-    if (adev->iommu_ctx == new_ctx)
-        goto out_unlock;
-    if (adev->iommu_ctx && adev->iommu_ctx->domain)
-        iommu_detach_group(adev->iommu_ctx->domain, adev->group);
-    ret = iommu_attach_group(new_ctx->domain, adev->group);
-    if (ret) {
-        if (adev->iommu_ctx && adev->iommu_ctx->domain)
-            (void)iommu_attach_group(adev->iommu_ctx->domain, adev->group);
+    if (adev->unplugged || !adev->group) {
+        ret = -ENODEV;
         goto out_unlock;
     }
-    if (new_ctx->domain->ops && new_ctx->domain->ops->enforce_cache_coherency)
-        (void)new_ctx->domain->ops->enforce_cache_coherency(new_ctx->domain);
-    adev->iommu_ctx = new_ctx;
+    if (adev->iommu_ctx == new_ctx)
+        goto out_unlock;
+    ret = airlock_iommu_group_switch(adev->group, new_ctx);
+    if (!ret)
+        adev->iommu_ctx = new_ctx;
 out_unlock:
     mutex_unlock(&adev->lock);
     airlock_wasm_sleep_end(wasm_saved);
@@ -3358,16 +4025,29 @@ out_unlock:
 
 int airlock_kapi_pci_reset(struct airlock_pci_dev *adev)
 {
+    struct pci_dev *pdev;
     u64 wasm_saved;
+    int ret = 0;
 
     if (!adev)
         return -EINVAL;
+    pdev = READ_ONCE(adev->pdev);
+    if (!pdev)
+        return -ENODEV;
+
     wasm_saved = airlock_wasm_sleep_begin();
+    device_lock(&pdev->dev);
     mutex_lock(&adev->lock);
+    if (adev->unplugged) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
     airlock_pci_reset_hw_locked(adev);
+out_unlock:
     mutex_unlock(&adev->lock);
+    device_unlock(&pdev->dev);
     airlock_wasm_sleep_end(wasm_saved);
-    return 0;
+    return ret;
 }
 
 int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
@@ -3378,8 +4058,17 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
 
     if (!adev || !out_val || offset >= 256 || (u32)offset + (u32)size > 256)
         return -EINVAL;
+    if ((size == 2 && (offset & 1)) || (size == 4 && (offset & 3)) ||
+        (size != 1 && size != 2 && size != 4))
+        return -EINVAL;
 
     *out_val = 0;
+    wasm_saved = airlock_wasm_sleep_begin();
+    mutex_lock(&adev->lock);
+    if (adev->unplugged || !adev->pdev) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
 
     /*
      * Per PCIe SR-IOV 1.1 §3.4.1.1, hardware config space offsets 0x00..0x03
@@ -3387,21 +4076,21 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
      * Linux's pci_dev fields, matching drivers/vfio/pci/vfio_pci_config.c.
      */
     if (adev->pdev->is_virtfn && offset < 4) {
-        u32 id_dw = ((u32)adev->pdev->device << 16) | (u32)adev->pdev->vendor;
+        if ((u32)offset + (u32)size <= 4) {
+            u32 id_dw = ((u32)adev->pdev->device << 16) | (u32)adev->pdev->vendor;
 
-        if ((size == 2 && (offset & 1)) || (size == 4 && (offset & 3)))
-            return -EINVAL;
-        if ((u32)offset + (u32)size > 4)
-            return -EINVAL;
-        switch (size) {
-        case 1: *out_val = (id_dw >> (offset * 8)) & 0xffU; return 0;
-        case 2: *out_val = (id_dw >> (offset * 8)) & 0xffffU; return 0;
-        case 4: *out_val = id_dw; return 0;
-        default: return -EINVAL;
+            switch (size) {
+            case 1: *out_val = (id_dw >> (offset * 8)) & 0xffU; ret = 0; break;
+            case 2: *out_val = (id_dw >> (offset * 8)) & 0xffffU; ret = 0; break;
+            case 4: *out_val = id_dw; ret = 0; break;
+            default: ret = -EINVAL; break;
+            }
+        } else {
+            ret = -EINVAL;
         }
+        goto out_unlock;
     }
 
-    wasm_saved = airlock_wasm_sleep_begin();
     switch (size) {
     case 1: {
         u8 v = 0;
@@ -3414,10 +4103,6 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
     case 2: {
         u16 v = 0;
 
-        if (offset & 1) {
-            ret = -EINVAL;
-            break;
-        }
         ret = pci_read_config_word(adev->pdev, offset, &v);
         *out_val = v;
         ret = ret ? -EIO : 0;
@@ -3426,10 +4111,6 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
     case 4: {
         u32 v = 0;
 
-        if (offset & 3) {
-            ret = -EINVAL;
-            break;
-        }
         ret = pci_read_config_dword(adev->pdev, offset, &v);
         *out_val = v;
         ret = ret ? -EIO : 0;
@@ -3439,6 +4120,9 @@ int airlock_kapi_pci_read_config(struct airlock_pci_dev *adev, u16 offset,
         ret = -EINVAL;
         break;
     }
+
+out_unlock:
+    mutex_unlock(&adev->lock);
     airlock_wasm_sleep_end(wasm_saved);
     return ret;
 }
@@ -3457,9 +4141,13 @@ int airlock_kapi_pci_write_config(struct airlock_pci_dev *adev, u16 offset,
 
     wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
+    if (adev->unplugged || !adev->pdev) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
     switch (size) {
     case 1:
-        ret = pci_write_config_byte(adev->pdev, offset, (u8)val);
+        ret = pci_write_config_byte(adev->pdev, offset, (u8)val) ? -EIO : 0;
         break;
     case 2:
         if (offset & 1) {
@@ -3472,7 +4160,7 @@ int airlock_kapi_pci_write_config(struct airlock_pci_dev *adev, u16 offset,
             else
                 pci_clear_master(adev->pdev);
         } else {
-            ret = pci_write_config_word(adev->pdev, offset, (u16)val);
+            ret = pci_write_config_word(adev->pdev, offset, (u16)val) ? -EIO : 0;
         }
         break;
     case 4:
@@ -3480,15 +4168,16 @@ int airlock_kapi_pci_write_config(struct airlock_pci_dev *adev, u16 offset,
             ret = -EINVAL;
             break;
         }
-        ret = pci_write_config_dword(adev->pdev, offset, val);
+        ret = pci_write_config_dword(adev->pdev, offset, val) ? -EIO : 0;
         break;
     default:
         ret = -EINVAL;
         break;
     }
+out_unlock:
     mutex_unlock(&adev->lock);
     airlock_wasm_sleep_end(wasm_saved);
-    return ret ? -EIO : 0;
+    return ret;
 }
 
 int airlock_kapi_pci_bar_io(struct airlock_pci_dev *adev, u8 bar_idx, u64 offset,
@@ -3503,6 +4192,10 @@ int airlock_kapi_pci_bar_io(struct airlock_pci_dev *adev, u8 bar_idx, u64 offset
 
     wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
+    if (adev->unplugged) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
     if (offset > adev->bar_size[bar_idx] ||
         (u64)size > adev->bar_size[bar_idx] - offset)
         goto out_unlock;
@@ -3569,6 +4262,10 @@ int airlock_kapi_pci_configure_msix(struct airlock_pci_dev *adev, u16 entry_idx,
 
     wasm_saved = airlock_wasm_sleep_begin();
     mutex_lock(&adev->lock);
+    if (adev->unplugged || !adev->pdev) {
+        ret = -ENODEV;
+        goto out_unlock;
+    }
     if (adev->msix_nvec <= 0) {
         ret = -EOPNOTSUPP;
         goto out_unlock;
@@ -3739,6 +4436,7 @@ static int airlock_reboot_notify(struct notifier_block *nb, unsigned long code, 
     (void)nb;
     (void)code;
     (void)unused;
+    WRITE_ONCE(airlock_rebooting, true);
     if (boot_cpu_has(X86_FEATURE_SVM)) {
         cpus_read_lock();
         mutex_lock(&airlock_svm_lock);
@@ -3765,7 +4463,7 @@ static int airlock_module_notify(struct notifier_block *nb, unsigned long action
     case MODULE_STATE_COMING:
         cpus_read_lock();
         mutex_lock(&airlock_svm_lock);
-        airlock_svm_kvm_present = true;
+        WRITE_ONCE(airlock_svm_kvm_present, true);
         airlock_svm_release_locked();
         mutex_unlock(&airlock_svm_lock);
         cpus_read_unlock();
@@ -3773,8 +4471,8 @@ static int airlock_module_notify(struct notifier_block *nb, unsigned long action
     case MODULE_STATE_GOING:
         cpus_read_lock();
         mutex_lock(&airlock_svm_lock);
-        airlock_svm_kvm_present = false;
-        if (airlock_svm_active_vms > 0)
+        WRITE_ONCE(airlock_svm_kvm_present, false);
+        if (!READ_ONCE(airlock_rebooting) && airlock_svm_active_vms > 0)
             airlock_svm_claim_locked();
         mutex_unlock(&airlock_svm_lock);
         cpus_read_unlock();
@@ -3821,14 +4519,23 @@ static int __init airlock_mod_init(void)
     if (ret)
         goto err_unreg_reboot;
 
+    register_syscore(&airlock_syscore);
+
+    ret = pci_register_driver(&airlock_pci_driver);
+    if (ret)
+        goto err_unreg_syscore;
+
     ret = misc_register(&airlock_miscdev);
     if (ret)
-        goto err_unreg_mod_nb;
+        goto err_unreg_pci;
 
     pr_info("loaded (/dev/airlock ready, caps=0x%x)\n", airlock_abi_rust_get_caps());
     return 0;
 
-err_unreg_mod_nb:
+err_unreg_pci:
+    pci_unregister_driver(&airlock_pci_driver);
+err_unreg_syscore:
+    unregister_syscore(&airlock_syscore);
     unregister_module_notifier(&airlock_module_nb);
 err_unreg_reboot:
     unregister_reboot_notifier(&airlock_reboot_nb);
@@ -3846,7 +4553,10 @@ err_unreg_cpuhp:
 static void __exit airlock_mod_exit(void)
 {
     misc_deregister(&airlock_miscdev);
+    pci_unregister_driver(&airlock_pci_driver);
+    unregister_syscore(&airlock_syscore);
     unregister_module_notifier(&airlock_module_nb);
+    unregister_reboot_notifier(&airlock_reboot_nb);
     unregister_reboot_notifier(&airlock_reboot_nb);
     airlock_abi_rust_exit();
     if (airlock_svm_cpuhp_state >= 0) {

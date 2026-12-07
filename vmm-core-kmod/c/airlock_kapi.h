@@ -81,6 +81,7 @@ void airlock_kapi_kthread_stop(struct airlock_kthread *kt);
  * Returns:
  *   0 = `VMRUN` executed and exited normally (exit details in VMCB)
  *   1 = pre-entry abort (`need_resched`, `signal_pending`, `kthread_should_stop`, or `*kick_flag`)
+ *  <0 = hardware/reboot SVM failure (fault caught by `_ASM_EXTABLE` or host rebooting)
  */
 int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                                const u32 *kick_flag, u32 *on_cpu_slot,

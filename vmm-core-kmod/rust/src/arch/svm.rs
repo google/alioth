@@ -981,6 +981,9 @@ impl SvmVcpu {
             )
         };
         lapic.sync_pv_eoi_from_guest(stage2);
+        if aborted < 0 {
+            return Err(HvError::HardwareFault);
+        }
         if aborted != 0 {
             return Ok(FastExit::HostIntr);
         }
