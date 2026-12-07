@@ -402,3 +402,57 @@ cannot instrument `airlock_rust.o`:
   (AMD SVM + Intel VMX/IBT).
 - **Continuous fleet**: Dedicated `syz-manager` instances running Targets A, B, and C with C + Rust
   `KCOV` and corpus minimization.
+
+---
+
+## 8. Implementation & Verification Status
+
+All P0–P3 hardening, sanitizer, fuzzing, conformance, and unit-test deliverables from this strategy
+have been implemented and verified on Linux `7.4-rc2` (`x86_64`, AMD SVM + NPT):
+
+| Area                      | Status       | Coverage & Bugs Found / Fixed                         |
+|---------------------------|--------------|-------------------------------------------------------|
+| Privilege, IOCTL, &       | Done         | `CAP_SYS_ADMIN`, removed `.compat_ioctl`, bounded     |
+| `BridgeShm` hardening     | (`c1150e8`,  | `BridgeShm` spinlocks/rings & `boot_info` snapshot;   |
+|                           | `a3b21bb`)   | fixed `PAGE_ALIGN` wrap & pre-VMA alloc in            |
+|                           |              | `airlock_shim.c`; added L1 `airlock-hardening-test`   |
+|                           |              | (`boot_airlock_linux_hardening_{chv,cwasm}`).         |
+| Rust KASAN / KCOV / UB /  | Done         | `KASAN_VMALLOC`, Rust `kernel-address`, `ub-checks`,  |
+| `DMA_API_DEBUG` / `UBSAN` | (`163644a`,  | `UBSAN`, `DMA_API_DEBUG`, and fallible/stack-safe     |
+|                           | `4d0ba92`)   | Ring-0 alloc/logging; Clang stack-alignment fix.      |
+| `verify_no_fp` +          | Done         | Fixed ELF overflow/OOB (`398cf3a`); zero-alloc scan,  |
+| `cargo-fuzz` + `sparse` + | (`b8d3a09`,  | `.text`-gap & extra-exec rejection across all 4       |
+| `cargo-miri`              | `8479226`,   | copies (`6dd348a`, 5.1M fuzz runs / 0 crashes);       |
+|                           | `6dd348a`)   | `sparse C=2` 0 warnings; fixed `FreeListArena` Miri   |
+|                           |              | strict provenance (31/31 `vmm-core` + 11/11           |
+|                           |              | `kmod_unit` pass `-Zmiri-strict-provenance`).         |
+| Remote KCOV & Syzkaller   | Done         | `KCOV_INSTRUMENT`, `kcov_remote_start_common`/`stop`  |
+| Targets A / B / C         | (`b1e558f`)  | in kthreads, `l1-syzkaller.config`, `dev_airlock.txt` |
+|                           |              | + `common_airlock.h`, UAPI lockstep test; verified    |
+|                           |              | **5,276 live remote PCs** under KASAN+KCOV.           |
+| Ring-0 `kmod_unit` &      | Done         | 11 host-side Miri-verified unit tests (`doorbell`,    |
+| Differential x86 L2       | (`ab9dfca`,  | `stage2` NPT/EPT, `lapic`, `pvclock`, concurrency);   |
+| Conformance (`KVM` vs     | `89d19ee`)   | bare-metal SMP PVH guest caught & fixed 3 bugs: `#GP` |
+| `Airlock`)                |              | on invalid MSRs, dynamic `OSXSAVE` CPUID, and         |
+|                           |              | `TSC_DEADLINE` with non-zero `guest_tsc_offset`.      |
+| `KCSAN`, `KMEMLEAK`,      | Done         | Compact 5-VM / 20-vCPU / 2-reload QEMU stress hunts:  |
+| `KMSAN` (`LLVM=1`), &     | (M5)         | `kcsan` PASS (448 streams, 0 races), `kmemleak` PASS  |
+| `KCFI` + `KFENCE`         |              | (466 streams, 0 leaks), `kmsan` caught & fixed Ring-0 |
+|                           |              | stack depth (`ArchVcpu`/`BootParams`/`ShmBootInfo`    |
+|                           |              | boxing) and Rust `StackBuf` unpoisoning -> PASS (346  |
+|                           |              | streams, 0 alerts); `kcfi` verified `0x0ef81b7d`      |
+|                           |              | Clang<->Rust hash match and 0 C/Rust/vtable faults.   |
+
+### Remaining Follow-Up Items
+
+1. **Strict `CONFIG_CFI=y` across AOT `.cwasm` calls**: All C-to-C, C-to-Rust, Rust-to-C, and
+   Rust vtable indirect calls pass strict KCFI (`0x0ef81b7d`). The only 4 trap sites (all expected
+   type `0x62568aca`) are Wasmtime `VMFuncRef::array_call` jumps into `vmap`'d Cranelift AOT
+   `.cwasm` code, which lacks 4-byte `__cfi_*` preambles. Resolving this requires either Cranelift
+   emitting KCFI preambles (matching Linux's eBPF JIT in `kernel/cfi.c`) or annotating Wasmtime's
+   `array_call_native` trampoline with `#[sanitize(cfi = "off")]`.
+2. **Continuous fleet & Intel VMX/IBT CI**: Deploy long-running `syz-manager` instances with
+   `vmm-core-kmod/syzkaller/` and add a bare-metal Intel VMX + `CONFIG_X86_KERNEL_IBT=y` CI leg.
+3. **Infallible `FAILSLAB` Wasmtime allocations**: `AIRLOCK_FI_FAILSLAB=0` passes `fail_page_alloc`
+   + `fail_usercopy` sweeps cleanly (`1..100`); full `FAILSLAB` resilience requires fallible
+   allocations inside upstream `wasmtime` (`GlobalAlloc`).

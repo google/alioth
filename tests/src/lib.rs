@@ -8707,4 +8707,97 @@ mod unit_tests {
             );
         }
     }
+
+    #[test]
+    fn test_sanitizer_kconfig_profiles_and_stress_script_consistency() {
+        let root = super::repo_root();
+        let kmod_dir = root.join("vmm-core-kmod");
+        let stress_sh = fs::read_to_string(root.join("vm_scripts/run-qemu-airlock-stress.sh"))
+            .expect("read run-qemu-airlock-stress.sh");
+
+        let profiles = [
+            (
+                "kasan",
+                "l1-stress-debug.config",
+                &["CONFIG_KASAN=y", "CONFIG_KASAN_VMALLOC=y", "CONFIG_DMA_API_DEBUG=y", "CONFIG_FAULT_INJECTION=y"][..],
+                &["# CONFIG_DEBUG_KMEMLEAK is not set"][..],
+            ),
+            (
+                "kcsan",
+                "l1-stress-kcsan.config",
+                &["CONFIG_KCSAN=y", "CONFIG_PROVE_LOCKING=y", "CONFIG_LOCKDEP=y"][..],
+                &["# CONFIG_KASAN is not set", "# CONFIG_DEBUG_KMEMLEAK is not set"][..],
+            ),
+            (
+                "kmemleak",
+                "l1-stress-kmemleak.config",
+                &["CONFIG_DEBUG_KMEMLEAK=y", "CONFIG_SLUB_DEBUG_ON=y", "CONFIG_PAGE_POISONING=y"][..],
+                &["# CONFIG_KASAN is not set"][..],
+            ),
+            (
+                "syzkaller",
+                "l1-syzkaller.config",
+                &["CONFIG_KCOV=y", "CONFIG_KCOV_INSTRUMENT_ALL=y", "CONFIG_KCOV_ENABLE_COMPARISONS=y"][..],
+                &[][..],
+            ),
+            (
+                "kmsan",
+                "l1-stress-kmsan.config",
+                &["CONFIG_KMSAN=y", "CONFIG_UBSAN=y", "CONFIG_UBSAN_BOUNDS=y", "CONFIG_UBSAN_SHIFT=y"][..],
+                &["# CONFIG_KASAN is not set", "# CONFIG_KCSAN is not set", "# CONFIG_DEBUG_KMEMLEAK is not set"][..],
+            ),
+            (
+                "kcfi",
+                "l1-stress-kcfi.config",
+                &[
+                    "CONFIG_CFI=y",
+                    "CONFIG_CFI_ICALL_NORMALIZE_INTEGERS=y",
+                    "CONFIG_KFENCE=y",
+                    "CONFIG_HARDENED_USERCOPY=y",
+                    "CONFIG_FORTIFY_SOURCE=y",
+                    "CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y",
+                ][..],
+                &[
+                    "# CONFIG_CFI_PERMISSIVE is not set",
+                    "# CONFIG_KASAN is not set",
+                    "# CONFIG_KCSAN is not set",
+                    "# CONFIG_KMSAN is not set",
+                ][..],
+            ),
+        ];
+
+        for (profile, cfg_name, required_lines, disabled_lines) in profiles {
+            let cfg_txt = fs::read_to_string(kmod_dir.join(cfg_name))
+                .unwrap_or_else(|e| panic!("failed reading {cfg_name}: {e}"));
+            for line in required_lines {
+                assert!(
+                    cfg_txt.lines().any(|l| l.trim() == *line),
+                    "{cfg_name} missing required option {line:?}"
+                );
+            }
+            for line in disabled_lines {
+                assert!(
+                    cfg_txt.lines().any(|l| l.trim() == *line),
+                    "{cfg_name} missing mutually-exclusive guard {line:?}"
+                );
+            }
+            assert!(
+                stress_sh.contains(&format!("{profile})")) && stress_sh.contains(cfg_name),
+                "run-qemu-airlock-stress.sh missing profile case {profile:?} -> {cfg_name:?}"
+            );
+        }
+
+        for expected_pattern in [
+            "BUG:\\s*KASAN:",
+            "BUG:\\s*KCSAN:",
+            "BUG:\\s*KMSAN:",
+            "BUG:\\s*KFENCE:",
+            "CFI failure",
+        ] {
+            assert!(
+                stress_sh.contains(expected_pattern),
+                "run-qemu-airlock-stress.sh CRASH_PATTERNS missing {expected_pattern:?}"
+            );
+        }
+    }
 }

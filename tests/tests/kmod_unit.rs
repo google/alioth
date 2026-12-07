@@ -41,7 +41,7 @@ pub mod kapi {
     use std::ops::{Deref, DerefMut};
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     pub const PAGE_SIZE_4K: u64 = 4096;
 
@@ -70,6 +70,10 @@ pub mod kapi {
         ptr: *mut u8,
         pinned_owned: bool,
     }
+
+    // SAFETY: `PhysBlock::ptr` points to heap pages uniquely owned by `MockKernelEnv` and
+    // synchronized under `Mutex<MockKernelEnv>` across scoped test worker threads.
+    unsafe impl Send for PhysBlock {}
 
     pub struct MockKernelEnv {
         next_phys_slot: u64,
@@ -204,11 +208,36 @@ pub mod kapi {
     }
 
     thread_local! {
-        static ENV: RefCell<MockKernelEnv> = RefCell::new(MockKernelEnv::new());
+        static ENV: RefCell<Arc<Mutex<MockKernelEnv>>> =
+            RefCell::new(Arc::new(Mutex::new(MockKernelEnv::new())));
+    }
+
+    pub fn current_env_handle() -> Arc<Mutex<MockKernelEnv>> {
+        ENV.with(|cell| cell.borrow().clone())
+    }
+
+    pub struct EnvAttachGuard {
+        prev: Arc<Mutex<MockKernelEnv>>,
+    }
+
+    impl Drop for EnvAttachGuard {
+        fn drop(&mut self) {
+            let prev = self.prev.clone();
+            ENV.with(|cell| {
+                *cell.borrow_mut() = prev;
+            });
+        }
+    }
+
+    pub fn attach_thread_env(env: Arc<Mutex<MockKernelEnv>>) -> EnvAttachGuard {
+        let prev = ENV.with(|cell| core::mem::replace(&mut *cell.borrow_mut(), env));
+        EnvAttachGuard { prev }
     }
 
     pub fn with_env<R>(f: impl FnOnce(&mut MockKernelEnv) -> R) -> R {
-        ENV.with(|cell| f(&mut cell.borrow_mut()))
+        let env = current_env_handle();
+        let mut guard = env.lock().unwrap();
+        f(&mut guard)
     }
 
     pub fn reset_env() {
@@ -420,22 +449,22 @@ pub mod kapi {
     /// Mock lazy/pinned user RAM arena mapping arbitrary pages or 2 MiB-aligned hugepages to
     /// heap-backed physical frames registered in `MockKernelEnv` (preserving Miri provenance).
     pub struct PinnedUserMem {
-        pages: std::cell::RefCell<Vec<Option<u64>>>,
-        chunks: std::cell::RefCell<Vec<PinnedChunk>>,
+        pages: Mutex<Vec<Option<u64>>>,
+        chunks: Mutex<Vec<PinnedChunk>>,
         allow_2m_hugepages: bool,
     }
 
     impl PinnedUserMem {
         pub fn new(num_pages: usize, allow_2m_hugepages: bool) -> Self {
             Self {
-                pages: std::cell::RefCell::new(vec![None; num_pages]),
-                chunks: std::cell::RefCell::new(Vec::new()),
+                pages: Mutex::new(vec![None; num_pages]),
+                chunks: Mutex::new(Vec::new()),
                 allow_2m_hugepages,
             }
         }
 
         pub fn num_pages(&self) -> usize {
-            self.pages.borrow().len()
+            self.pages.lock().unwrap().len()
         }
 
         pub fn page_phys(&self, page_idx: usize) -> Option<u64> {
@@ -443,7 +472,7 @@ pub mod kapi {
         }
 
         pub fn page_phys_if_present(&self, page_idx: usize) -> Option<u64> {
-            self.pages.borrow().get(page_idx).copied().flatten()
+            self.pages.lock().unwrap().get(page_idx).copied().flatten()
         }
 
         pub fn fault_page_phys(&self, page_idx: usize) -> Option<u64> {
@@ -457,27 +486,27 @@ pub mod kapi {
             page_idx: usize,
             allow_2m: bool,
         ) -> Result<(u64, bool), i32> {
-            let total = self.pages.borrow().len();
+            let mut pages = self.pages.lock().unwrap();
+            let total = pages.len();
             if page_idx >= total {
                 return Err(-14);
             }
-            if let Some(pa) = self.pages.borrow()[page_idx] {
+            if let Some(pa) = pages[page_idx] {
                 return Ok((pa, false));
             }
             if allow_2m && self.allow_2m_hugepages {
                 let block_start = page_idx & !511;
                 if block_start + 512 <= total
-                    && self.pages.borrow()[block_start..block_start + 512]
+                    && pages[block_start..block_start + 512]
                         .iter()
                         .all(Option::is_none)
                 {
                     let (base_phys, _) = with_env(|e| e.alloc_phys_block(512, 512, true))
                         .ok_or(-12)?;
-                    let mut pages = self.pages.borrow_mut();
                     for k in 0..512 {
                         pages[block_start + k] = Some(base_phys + ((k as u64) << 12));
                     }
-                    self.chunks.borrow_mut().push(PinnedChunk {
+                    self.chunks.lock().unwrap().push(PinnedChunk {
                         base_phys,
                         num_pages: 512,
                     });
@@ -485,8 +514,8 @@ pub mod kapi {
                 }
             }
             let (phys, _) = with_env(|e| e.alloc_phys_block(1, 1, true)).ok_or(-12)?;
-            self.pages.borrow_mut()[page_idx] = Some(phys);
-            self.chunks.borrow_mut().push(PinnedChunk {
+            pages[page_idx] = Some(phys);
+            self.chunks.lock().unwrap().push(PinnedChunk {
                 base_phys: phys,
                 num_pages: 1,
             });
@@ -508,7 +537,7 @@ pub mod kapi {
 
     impl Drop for PinnedUserMem {
         fn drop(&mut self) {
-            for ch in self.chunks.borrow_mut().drain(..) {
+            for ch in self.chunks.lock().unwrap().drain(..) {
                 with_env(|e| e.free_phys_block(ch.base_phys, ch.num_pages, true));
             }
         }
@@ -531,8 +560,8 @@ mod tests {
 
     use crate::doorbell::DoorbellTable;
     use crate::kapi::{
-        airlock_kapi_phys_to_virt, assert_no_leaked_pages, reset_env, with_env, PinnedUserMem,
-        PAGE_SIZE_4K,
+        airlock_kapi_phys_to_virt, assert_no_leaked_pages, attach_thread_env, current_env_handle,
+        reset_env, with_env, PinnedUserMem, PAGE_SIZE_4K,
     };
     use crate::lapic::{
         VcpuLapic, DEFAULT_APIC_BASE, MSR_IA32_APIC_BASE, MSR_IA32_TSC_DEADLINE, MSR_KVM_PV_EOI_EN,
@@ -1136,6 +1165,147 @@ mod tests {
             assert!(pvc.try_wrmsr(0, MSR_KVM_SYSTEM_TIME_NEW, ti_straddle | 1, &s2));
             assert_eq!(read_guest_u32(&s2, ti_straddle), 0x3333_4444);
             assert_eq!(read_guest_u32(&s2, next_page), 0xfeed_face);
+        });
+    }
+
+    // =========================================================================
+    // 5. Concurrent lock-free / RCU-style protocol tests (cargo test + Miri)
+    // =========================================================================
+
+    #[test]
+    fn test_lapic_pv_eoi_concurrent_tlb_invalidation_and_delivery() {
+        run_isolated(|| {
+            let env = current_env_handle();
+            let mem = PinnedUserMem::new(16, false);
+            let s2 = Stage2Mmu::new(mem, 0, Stage2Format::Npt).unwrap();
+            let obj_a = s2.mem_alloc(4096, MemAllocFlags::empty()).unwrap();
+            let obj_b = s2.mem_alloc(4096, MemAllocFlags::empty()).unwrap();
+            let pv_gpa = 0x1_0000u64;
+            s2.gpa_map(pv_gpa, 4096, obj_a, 0, GpaMapFlags::RWX | GpaMapFlags::MEM_WB)
+                .unwrap();
+
+            let lapic = VcpuLapic::new(0).unwrap();
+            assert_eq!(
+                lapic.try_wrmsr_pv_eoi(MSR_KVM_PV_EOI_EN, pv_gpa | 1, &s2),
+                Some(Ok(()))
+            );
+
+            std::thread::scope(|scope| {
+                let s2_ref = &s2;
+                let lapic_ref = &lapic;
+                let env_a = env.clone();
+                let env_b = env.clone();
+
+                let mapper = scope.spawn(move || {
+                    let _attach = attach_thread_env(env_a);
+                    for i in 0..48u32 {
+                        let _ = s2_ref.gpa_unmap(pv_gpa, 4096);
+                        let obj = if i % 2 == 0 { obj_b } else { obj_a };
+                        s2_ref
+                            .gpa_map(pv_gpa, 4096, obj, 0, GpaMapFlags::RWX | GpaMapFlags::MEM_WB)
+                            .unwrap();
+                        if lapic_ref.needs_pv_eoi_refresh(s2_ref) {
+                            lapic_ref.refresh_pv_eoi_cache(s2_ref);
+                        }
+                    }
+                });
+
+                let vcpu = scope.spawn(move || {
+                    let _attach = attach_thread_env(env_b);
+                    for _ in 0..48u32 {
+                        lapic_ref.set_irr(0x50);
+                        let _ = lapic_ref.pop_injectable_interrupt(true);
+                        lapic_ref.sync_pv_eoi_to_guest(s2_ref);
+                        lapic_ref.sync_pv_eoi_from_guest(s2_ref);
+                        let _ = lapic_ref.try_wrmsr(X2APIC_EOI, 0);
+                    }
+                });
+
+                mapper.join().unwrap();
+                vcpu.join().unwrap();
+            });
+
+            // Reconcile cached HPA after concurrent TLB generations and verify clean PV-EOI roundtrip.
+            lapic.refresh_pv_eoi_cache(&s2);
+            assert!(!lapic.needs_pv_eoi_refresh(&s2));
+            lapic.set_irr(0x51);
+            assert_eq!(lapic.pop_injectable_interrupt(true), (Some(0x51), false));
+            lapic.sync_pv_eoi_to_guest(&s2);
+            assert_eq!(read_guest_u32(&s2, pv_gpa) & 1, 1);
+            write_guest_u32(&s2, pv_gpa, 0);
+            lapic.sync_pv_eoi_from_guest(&s2);
+            assert_eq!(lapic.try_rdmsr(X2APIC_ISR2), Some(0));
+        });
+    }
+
+    #[test]
+    fn test_doorbell_concurrent_register_unregister_and_match() {
+        run_isolated(|| {
+            let env = current_env_handle();
+            let db = DoorbellTable::new().unwrap();
+            db.register(DoorbellSpec::new(IoSpace::Mmio, 0xfe00_0000, 4, None, 0, 0))
+                .unwrap();
+            db.register(DoorbellSpec::new(
+                IoSpace::Pio,
+                0x03f8,
+                1,
+                Some(0xaa),
+                1,
+                2,
+            ))
+            .unwrap();
+
+            std::thread::scope(|scope| {
+                let db_ref = &db;
+                let env_r = env.clone();
+                let env_p = env.clone();
+                let env_m = env.clone();
+
+                let reader = scope.spawn(move || {
+                    let _attach = attach_thread_env(env_r);
+                    for _ in 0..64u32 {
+                        assert_eq!(
+                            db_ref.match_write(IoSpace::Mmio, 0xfe00_0000, 4, Some(1)),
+                            Some((0, 0))
+                        );
+                        assert_eq!(db_ref.match_pio(0x03f8, 1, 0xaa), Some((1, 2)));
+                    }
+                });
+
+                let pio_writer = scope.spawn(move || {
+                    let _attach = attach_thread_env(env_p);
+                    for i in 0..32u64 {
+                        let port = 0xc000 + i * 4;
+                        db_ref
+                            .register(DoorbellSpec::new(IoSpace::Pio, port, 4, Some(i), 2, 0))
+                            .unwrap();
+                        db_ref.unregister(IoSpace::Pio, port, 4).unwrap();
+                    }
+                });
+
+                let mmio_writer = scope.spawn(move || {
+                    let _attach = attach_thread_env(env_m);
+                    for i in 0..32u64 {
+                        let addr = 0xfe00_1000 + i * 0x10;
+                        db_ref
+                            .register(DoorbellSpec::new(IoSpace::Mmio, addr, 4, None, 3, 1))
+                            .unwrap();
+                        db_ref.unregister(IoSpace::Mmio, addr, 4).unwrap();
+                    }
+                });
+
+                reader.join().unwrap();
+                pio_writer.join().unwrap();
+                mmio_writer.join().unwrap();
+            });
+
+            assert_eq!(
+                db.match_write(IoSpace::Mmio, 0xfe00_0000, 4, Some(1)),
+                Some((0, 0))
+            );
+            assert_eq!(db.match_pio(0x03f8, 1, 0xaa), Some((1, 2)));
+            assert_eq!(db.match_pio(0xc000, 4, 0), None);
+            assert_eq!(db.match_write(IoSpace::Mmio, 0xfe00_1000, 4, None), None);
         });
     }
 }
