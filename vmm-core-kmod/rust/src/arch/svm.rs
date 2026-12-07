@@ -19,7 +19,9 @@ use vmm_core::host::{
 use vmm_core::hw::reg::SegAccess;
 
 use super::FastExit;
-use crate::kapi::{airlock_kapi_svm_run_slice, rdtsc_now, ContigPages};
+use crate::kapi::{
+    airlock_kapi_svm_asid_range, airlock_kapi_svm_run_slice, rdtsc_now, ContigPages,
+};
 use crate::kerr;
 use crate::lapic::VcpuLapic;
 use crate::stage2::Stage2Mmu;
@@ -289,7 +291,8 @@ pub struct SvmSharedTables {
     _msrpm_pages: ContigPages,
     pub iopm_phys: u64,
     pub msrpm_phys: u64,
-    pub nasid: u32,
+    pub asid_min: u32,
+    pub asid_max: u32,
 }
 
 impl SvmSharedTables {
@@ -297,7 +300,14 @@ impl SvmSharedTables {
         if !is_supported() {
             return Err(HvError::Unsupported);
         }
-        let nasid = core::arch::x86_64::__cpuid(0x8000_000a).ebx;
+        let mut asid_min = 0u32;
+        let mut asid_max = 0u32;
+        let rc = unsafe { airlock_kapi_svm_asid_range(&mut asid_min, &mut asid_max) };
+        if rc != 0 || asid_min == 0 || asid_max < asid_min {
+            let nasid = core::arch::x86_64::__cpuid(0x8000_000a).ebx;
+            asid_min = 1;
+            asid_max = nasid.saturating_sub(1).max(1);
+        }
         // Order 2 = 4 contiguous pages (16 KiB >= 12 KiB IOPM); Order 1 = 2 contiguous pages (8 KiB MSRPM).
         let iopm_pages = ContigPages::alloc_order(2).map_err(|_| HvError::NoMemory)?;
         let msrpm_pages = ContigPages::alloc_order(1).map_err(|_| HvError::NoMemory)?;
@@ -332,7 +342,8 @@ impl SvmSharedTables {
             _msrpm_pages: msrpm_pages,
             iopm_phys,
             msrpm_phys,
-            nasid,
+            asid_min,
+            asid_max,
         })
     }
 }
@@ -400,8 +411,14 @@ impl SvmVcpu {
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
 
         let raw_asid = NEXT_ASID.fetch_add(1, Ordering::Relaxed);
-        let usable = shared.nasid.saturating_sub(1).max(1);
-        let asid = 1 + (raw_asid.wrapping_sub(1) % usable);
+        let usable = shared
+            .asid_max
+            .saturating_sub(shared.asid_min)
+            .saturating_add(1)
+            .max(1);
+        let asid = shared
+            .asid_min
+            .saturating_add(raw_asid.wrapping_sub(1) % usable);
         let vcpu_uid = NEXT_SVM_VCPU_UID.fetch_add(1, Ordering::Relaxed);
 
         let mut vcpu = Self {
@@ -983,6 +1000,9 @@ impl SvmVcpu {
         lapic.sync_pv_eoi_from_guest(stage2);
         if aborted < 0 {
             return Err(HvError::HardwareFault);
+        }
+        if aborted == 2 {
+            return Ok(FastExit::YieldFpu);
         }
         if aborted != 0 {
             return Ok(FastExit::HostIntr);

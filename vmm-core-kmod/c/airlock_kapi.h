@@ -81,8 +81,10 @@ void airlock_kapi_kthread_stop(struct airlock_kthread *kt);
  * Returns:
  *   0 = `VMRUN` executed and exited normally (exit details in VMCB)
  *   1 = pre-entry abort (`need_resched`, `signal_pending`, `kthread_should_stop`, or `*kick_flag`)
+ *   2 = yield hoisted guest FPU session (CPU virt ownership lost)
  *  <0 = hardware/reboot SVM failure (fault caught by `_ASM_EXTABLE` or host rebooting)
  */
+int airlock_kapi_svm_asid_range(u32 *out_min, u32 *out_max);
 int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u32 *last_pcpu, u64 vcpu_uid);
@@ -185,13 +187,22 @@ struct airlock_vmx_state {
  * Returns:
  *   0 = guest entered and exited normally (`state->exit_reason` populated)
  *   1 = pre-entry abort (`need_resched`, `signal_pending`, `kthread_should_stop`, or `*kick_flag`)
+ *   2 = yield hoisted guest FPU session (CPU virt ownership lost or cross-CPU VMCS detach needed)
  *  <0 = hardware VMX failure (`VMXON` / `VMPTRLD` / `VMLAUNCH`)
  * Caller must hold guest FPU/`TSC_AUX` via `airlock_kapi_guest_fpu_load`.
  */
+struct airlock_vmx_vmcs_slot;
+u16 airlock_kapi_vmx_alloc_vpid(void);
+void airlock_kapi_vmx_free_vpid(u16 vpid);
+struct airlock_vmx_vmcs_slot *airlock_kapi_vmx_vmcs_alloc(u64 vmcs_pa, void *vmcs_va);
+void airlock_kapi_vmx_prepare_cpu(struct airlock_vmx_vmcs_slot *slot);
+void airlock_kapi_vmx_vmcs_destroy(struct airlock_vmx_vmcs_slot *slot);
+
 int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
                                u64 vmcs_pa, void *vmcs_va,
                                const u32 *kick_flag, u32 *on_cpu_slot,
-                               u8 *vmcs_initialized);
+                               u8 *vmcs_initialized,
+                               struct airlock_vmx_vmcs_slot *vmcs_slot);
 
 /* Executable `.cwasm` W^X code backing (`vmap` + `lookup_address` PAGE_KERNEL_ROX) */
 struct airlock_exec_buf;

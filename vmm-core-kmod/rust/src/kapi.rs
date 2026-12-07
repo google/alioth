@@ -218,6 +218,11 @@ pub struct AirlockKapiBarDesc {
 pub type AirlockEventfdCb = unsafe extern "C" fn(opaque: *mut c_void);
 pub type AirlockKthreadFn = unsafe extern "C" fn(opaque: *mut c_void);
 
+#[repr(C)]
+pub struct AirlockVmxVmcsSlot {
+    _priv: [u8; 0],
+}
+
 #[allow(dead_code)]
 unsafe extern "C" {
     pub fn airlock_kapi_log_info(msg: *const u8, len: usize);
@@ -287,6 +292,7 @@ unsafe extern "C" {
     pub fn airlock_kapi_kthread_should_stop() -> bool;
     pub fn airlock_kapi_kthread_stop(kt: *mut AirlockKthread);
 
+    pub fn airlock_kapi_svm_asid_range(out_min: *mut u32, out_max: *mut u32) -> i32;
     pub fn airlock_kapi_svm_run_slice(
         gprs: *mut u64,
         vmcb_pa: u64,
@@ -297,6 +303,14 @@ unsafe extern "C" {
         vcpu_uid: u64,
     ) -> i32;
 
+    pub fn airlock_kapi_vmx_alloc_vpid() -> u16;
+    pub fn airlock_kapi_vmx_free_vpid(vpid: u16);
+    pub fn airlock_kapi_vmx_vmcs_alloc(
+        vmcs_pa: u64,
+        vmcs_va: *mut c_void,
+    ) -> *mut AirlockVmxVmcsSlot;
+    pub fn airlock_kapi_vmx_prepare_cpu(slot: *mut AirlockVmxVmcsSlot);
+    pub fn airlock_kapi_vmx_vmcs_destroy(slot: *mut AirlockVmxVmcsSlot);
     pub fn airlock_kapi_vmx_run_slice(
         state: *mut AirlockVmxState,
         vmcs_pa: u64,
@@ -304,6 +318,7 @@ unsafe extern "C" {
         kick_flag: *const u32,
         on_cpu_slot: *mut u32,
         vmcs_initialized: *mut u8,
+        vmcs_slot: *mut AirlockVmxVmcsSlot,
     ) -> i32;
 
     pub fn airlock_kapi_copy_from_user(dst: *mut c_void, uaddr: u64, len: usize) -> i32;
@@ -711,6 +726,37 @@ impl Drop for ContigPages {
         if self.phys != 0 {
             unsafe { airlock_kapi_free_contig_pages(self.phys, self.order) };
             self.phys = 0;
+        }
+    }
+}
+
+pub struct VmxVmcsSlot {
+    raw: *mut AirlockVmxVmcsSlot,
+}
+
+unsafe impl Send for VmxVmcsSlot {}
+unsafe impl Sync for VmxVmcsSlot {}
+
+impl VmxVmcsSlot {
+    pub fn alloc(vmcs_pa: u64, vmcs_va: *mut c_void) -> Result<Self, i32> {
+        let raw = unsafe { airlock_kapi_vmx_vmcs_alloc(vmcs_pa, vmcs_va) };
+        if raw.is_null() {
+            return Err(-12);
+        }
+        Ok(Self { raw })
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *mut AirlockVmxVmcsSlot {
+        self.raw
+    }
+}
+
+impl Drop for VmxVmcsSlot {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { airlock_kapi_vmx_vmcs_destroy(self.raw) };
+            self.raw = null_mut();
         }
     }
 }

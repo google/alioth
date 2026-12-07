@@ -41,6 +41,8 @@ pub enum FastExit {
     EmulateHandled,
     /// Guest updated `XCR0` (`XSETBV`) or `MSR_TSC_AUX`; reload hoisted FPU/`TSC_AUX`.
     ReloadGuestFpu,
+    /// CPU virt ownership was lost or a VMX VMCS needs cross-CPU detach outside BH/FPU lock.
+    YieldFpu,
 }
 
 pub enum ArchSharedTables {
@@ -97,6 +99,13 @@ impl ArchVcpu {
         match self {
             Self::Svm(v) => v.configure_vcpu(cpuids),
             Self::Vmx(v) => v.configure_vcpu(cpuids),
+        }
+    }
+
+    #[inline]
+    pub fn prepare_cpu(&self) {
+        if let Self::Vmx(v) = self {
+            v.prepare_cpu();
         }
     }
 

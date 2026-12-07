@@ -53,7 +53,13 @@ impl GuestFpuSession {
         if self.loaded {
             return;
         }
-        let (fpu_buf, guest_xcr0, guest_tsc_aux) = slot.arch.lock().guest_fpu_params();
+        // Detach any migrated VMCS on remote CPUs before `airlock_kapi_guest_fpu_load()` enters
+        // `kernel_fpu_begin_mask()` (`local_bh_disable()` / `in_softirq()`).
+        let (fpu_buf, guest_xcr0, guest_tsc_aux) = {
+            let arch = slot.arch.lock();
+            arch.prepare_cpu();
+            arch.guest_fpu_params()
+        };
         let mut host_xcr0 = 0u64;
         let mut host_tsc_aux = 0u64;
         unsafe {
@@ -282,7 +288,7 @@ impl VcpuRunner {
             match fast_exit {
                 FastExit::HostIntr => {}
                 FastExit::Cpuid | FastExit::EmulateHandled => {}
-                FastExit::ReloadGuestFpu => {
+                FastExit::ReloadGuestFpu | FastExit::YieldFpu => {
                     fpu.put();
                 }
                 FastExit::Hlt => {

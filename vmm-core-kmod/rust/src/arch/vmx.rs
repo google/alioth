@@ -3,7 +3,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
     SegRegAbi, VcpuCommPage, VmEntryAbi, VmExitAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14,
@@ -19,10 +19,11 @@ use vmm_core::hw::reg::SegAccess;
 
 use super::FastExit;
 use crate::kapi::{
+    airlock_kapi_vmx_alloc_vpid, airlock_kapi_vmx_free_vpid, airlock_kapi_vmx_prepare_cpu,
     airlock_kapi_vmx_run_slice, rdtsc_now, AirlockVmxSeg, AirlockVmxState, ContigPages,
-    AIRLOCK_VMX_DIRTY_ALL, AIRLOCK_VMX_DIRTY_CRS, AIRLOCK_VMX_DIRTY_DT, AIRLOCK_VMX_DIRTY_EPTP,
-    AIRLOCK_VMX_DIRTY_MSRS, AIRLOCK_VMX_DIRTY_RIP_RFLAGS, AIRLOCK_VMX_DIRTY_RSP,
-    AIRLOCK_VMX_DIRTY_SEGS, AIRLOCK_VMX_DIRTY_TSC_OFFSET,
+    VmxVmcsSlot, AIRLOCK_VMX_DIRTY_ALL, AIRLOCK_VMX_DIRTY_CRS, AIRLOCK_VMX_DIRTY_DT,
+    AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_MSRS, AIRLOCK_VMX_DIRTY_RIP_RFLAGS,
+    AIRLOCK_VMX_DIRTY_RSP, AIRLOCK_VMX_DIRTY_SEGS, AIRLOCK_VMX_DIRTY_TSC_OFFSET,
 };
 use crate::kerr;
 use crate::lapic::VcpuLapic;
@@ -137,7 +138,6 @@ const EXIT_REASON_INVVPID: u32 = 53;
 const EXIT_REASON_WBINVD: u32 = 54;
 const EXIT_REASON_XSETBV: u32 = 55;
 
-static NEXT_VPID: AtomicU16 = AtomicU16::new(1);
 static NEXT_VMX_VCPU_UID: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
@@ -373,6 +373,7 @@ fn host_xcr0_allow_mask() -> u64 {
 }
 
 pub struct VmxVcpu {
+    vmcs_slot: VmxVmcsSlot,
     vmcs_page: ContigPages,
     fpu_page: ContigPages,
     state: AirlockVmxState,
@@ -384,15 +385,32 @@ pub struct VmxVcpu {
     cpuids: Vec<HvArchFeature>,
 }
 
+impl Drop for VmxVcpu {
+    fn drop(&mut self) {
+        if self.state.vpid != 0 {
+            unsafe { airlock_kapi_vmx_free_vpid(self.state.vpid) };
+            self.state.vpid = 0;
+        }
+    }
+}
+
 impl VmxVcpu {
     pub fn new(shared: &VmxSharedTables, eptp: u64) -> HvResult<Self> {
         let vmcs_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
+        let vmcs_slot = VmxVmcsSlot::alloc(vmcs_page.phys(), vmcs_page.virt() as *mut c_void)
+            .map_err(|_| HvError::NoMemory)?;
 
-        let mut vpid = NEXT_VPID.fetch_add(1, Ordering::Relaxed);
-        if vpid == 0 {
-            vpid = NEXT_VPID.fetch_add(1, Ordering::Relaxed).max(1);
-        }
+        let mut proc2_ctls = shared.ctls.proc2_ctls;
+        let vpid = if (proc2_ctls & SECONDARY_EXEC_ENABLE_VPID) != 0 {
+            let alloc = unsafe { airlock_kapi_vmx_alloc_vpid() };
+            if alloc == 0 {
+                proc2_ctls &= !SECONDARY_EXEC_ENABLE_VPID;
+            }
+            alloc
+        } else {
+            0
+        };
         let vcpu_uid = NEXT_VMX_VCPU_UID.fetch_add(1, Ordering::Relaxed);
 
         let mut st = AirlockVmxState::default();
@@ -400,12 +418,13 @@ impl VmxVcpu {
         st.vcpu_uid = vcpu_uid;
         st.pin_ctls = shared.ctls.pin_ctls;
         st.proc_ctls = shared.ctls.proc_ctls;
-        st.proc2_ctls = shared.ctls.proc2_ctls;
+        st.proc2_ctls = proc2_ctls;
         st.exit_ctls = shared.ctls.exit_ctls;
         st.entry_ctls_base = shared.ctls.entry_ctls_base;
         st.vpid = vpid;
 
         let mut vcpu = Self {
+            vmcs_slot,
             vmcs_page,
             fpu_page,
             state: st,
@@ -522,6 +541,11 @@ impl VmxVcpu {
     pub fn configure_vcpu(&mut self, cpuids: &mut Vec<HvArchFeature>) -> HvResult<()> {
         core::mem::swap(&mut self.cpuids, cpuids);
         Ok(())
+    }
+
+    #[inline]
+    pub fn prepare_cpu(&self) {
+        unsafe { airlock_kapi_vmx_prepare_cpu(self.vmcs_slot.as_ptr()) };
     }
 
     #[inline]
@@ -1016,14 +1040,18 @@ impl VmxVcpu {
                 lapic.kick_flag_ptr(),
                 lapic.on_cpu_mut_ptr(),
                 &mut self.vmcs_initialized,
+                self.vmcs_slot.as_ptr(),
             )
         };
         lapic.sync_pv_eoi_from_guest(stage2);
-        if rc == 1 {
-            return Ok(FastExit::HostIntr);
-        }
         if rc < 0 {
             return Err(HvError::HardwareFault);
+        }
+        if rc == 2 {
+            return Ok(FastExit::YieldFpu);
+        }
+        if rc != 0 {
+            return Ok(FastExit::HostIntr);
         }
 
         // Re-inject any event whose IDT delivery was interrupted by an EPT violation / VM-exit.
