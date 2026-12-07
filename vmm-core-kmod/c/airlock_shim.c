@@ -85,7 +85,7 @@
 
 #include "airlock_kapi.h"
 
-extern int airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa);
+extern int airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa, int do_host_vmsave);
 extern int airlock_vmx_vmenter(u64 *gprs, int launched);
 static u64 airlock_wasm_sleep_begin(void);
 static void airlock_wasm_sleep_end(u64 saved);
@@ -150,6 +150,11 @@ static DEFINE_PER_CPU(struct airlock_tlb_owners, airlock_vmx_vpid_owners);
 static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
 static DEFINE_PER_CPU(bool, airlock_bp_spec_reduce_set);
+struct airlock_host_vmsave_cache {
+    struct task_struct *task;
+    unsigned long csw;
+};
+static DEFINE_PER_CPU(struct airlock_host_vmsave_cache, airlock_host_vmsave_cache);
 static bool airlock_rebooting;
 static u64 airlock_guest_xsave_mask = 0x1ULL;
 
@@ -399,6 +404,8 @@ static int airlock_alloc_percpu_areas(void)
         }
         INIT_LIST_HEAD(&per_cpu(airlock_loaded_vmcss, cpu));
         per_cpu(airlock_current_vmcs_pa, cpu) = ~0ULL;
+        per_cpu(airlock_host_vmsave_cache, cpu).task = NULL;
+        per_cpu(airlock_host_vmsave_cache, cpu).csw = 0;
         INIT_CSD(&per_cpu(airlock_kick_csd, cpu), airlock_kick_ipi_noop, NULL);
         raw_spin_lock_init(&per_cpu(airlock_kick_csd_lock, cpu));
     }
@@ -544,6 +551,7 @@ static void airlock_syscore_resume(void *data)
         return;
 
     this_cpu_write(airlock_bp_spec_reduce_set, false);
+    this_cpu_write(airlock_host_vmsave_cache.task, NULL);
     if (!READ_ONCE(virt_rebooting) && !READ_ONCE(airlock_rebooting) &&
         READ_ONCE(airlock_virt_active_vms_fast) > 0)
         airlock_virt_claim_this_cpu(NULL);
@@ -582,6 +590,8 @@ static int airlock_alloc_percpu_areas(void)
         per_cpu(airlock_hsave_pa, cpu) = page_to_phys(hs);
         per_cpu(airlock_host_vmsave_pa, cpu) = page_to_phys(vms);
         per_cpu(airlock_vmxon_pa, cpu) = page_to_phys(vx);
+        per_cpu(airlock_host_vmsave_cache, cpu).task = NULL;
+        per_cpu(airlock_host_vmsave_cache, cpu).csw = 0;
         INIT_CSD(&per_cpu(airlock_kick_csd, cpu), airlock_kick_ipi_noop, NULL);
         raw_spin_lock_init(&per_cpu(airlock_kick_csd_lock, cpu));
     }
@@ -639,6 +649,7 @@ static void airlock_svm_release_this_cpu(void *unused)
     u64 efer = 0;
 
     (void)unused;
+    per_cpu(airlock_host_vmsave_cache, cpu).task = NULL;
     if (!per_cpu(airlock_svm_owned, cpu))
         return;
 
@@ -741,6 +752,7 @@ static void airlock_syscore_resume(void *data)
         return;
 
     this_cpu_write(airlock_bp_spec_reduce_set, false);
+    this_cpu_write(airlock_host_vmsave_cache.task, NULL);
     if (!READ_ONCE(airlock_rebooting) &&
         READ_ONCE(airlock_svm_active_vms_fast) > 0 &&
         !READ_ONCE(airlock_svm_kvm_present))
@@ -1143,7 +1155,9 @@ fault:
     return;
 }
 
-static __always_inline int airlock_svm_enter_once(u64 *gprs, u64 vmcb_pa, u64 my_vmsave)
+static __always_inline int airlock_svm_enter_once(u64 *gprs, u64 vmcb_pa,
+                                                  u64 my_vmsave,
+                                                  int do_host_vmsave)
 {
     int vm_rc = airlock_clgi_safe();
 
@@ -1151,7 +1165,7 @@ static __always_inline int airlock_svm_enter_once(u64 *gprs, u64 vmcb_pa, u64 my
         raw_local_irq_enable();
 
         amd_clear_divider();
-        vm_rc = airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave);
+        vm_rc = airlock_svm_vmrun(gprs, vmcb_pa, my_vmsave, do_host_vmsave);
 
         if (vm_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
             wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
@@ -1215,6 +1229,9 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
         } else {
 #endif
             u64 my_vmsave = per_cpu(airlock_host_vmsave_pa, cpu);
+            struct airlock_host_vmsave_cache *vc = this_cpu_ptr(&airlock_host_vmsave_cache);
+            unsigned long csw = current->nvcsw + current->nivcsw;
+            int do_host_vmsave = (vc->task != current || vc->csw != csw) ? 1 : 0;
             u32 guest_asid = *(const u32 *)((const u8 *)vmcb_va + AIRLOCK_VMCB_GUEST_ASID_OFFSET);
             u64 *asid_owner = &this_cpu_ptr(&airlock_svm_asid_owners)
                                    ->owner[guest_asid & (AIRLOCK_TLB_OWNER_SLOTS - 1)];
@@ -1246,7 +1263,7 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
              * mask physical interrupts with GIF=0 (`clgi`) while setting RFLAGS.IF=1
              * so VMRUN records host IF=1 in shared HSAVE for V_INTR_MASKING exits.
              */
-            vm_rc = airlock_svm_enter_once(gprs, vmcb_pa, my_vmsave);
+            vm_rc = airlock_svm_enter_once(gprs, vmcb_pa, my_vmsave, do_host_vmsave);
 #else /* !X86_VIRT_ARBITER_API */
             if (likely(this_cpu_read(airlock_svm_owned))) {
                 if (*last_pcpu != cpu || *asid_owner != vcpu_uid)
@@ -1254,7 +1271,7 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                 *last_pcpu = cpu;
                 *asid_owner = vcpu_uid;
 
-                vm_rc = airlock_svm_enter_once(gprs, vmcb_pa, my_vmsave);
+                vm_rc = airlock_svm_enter_once(gprs, vmcb_pa, my_vmsave, do_host_vmsave);
             } else {
                 u64 orig_efer = 0, orig_hsave = 0;
                 u64 def_tsc_ratio = SVM_TSC_RATIO_DEFAULT;
@@ -1285,7 +1302,7 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
                 if (orig_hsave != my_hsave)
                     wrmsrq(MSR_VM_HSAVE_PA, my_hsave);
 
-                vm_rc = airlock_svm_enter_once(gprs, vmcb_pa, my_vmsave);
+                vm_rc = airlock_svm_enter_once(gprs, vmcb_pa, my_vmsave, do_host_vmsave);
 
                 if (unlikely(orig_tsc_ratio != def_tsc_ratio))
                     airlock_svm_write_tsc_ratio(orig_tsc_ratio);
@@ -1296,8 +1313,14 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
             }
 #endif /* X86_VIRT_ARBITER_API */
 
-            if (vm_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_EXIT_TO_USER))
-                this_cpu_write(x86_ibpb_exit_to_user, true);
+            if (likely(vm_rc == 0)) {
+                vc->task = current;
+                vc->csw = csw;
+                if (cpu_feature_enabled(X86_FEATURE_IBPB_EXIT_TO_USER))
+                    this_cpu_write(x86_ibpb_exit_to_user, true);
+            } else {
+                vc->task = NULL;
+            }
 
             /*
              * MSR_IA32_SPEC_CTRL (0x48) is intercepted in Airlock's MSRPM so
@@ -1575,6 +1598,7 @@ static void airlock_release_virt_cpu(void)
 #endif
     this_cpu_write(airlock_current_vmcs_pa, ~0ULL);
     this_cpu_write(airlock_bp_spec_reduce_set, false);
+    this_cpu_write(airlock_host_vmsave_cache.task, NULL);
 }
 
 static void airlock_vmx_clear_slot_local(struct airlock_vmx_vmcs_slot *slot)
@@ -1615,6 +1639,7 @@ static void airlock_virt_release_this_cpu(void *unused)
 #ifdef CONFIG_USER_RETURN_NOTIFIER
     airlock_tsc_aux_drop_this_cpu();
 #endif
+    this_cpu_write(airlock_host_vmsave_cache.task, NULL);
     if (airlock_virt_feat == X86_FEATURE_VMX)
         airlock_vmx_clear_local_loaded_vmcss();
 
@@ -1639,6 +1664,7 @@ static void airlock_emergency_disable_virt_cpu(void)
     }
     this_cpu_write(airlock_virt_cpu_ref, false);
     this_cpu_write(airlock_bp_spec_reduce_set, false);
+    this_cpu_write(airlock_host_vmsave_cache.task, NULL);
 }
 
 static void airlock_vmx_detach_slot(struct airlock_vmx_vmcs_slot *slot, bool keep_if_current)

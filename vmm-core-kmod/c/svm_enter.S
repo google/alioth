@@ -11,10 +11,11 @@
 .section .noinstr.text, "ax"
 
 /*
- * int airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa)
+ * int airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa, int do_host_vmsave)
  *   %rdi = gprs ([u64; 16])
  *   %rsi = vmcb_pa
  *   %rdx = host_vmsave_pa
+ *   %ecx = do_host_vmsave (non-zero => execute `vmsave` on host_vmsave_pa)
  *
  * Returns:
  *   0       = VMRUN executed and exited normally
@@ -36,8 +37,11 @@ SYM_FUNC_START(airlock_svm_vmrun)
 	push %rsi		/* [rsp + 8]  = vmcb_pa        */
 	push %rdi		/* [rsp + 0]  = gprs           */
 
+	test %ecx, %ecx
+	jz   .Lskip_host_vmsave
 	mov  16(%rsp), %rax
 1:	vmsave %rax
+.Lskip_host_vmsave:
 
 	mov   8(%rsp), %rax
 2:	vmload %rax
