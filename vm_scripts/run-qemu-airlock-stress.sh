@@ -58,7 +58,7 @@ Options:
   --no-balloon          Disable virtio-balloon-pci
   --debug-kernel        Use sanitizer debug L1 kernel + airlock.ko (default)
   --normal-kernel       Use normal target/linux-kbuild L1 kernel + target/airlock/airlock.ko
-  --sanitizer-profile P Debug sanitizer profile: kasan | kcsan | kmemleak | syzkaller (default: kasan)
+  --sanitizer-profile P Debug sanitizer profile: kasan | kcsan | kmemleak | kmsan | kcfi | syzkaller (default: kasan)
   --fault-inject-sweep N
                         Run deterministic FAILSLAB/FAIL_PAGE_ALLOC fail-nth=1..N sweep before stress
   --duration SECS       Active stress duration after boot validation (default: 60)
@@ -172,9 +172,9 @@ require_pos_int "--reload-cycles" "$RELOAD_CYCLES"
 require_nonneg_int "--pcp-high-fraction" "$PCP_HIGH_FRACTION"
 require_nonneg_int "--fault-inject-sweep" "$FAULT_INJECT_SWEEP"
 case "$SANITIZER_PROFILE" in
-    kasan|kcsan|kmemleak|syzkaller) ;;
+    kasan|kcsan|kmemleak|kmsan|kcfi|syzkaller) ;;
     *)
-        echo "run-qemu-airlock-stress: invalid --sanitizer-profile '$SANITIZER_PROFILE' (expected kasan|kcsan|kmemleak|syzkaller)" >&2
+        echo "run-qemu-airlock-stress: invalid --sanitizer-profile '$SANITIZER_PROFILE' (expected kasan|kcsan|kmemleak|kmsan|kcfi|syzkaller)" >&2
         exit 2
         ;;
 esac
@@ -242,6 +242,7 @@ for f in \
 done
 
 if [ "$DEBUG_KERNEL" -eq 1 ]; then
+    USE_CLANG=0
     case "$SANITIZER_PROFILE" in
         kasan)
             KDIR="$REPO_ROOT/target/linux-kbuild-stress"
@@ -261,6 +262,20 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
             STRESS_CONFIGS=("$REPO_ROOT/vmm-core-kmod/l1-stress-kmemleak.config")
             PROFILE_DESC="KMEMLEAK/SLUB_DEBUG"
             ;;
+        kmsan)
+            KDIR="$REPO_ROOT/target/linux-kbuild-kmsan"
+            KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-kmsan"
+            STRESS_CONFIGS=("$REPO_ROOT/vmm-core-kmod/l1-stress-kmsan.config")
+            PROFILE_DESC="KMSAN/UBSAN"
+            USE_CLANG=1
+            ;;
+        kcfi)
+            KDIR="$REPO_ROOT/target/linux-kbuild-kcfi"
+            KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-kcfi"
+            STRESS_CONFIGS=("$REPO_ROOT/vmm-core-kmod/l1-stress-kcfi.config")
+            PROFILE_DESC="KCFI+KFENCE+Hardening"
+            USE_CLANG=1
+            ;;
         syzkaller)
             KDIR="$REPO_ROOT/target/linux-kbuild-syz"
             KMOD_OUT="$REPO_ROOT/target/vmm-core-kmod-syz"
@@ -271,6 +286,36 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
             PROFILE_DESC="Syzkaller KCOV+KASAN+FaultInject"
             ;;
     esac
+    KBUILD_MAKE_ARGS=()
+    if [ "$USE_CLANG" -eq 1 ]; then
+        if [ -n "${LLVM:-}" ]; then
+            KBUILD_MAKE_ARGS+=("LLVM=$LLVM")
+        elif [ -n "${CC:-}" ]; then
+            KBUILD_MAKE_ARGS+=("CC=$CC")
+        elif command -v ld.lld >/dev/null 2>&1 && command -v llvm-ar >/dev/null 2>&1; then
+            KBUILD_MAKE_ARGS+=("LLVM=1")
+        else
+            CLANG_BIN="$(command -v clang || true)"
+            if [ -z "$CLANG_BIN" ]; then
+                echo "run-qemu-airlock-stress: clang not found for profile '$SANITIZER_PROFILE'" >&2
+                exit 1
+            fi
+            KBUILD_MAKE_ARGS+=("CC=$CLANG_BIN" "HOSTCC=$CLANG_BIN" "LD=ld")
+            for d in /usr/lib/llvm-21/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin; do
+                if [ -x "$d/llvm-ar" ] && [ -x "$d/llvm-nm" ]; then
+                    KBUILD_MAKE_ARGS+=(
+                        "AR=$d/llvm-ar"
+                        "NM=$d/llvm-nm"
+                        "OBJCOPY=$d/llvm-objcopy"
+                        "OBJDUMP=$d/llvm-objdump"
+                        "READELF=$d/llvm-readelf"
+                        "STRIP=$d/llvm-strip"
+                    )
+                    break
+                fi
+            done
+        fi
+    fi
     L1_KERNEL="$KMOD_OUT/bzImage"
     AIRLOCK_KO="$KMOD_OUT/airlock.ko"
     mkdir -p "$KDIR" "$KMOD_OUT"
@@ -294,8 +339,8 @@ if [ "$DEBUG_KERNEL" -eq 1 ]; then
                 "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
                 "${STRESS_CONFIGS[@]}" >/dev/null
         )
-        make -C "$LINUX_SRC" O="$KDIR" olddefconfig >/dev/null
-        make -C "$LINUX_SRC" O="$KDIR" -j"$(nproc)" bzImage modules >/dev/null
+        make -C "$LINUX_SRC" O="$KDIR" "${KBUILD_MAKE_ARGS[@]}" olddefconfig >/dev/null
+        make -C "$LINUX_SRC" O="$KDIR" "${KBUILD_MAKE_ARGS[@]}" -j"$(nproc)" bzImage modules >/dev/null
         cp -f "$KDIR/arch/x86/boot/bzImage" "$L1_KERNEL"
         echo "$KCFG_STAMP" > "$KCFG_STAMP_FILE"
     else
@@ -1384,7 +1429,7 @@ if [ -r /sys/kernel/debug/kmemleak ]; then
 fi
 free -m
 echo "=== L1 DMESG SUMMARY ==="
-dmesg | grep -E "airlock:|BUG:|WARNING:|KASAN:|KCSAN:|UBSAN:|DMA-API:|ODEBUG:|unreferenced object|possible circular locking|inconsistent lock state|INFO:|Call Trace|Oops|panic|soft lockup|hung_task|atomic|DMAR|virtio_iommu" | tail -n 120 || true
+dmesg | grep -E "airlock:|BUG:|WARNING:|KASAN:|KCSAN:|KMSAN:|KFENCE:|CFI failure|UBSAN:|DMA-API:|ODEBUG:|unreferenced object|possible circular locking|inconsistent lock state|INFO:|Call Trace|Oops|panic|soft lockup|hung_task|atomic|DMAR|virtio_iommu" | tail -n 120 || true
 echo "STRESS_TEARDOWN_DONE"
 poweroff -f
 """
@@ -1467,6 +1512,9 @@ CRASH_PATTERNS = [
     ("KERNEL_BUG", re.compile(r"\bBUG:\s")),
     ("KASAN", re.compile(r"BUG:\s*KASAN:|KASAN:")),
     ("KCSAN", re.compile(r"BUG:\s*KCSAN:")),
+    ("KMSAN", re.compile(r"BUG:\s*KMSAN:")),
+    ("KFENCE", re.compile(r"BUG:\s*KFENCE:")),
+    ("CFI", re.compile(r"\bCFI failure\b")),
     ("UBSAN", re.compile(r"\bUBSAN:")),
     ("DMA_API_DEBUG", re.compile(r"\bDMA-API:(?! preallocated \d+ debug entries| debugging enabled by kernel config| dma_debug_entry pool grown to )")),
     ("DEBUG_OBJECTS", re.compile(r"\bODEBUG:")),

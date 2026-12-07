@@ -302,7 +302,31 @@ fi
 
 KBUILD_ARGS=()
 if has_kcfg CONFIG_CC_IS_CLANG && [[ -z "${LLVM:-}" && -z "${CC:-}" ]]; then
-    KBUILD_ARGS+=("LLVM=1")
+    if command -v ld.lld >/dev/null 2>&1 && command -v llvm-ar >/dev/null 2>&1; then
+        KBUILD_ARGS+=("LLVM=1")
+    else
+        CLANG_BIN="$(command -v clang || true)"
+        LLVM_BIN=""
+        for d in /usr/lib/llvm-21/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin; do
+            if [[ -x "$d/llvm-ar" && -x "$d/llvm-nm" ]]; then
+                LLVM_BIN="$d"
+                break
+            fi
+        done
+        if [[ -n "$CLANG_BIN" ]]; then
+            KBUILD_ARGS+=("CC=$CLANG_BIN" "HOSTCC=$CLANG_BIN" "LD=ld")
+        fi
+        if [[ -n "$LLVM_BIN" ]]; then
+            KBUILD_ARGS+=(
+                "AR=$LLVM_BIN/llvm-ar"
+                "NM=$LLVM_BIN/llvm-nm"
+                "OBJCOPY=$LLVM_BIN/llvm-objcopy"
+                "OBJDUMP=$LLVM_BIN/llvm-objdump"
+                "READELF=$LLVM_BIN/llvm-readelf"
+                "STRIP=$LLVM_BIN/llvm-strip"
+            )
+        fi
+    fi
 fi
 
 echo "[airlock-build] Linking out-of-tree airlock.ko via Kbuild ..."

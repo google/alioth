@@ -395,14 +395,8 @@ impl CachedCwasm {
         evicted
     }
 
-    fn build_entry(
-        sha256: [u8; 32],
-        byte_len: usize,
-        file_id: Option<AirlockFileId>,
-        code_backing: CwasmCodeBacking,
-    ) -> Result<Arc<Self>, String> {
-        crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
-
+    #[inline(never)]
+    fn build_wasm_engine(code_backing: &CwasmCodeBacking) -> Result<Engine, String> {
         let mut config = Config::new();
         config.wasm_threads(true);
         config.shared_memory(true);
@@ -426,24 +420,42 @@ impl CachedCwasm {
             config.detect_host_feature(detect_x86_host_feature);
         }
 
-        let engine = Engine::new(&config).map_err(|e| format!("Engine::new failed: {e}"))?;
-        let module = unsafe { Module::deserialize_raw(&engine, code_backing.non_null_slice()) }
-            .map_err(|e| format!("Module::deserialize_raw failed: {e}"))?;
+        Engine::new(&config).map_err(|e| format!("Engine::new failed: {e}"))
+    }
 
-        let mut found_mem_ty = None;
+    #[inline(never)]
+    fn deserialize_cwasm_module(
+        engine: &Engine,
+        code_backing: &CwasmCodeBacking,
+    ) -> Result<Module, String> {
+        unsafe { Module::deserialize_raw(engine, code_backing.non_null_slice()) }
+            .map_err(|e| format!("Module::deserialize_raw failed: {e}"))
+    }
+
+    #[inline(never)]
+    fn extract_shared_memory_ty(module: &Module) -> Result<MemoryType, String> {
         for imp in module.imports() {
             if imp.module() == "env" && imp.name() == "memory" {
                 if let ExternType::Memory(ty) = imp.ty() {
-                    found_mem_ty = Some(ty);
-                    break;
+                    return Ok(ty);
                 }
             }
         }
-        let memory_ty = match found_mem_ty {
-            Some(ty) => ty,
-            None => MemoryType::shared(17, 16384)
-                .map_err(|e| format!("MemoryType::shared failed: {e}"))?,
-        };
+        MemoryType::shared(17, 16384).map_err(|e| format!("MemoryType::shared failed: {e}"))
+    }
+
+    #[inline(never)]
+    fn build_entry(
+        sha256: [u8; 32],
+        byte_len: usize,
+        file_id: Option<AirlockFileId>,
+        code_backing: CwasmCodeBacking,
+    ) -> Result<Arc<Self>, String> {
+        crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
+
+        let engine = Self::build_wasm_engine(&code_backing)?;
+        let module = Self::deserialize_cwasm_module(&engine, &code_backing)?;
+        let memory_ty = Self::extract_shared_memory_ty(&module)?;
 
         Ok(Arc::new(Self {
             file_id,
@@ -456,6 +468,7 @@ impl CachedCwasm {
         }))
     }
 
+    #[inline(never)]
     fn load_file_miss_locked(
         cache: &mut Vec<Arc<Self>>,
         file: &KernelFile,

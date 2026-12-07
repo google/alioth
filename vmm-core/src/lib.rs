@@ -20,8 +20,8 @@ extern crate std;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
+use zerocopy::FromZeroes;
 
 use crate::host::abi::{
     ARCH_AARCH64, ARCH_X86_64, EXEC_TYPE_LINUX, EXEC_TYPE_LINUX_ARM64, EXEC_TYPE_PVH,
@@ -51,8 +51,9 @@ pub mod wasm;
 pub fn read_boot_config(
     bridge: &dyn VmmCoreBridge,
 ) -> Result<(CoreBootInfo, Vec<VirtioDeviceSpec>), host::HvError> {
-    let mut raw_boot = ShmBootInfo::default();
-    let mut raw_devs = vec![ShmVirtioDeviceSpec::default(); MAX_VIRTIO_DEVS];
+    let mut raw_boot = ShmBootInfo::new_box_zeroed();
+    raw_boot.guest_arch = ARCH_X86_64;
+    let mut raw_devs = ShmVirtioDeviceSpec::new_vec_zeroed(MAX_VIRTIO_DEVS);
     let num_devs = bridge.boot_info(&mut raw_boot, &mut raw_devs)?;
     raw_devs.truncate(num_devs);
 

@@ -4,11 +4,13 @@
 pub mod svm;
 pub mod vmx;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use vmm_core::host::abi::VcpuCommPage;
 use vmm_core::host::{HvArchFeature, HvError, HvResult, RegEntry};
 
+use crate::kapi::try_box;
 use crate::lapic::VcpuLapic;
 use crate::stage2::{Stage2Format, Stage2Mmu};
 
@@ -65,17 +67,29 @@ impl ArchSharedTables {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
 pub enum ArchVcpu {
-    Svm(svm::SvmVcpu),
-    Vmx(vmx::VmxVcpu),
+    Svm(Box<svm::SvmVcpu>),
+    Vmx(Box<vmx::VmxVcpu>),
 }
 
 impl ArchVcpu {
+    #[inline(never)]
+    fn new_svm(t: &svm::SvmSharedTables, npt_root_pa: u64) -> HvResult<Self> {
+        let v = try_box(svm::SvmVcpu::new(t, npt_root_pa)?).map_err(|_| HvError::NoMemory)?;
+        Ok(Self::Svm(v))
+    }
+
+    #[inline(never)]
+    fn new_vmx(t: &vmx::VmxSharedTables, eptp: u64) -> HvResult<Self> {
+        let v = try_box(vmx::VmxVcpu::new(t, eptp)?).map_err(|_| HvError::NoMemory)?;
+        Ok(Self::Vmx(v))
+    }
+
+    #[inline(never)]
     pub fn new(shared: &ArchSharedTables, npt_root_pa: u64) -> HvResult<Self> {
         match shared {
-            ArchSharedTables::Svm(t) => Ok(Self::Svm(svm::SvmVcpu::new(t, npt_root_pa)?)),
-            ArchSharedTables::Vmx(t) => Ok(Self::Vmx(vmx::VmxVcpu::new(t, npt_root_pa)?)),
+            ArchSharedTables::Svm(t) => Self::new_svm(t, npt_root_pa),
+            ArchSharedTables::Vmx(t) => Self::new_vmx(t, npt_root_pa),
         }
     }
 

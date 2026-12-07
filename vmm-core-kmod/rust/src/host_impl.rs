@@ -45,6 +45,7 @@ pub struct VcpuSlot {
 }
 
 impl VcpuSlot {
+    #[inline(never)]
     pub fn new(vcpu_id: u32, shared: &ArchSharedTables, npt_root_pa: u64) -> HvResult<Self> {
         let arch = KernelSpinLock::new(LockClass::VcpuArch, ArchVcpu::new(shared, npt_root_pa)?)
             .map_err(|_| HvError::NoMemory)?;
@@ -53,6 +54,16 @@ impl VcpuSlot {
             arch,
             lapic: VcpuLapic::new(vcpu_id)?,
         })
+    }
+
+    #[inline(never)]
+    pub fn new_arc(
+        vcpu_id: u32,
+        shared: &ArchSharedTables,
+        npt_root_pa: u64,
+    ) -> HvResult<Arc<Self>> {
+        let boxed = try_box(Self::new(vcpu_id, shared, npt_root_pa)?).map_err(|_| HvError::NoMemory)?;
+        Ok(Arc::from(boxed))
     }
 }
 
@@ -122,7 +133,7 @@ impl LinuxHvCore {
         let mut vcpus = self.vcpus.lock();
         while vcpus.len() <= idx {
             let next_id = vcpus.len() as u32;
-            let slot = Arc::new(VcpuSlot::new(next_id, &self.arch_tables, npt_root)?);
+            let slot = VcpuSlot::new_arc(next_id, &self.arch_tables, npt_root)?;
             let raw_ptr = Arc::as_ptr(&slot) as usize;
             vcpus.push(slot);
             self.vcpu_ptrs[next_id as usize].store(raw_ptr, Ordering::Release);

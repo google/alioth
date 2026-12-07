@@ -29,6 +29,7 @@
 #include <linux/iommu.h>
 #include <linux/iversion.h>
 #include <linux/kcov.h>
+#include <linux/kmsan-checks.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
 #include <linux/lockdep.h>
@@ -83,11 +84,16 @@ static void airlock_wasm_sleep_end(u64 saved);
 
 void airlock_kapi_log_info(const char *msg, size_t len)
 {
+    /* `msg` may live in an uninstrumented Rust stack buffer (`StackBuf`). */
+    if (msg && len)
+        kmsan_unpoison_memory(msg, len);
     pr_info("%.*s\n", (int)len, msg);
 }
 
 void airlock_kapi_log_err(const char *msg, size_t len)
 {
+    if (msg && len)
+        kmsan_unpoison_memory(msg, len);
     pr_err("%.*s\n", (int)len, msg);
 }
 
@@ -95,15 +101,18 @@ void *airlock_kapi_alloc(size_t size, size_t align, bool zeroed)
 {
     size_t req = size ? size : 1;
     gfp_t gfp = (in_atomic() ? GFP_ATOMIC : GFP_KERNEL) | (zeroed ? __GFP_ZERO : 0);
+    void *ptr;
 
     if (align > ARCH_KMALLOC_MINALIGN) {
         if (align > PAGE_SIZE)
             return NULL;
         req = ALIGN(req, align);
     }
-    if (in_atomic())
-        return kmalloc(req, gfp);
-    return kvmalloc(req, gfp);
+    ptr = in_atomic() ? kmalloc(req, gfp) : kvmalloc(req, gfp);
+    /* Rust `#[global_allocator]` initializes heap allocations without KMSAN instrumentation. */
+    if (ptr && !zeroed)
+        kmsan_unpoison_memory(ptr, req);
+    return ptr;
 }
 
 void airlock_kapi_free(void *ptr)
@@ -507,6 +516,8 @@ int airlock_kapi_kthread_spawn(airlock_kthread_fn_t fn, void *opaque,
     kt->kcov_handle = kcov_common_handle();
 #endif
 
+    if (name && name_len)
+        kmsan_unpoison_memory(name, name_len);
     task = kthread_create_on_node(airlock_kthread_entry, kt, NUMA_NO_NODE,
                                   "%.*s", (int)name_len, name);
     if (IS_ERR(task)) {

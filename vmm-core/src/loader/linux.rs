@@ -169,7 +169,7 @@ pub fn load(
     cmd_line: Option<&str>,
     initramfs: Option<&mut PayloadReader<'_>>,
 ) -> Result<InitState, Error> {
-    let mut boot_params = BootParams::new_zeroed();
+    let mut boot_params = BootParams::new_box_zeroed();
     let kernel_len = kernel.size();
     kernel.seek_to(SETUP_HEADER_OFFSET);
     kernel.read_exact_into(boot_params.hdr.as_bytes_mut())?;
@@ -274,7 +274,7 @@ pub fn load(
 
     boot_params.acpi_rsdp_addr = EBDA_START;
 
-    memory.write(LINUX_BOOT_PARAMS_START, &boot_params)?;
+    memory.write(LINUX_BOOT_PARAMS_START, &*boot_params)?;
 
     // set up identity paging
     let pml4_start = BOOT_PAGING_START;

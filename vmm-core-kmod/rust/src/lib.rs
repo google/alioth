@@ -85,7 +85,8 @@ unsafe impl Send for VmInstance {}
 unsafe impl Sync for VmInstance {}
 
 impl VmInstance {
-    fn create(req: &AirlockCreateVmReq) -> Result<Box<Self>, i32> {
+    #[inline(never)]
+    fn validate_create_req(req: &AirlockCreateVmReq) -> Result<bool, i32> {
         let min_shm = ((size_of::<BridgeShm>() as u64) + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
         if (req.shm_uaddr & (PAGE_SIZE_4K - 1)) != 0
             || (req.shm_size & (PAGE_SIZE_4K - 1)) != 0
@@ -143,11 +144,15 @@ impl VmInstance {
             );
             return Err(-22);
         }
+        Ok(use_payload_files)
+    }
 
-        let shm_mem = PinnedUserMem::pin(req.shm_uaddr, req.shm_size, true, true)?;
-        let shm_ptr = shm_mem.kva() as usize;
-        let ram_mem = PinnedUserMem::lazy(req.ram_uaddr, req.ram_size, true)?;
-        let payload = if use_payload_files {
+    #[inline(never)]
+    fn pin_create_payload(
+        req: &AirlockCreateVmReq,
+        use_payload_files: bool,
+    ) -> Result<PayloadBacking, i32> {
+        if use_payload_files {
             let (kernel, kernel_size) = if req.kernel_fd >= 0 {
                 let (file, sz) = KernelFile::from_fd(req.kernel_fd)?;
                 (Some(file), sz)
@@ -160,24 +165,27 @@ impl VmInstance {
             } else {
                 (None, 0)
             };
-            PayloadBacking::Files {
+            Ok(PayloadBacking::Files {
                 kernel,
                 kernel_size,
                 initramfs,
                 initramfs_size,
-            }
+            })
         } else if req.payload_size > 0 {
-            PayloadBacking::Pinned(PinnedUserMem::pin(
+            Ok(PayloadBacking::Pinned(PinnedUserMem::pin(
                 req.payload_uaddr,
                 req.payload_size,
                 false,
                 false,
-            )?)
+            )?))
         } else {
-            PayloadBacking::None
-        };
+            Ok(PayloadBacking::None)
+        }
+    }
 
-        let cached_cwasm = if req.cwasm_fd >= 0 {
+    #[inline(never)]
+    fn load_create_cwasm(req: &AirlockCreateVmReq) -> Result<Arc<CachedCwasm>, i32> {
+        if req.cwasm_fd >= 0 {
             let (cwasm_file, cwasm_size) = KernelFile::from_fd(req.cwasm_fd)?;
             if cwasm_size == 0 || cwasm_size > MAX_CWASM_BYTES {
                 kerr!("invalid cwasm_fd size={cwasm_size:#x}");
@@ -186,15 +194,27 @@ impl VmInstance {
             CachedCwasm::get_or_load_from_file(&cwasm_file, cwasm_size as usize).map_err(|e| {
                 kerr!("failed loading .cwasm from fd: {e}");
                 -22
-            })?
+            })
         } else {
             CachedCwasm::get_or_load_from_user(req.cwasm_uaddr, req.cwasm_size as usize).map_err(
                 |e| {
                     kerr!("failed loading .cwasm: {e}");
                     -22
                 },
-            )?
-        };
+            )
+        }
+    }
+
+    #[inline(never)]
+    fn create_and_start(
+        req: &AirlockCreateVmReq,
+        use_payload_files: bool,
+        cached_cwasm: Arc<CachedCwasm>,
+    ) -> Result<Box<Self>, i32> {
+        let shm_mem = PinnedUserMem::pin(req.shm_uaddr, req.shm_size, true, true)?;
+        let shm_ptr = shm_mem.kva() as usize;
+        let ram_mem = PinnedUserMem::lazy(req.ram_uaddr, req.ram_size, true)?;
+        let payload = Self::pin_create_payload(req, use_payload_files)?;
 
         let rx_wq = Arc::new(WaitQueue::new()?);
         let c2i_efd = EventfdBinding::bind(req.c2i_eventfd, None, null_mut())?;
@@ -242,6 +262,26 @@ impl VmInstance {
         })
         .map_err(|_| -12)?;
 
+        Self::init_and_spawn_workers(&mut vm, vm_id, vcpu_workers, &hv, &bridge, &wasm, &rx_ctx, req)?;
+
+        // Kick `c2i_eventfd` once in case `vmm_init` queued initial messages.
+        hv.wake_c2i();
+
+        kinfo!("created VM #{vm_id} (vcpus={num_cpus}, ram_bytes={:#x})", req.ram_size);
+        Ok(vm)
+    }
+
+    #[inline(never)]
+    fn init_and_spawn_workers(
+        vm: &mut Self,
+        vm_id: u32,
+        vcpu_workers: Vec<wasm_runtime::VcpuWasmWorker<LinuxHvCore, LinuxCoreBridge>>,
+        hv: &Arc<LinuxHvCore>,
+        bridge: &Arc<LinuxCoreBridge>,
+        wasm: &Arc<wasm_runtime::LinuxWasmRuntime<LinuxHvCore, LinuxCoreBridge>>,
+        rx_ctx: &Arc<RxRouterCtx>,
+        req: &AirlockCreateVmReq,
+    ) -> Result<(), i32> {
         for (idx, worker) in vcpu_workers.into_iter().enumerate() {
             let vcpu_id = idx as u32;
             let slot = hv.get_or_create_vcpu(vcpu_id).map_err(|_| -12)?;
@@ -266,7 +306,7 @@ impl VmInstance {
         let rc = unsafe {
             airlock_kapi_kthread_spawn(
                 rx_kthread_main,
-                Arc::as_ptr(&rx_ctx) as *mut c_void,
+                Arc::as_ptr(rx_ctx) as *mut c_void,
                 rx_str.as_ptr(),
                 rx_str.len(),
                 &mut rx_kt,
@@ -281,7 +321,7 @@ impl VmInstance {
         let i2c_efd = EventfdBinding::bind(
             req.i2c_eventfd,
             Some(on_i2c_eventfd_wakeup),
-            Arc::as_ptr(&rx_ctx) as *mut c_void,
+            Arc::as_ptr(rx_ctx) as *mut c_void,
         )?;
         vm.i2c_efd = Some(i2c_efd);
 
@@ -306,11 +346,14 @@ impl VmInstance {
             vm.vcpu_kthreads.push(kt);
         }
 
-        // Kick `c2i_eventfd` once in case `vmm_init` queued initial messages.
-        hv.wake_c2i();
+        Ok(())
+    }
 
-        kinfo!("created VM #{vm_id} (vcpus={num_cpus}, ram_bytes={:#x})", req.ram_size);
-        Ok(vm)
+    #[inline(never)]
+    fn create(req: &AirlockCreateVmReq) -> Result<Box<Self>, i32> {
+        let use_payload_files = Self::validate_create_req(req)?;
+        let cached_cwasm = Self::load_create_cwasm(req)?;
+        Self::create_and_start(req, use_payload_files, cached_cwasm)
     }
 
     fn stop_workers(&mut self) {
