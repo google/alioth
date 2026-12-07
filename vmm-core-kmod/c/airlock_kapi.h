@@ -29,11 +29,14 @@ void airlock_kapi_cond_resched(void);
 bool airlock_kapi_signal_pending(void);
 bool airlock_kapi_need_resched(void);
 
-/* Hoisted per-vCPU guest FPU/XCR0 & `MSR_TSC_AUX` context across Ring-0 exits */
+/* Hoisted per-vCPU guest FPU/XCR0/PKRU & `MSR_TSC_AUX` context across Ring-0 exits */
 void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
-                                 u64 *out_host_xcr0, u64 *out_host_tsc_aux);
+                                 u64 *out_host_xcr0, u64 *out_host_tsc_aux,
+                                 u32 *out_host_pkru);
 void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
-                                u64 host_tsc_aux, u64 guest_tsc_aux);
+                                u64 host_tsc_aux, u64 guest_tsc_aux,
+                                u32 host_pkru);
+u64 airlock_kapi_host_xcr0_allow_mask(void);
 
 /* Physical 4 KiB page allocation (for VMCBs, FPU areas, IOPM/MSRPM, Stage-2 NPT tables) */
 int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **out_virt);

@@ -151,6 +151,9 @@ static DEFINE_PER_CPU(call_single_data_t, airlock_kick_csd);
 static DEFINE_PER_CPU(raw_spinlock_t, airlock_kick_csd_lock);
 static DEFINE_PER_CPU(bool, airlock_bp_spec_reduce_set);
 static bool airlock_rebooting;
+static u64 airlock_guest_xsave_mask = 0x1ULL;
+
+#define AIRLOCK_XFEATURE_MASK_PKRU (1ULL << 9)
 
 static u64 airlock_vmx_basic_msr;
 static u64 airlock_vmx_ept_vpid_cap;
@@ -947,10 +950,74 @@ static __always_inline void airlock_fpu_save_guest(u8 *fpu_buf, bool has_xsave, 
 {
     if (has_xsave) {
         u32 hi = 0;
-        asm volatile("xsave64 %0" : "=m"(*fpu_buf) : "a"(xmask), "d"(hi) : "memory");
+        if (boot_cpu_has(X86_FEATURE_XSAVEOPT))
+            asm volatile("xsaveopt64 %0" : "=m"(*fpu_buf) : "a"(xmask), "d"(hi) : "memory");
+        else
+            asm volatile("xsave64 %0" : "=m"(*fpu_buf) : "a"(xmask), "d"(hi) : "memory");
     } else {
         asm volatile("fxsave64 %0" : "=m"(*fpu_buf) :: "memory");
     }
+}
+
+static void __init airlock_init_xsave_caps(void)
+{
+    u32 d0_eax = 0, d0_ebx = 0, d0_ecx = 0, d0_edx = 0;
+    u64 host_xcr0, mask;
+
+    if (!boot_cpu_has(X86_FEATURE_XSAVE)) {
+        airlock_guest_xsave_mask = 0x1ULL;
+        return;
+    }
+
+    host_xcr0 = airlock_xgetbv0();
+    cpuid_count(0xd, 0, &d0_eax, &d0_ebx, &d0_ecx, &d0_edx);
+    mask = (host_xcr0 & (u64)d0_eax & 0x3ULL) | 0x1ULL;
+
+    if ((host_xcr0 & 0x4ULL) && (d0_eax & 0x4U)) {
+        u32 sz = 0, off = 0, ecx = 0, edx = 0;
+
+        cpuid_count(0xd, 2, &sz, &off, &ecx, &edx);
+        if (sz > 0 && (u64)off + sz <= PAGE_SIZE)
+            mask |= 0x4ULL;
+    }
+
+    if ((host_xcr0 & 0xe7ULL) == 0xe7ULL &&
+        ((u64)d0_eax & 0xe7ULL) == 0xe7ULL &&
+        (mask & 0x7ULL) == 0x7ULL &&
+        boot_cpu_has(X86_FEATURE_AVX512F)) {
+        bool fits = true;
+        int sub;
+
+        for (sub = 5; sub <= 7; sub++) {
+            u32 sz = 0, off = 0, ecx = 0, edx = 0;
+
+            cpuid_count(0xd, sub, &sz, &off, &ecx, &edx);
+            if (sz == 0 || (u64)off + sz > PAGE_SIZE) {
+                fits = false;
+                break;
+            }
+        }
+        if (fits)
+            mask |= 0xe0ULL;
+    }
+
+    if ((host_xcr0 & AIRLOCK_XFEATURE_MASK_PKRU) &&
+        ((u64)d0_eax & AIRLOCK_XFEATURE_MASK_PKRU) &&
+        boot_cpu_has(X86_FEATURE_PKU) &&
+        boot_cpu_has(X86_FEATURE_OSPKE)) {
+        u32 sz = 0, off = 0, ecx = 0, edx = 0;
+
+        cpuid_count(0xd, 9, &sz, &off, &ecx, &edx);
+        if (sz > 0 && (u64)off + sz <= PAGE_SIZE)
+            mask |= AIRLOCK_XFEATURE_MASK_PKRU;
+    }
+
+    airlock_guest_xsave_mask = mask;
+}
+
+u64 airlock_kapi_host_xcr0_allow_mask(void)
+{
+    return airlock_guest_xsave_mask;
 }
 
 /* VMCB `control.guest_asid` (0x058) and `control.tlb_ctl` (0x05c) (verified in svm.rs). */
@@ -959,24 +1026,29 @@ static __always_inline void airlock_fpu_save_guest(u8 *fpu_buf, bool has_xsave, 
 #define AIRLOCK_TLB_FLUSH_ASID         3
 
 void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
-                                 u64 *out_host_xcr0, u64 *out_host_tsc_aux)
+                                 u64 *out_host_xcr0, u64 *out_host_tsc_aux,
+                                 u32 *out_host_pkru)
 {
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
     u64 host_xcr0 = 0;
     u32 xmask = 0x7;
+    u32 host_pkru = 0;
     u64 host_tsc_aux = 0;
 
     kernel_fpu_begin_mask(0);
 
     if (has_xsave) {
         host_xcr0 = airlock_xgetbv0();
-        xmask = (u32)(host_xcr0 & 0x7);
+        xmask = (u32)(host_xcr0 & airlock_guest_xsave_mask);
+        if ((xmask & AIRLOCK_XFEATURE_MASK_PKRU) && boot_cpu_has(X86_FEATURE_OSPKE))
+            host_pkru = rdpkru();
     }
     *out_host_xcr0 = host_xcr0;
+    *out_host_pkru = host_pkru;
 
-    /* Restore X87+SSE+AVX with full host XCR0 enabled before narrowing to guest XCR0. */
+    /* Restore guest XSTATE with full host XCR0 enabled before narrowing to guest XCR0. */
     airlock_fpu_restore_guest((const u8 *)fpu_buf, has_xsave, xmask);
-    if (has_xsave && (guest_xcr0 & host_xcr0) == guest_xcr0 && guest_xcr0 != host_xcr0)
+    if (unlikely(has_xsave && (guest_xcr0 & host_xcr0) == guest_xcr0 && guest_xcr0 != host_xcr0))
         airlock_xsetbv0(guest_xcr0);
 
 #ifdef X86_VIRT_ARBITER_API
@@ -1017,10 +1089,11 @@ void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_au
 }
 
 void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
-                                u64 host_tsc_aux, u64 guest_tsc_aux)
+                                u64 host_tsc_aux, u64 guest_tsc_aux,
+                                u32 host_pkru)
 {
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
-    u32 xmask = (u32)(host_xcr0 & 0x7);
+    u32 xmask = (u32)(host_xcr0 & airlock_guest_xsave_mask);
 
 #if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_USER_RETURN_NOTIFIER)
     /*
@@ -1034,9 +1107,12 @@ void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
         wrmsrq(MSR_TSC_AUX, host_tsc_aux);
 #endif
 
-    if (has_xsave && airlock_xgetbv0() != host_xcr0)
+    if (unlikely(has_xsave && airlock_xgetbv0() != host_xcr0))
         airlock_xsetbv0(host_xcr0);
     airlock_fpu_save_guest((u8 *)fpu_buf, has_xsave, xmask);
+    if (has_xsave && (xmask & AIRLOCK_XFEATURE_MASK_PKRU) &&
+        boot_cpu_has(X86_FEATURE_OSPKE) && rdpkru() != host_pkru)
+        wrpkru(host_pkru);
 
     kernel_fpu_end();
 }
@@ -5124,6 +5200,7 @@ static int __init airlock_mod_init(void)
     u32 caps;
     int ret;
 
+    airlock_init_xsave_caps();
     airlock_init_vmx_caps();
 
     if (boot_cpu_has(X86_FEATURE_SVM))
@@ -5288,6 +5365,7 @@ static int __init airlock_mod_init(void)
 {
     int ret;
 
+    airlock_init_xsave_caps();
     airlock_init_vmx_caps();
 
     ret = airlock_alloc_percpu_areas();

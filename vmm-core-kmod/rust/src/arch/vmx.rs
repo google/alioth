@@ -364,12 +364,7 @@ fn vmx_to_seg(seg: AirlockVmxSeg) -> SegRegVal {
 }
 
 fn host_xcr0_allow_mask() -> u64 {
-    if core::arch::x86_64::__cpuid(0).eax >= 0xd {
-        let d0 = core::arch::x86_64::__cpuid_count(0xd, 0);
-        ((d0.eax as u64) & 0x7).max(1)
-    } else {
-        1
-    }
+    super::host_xcr0_allow_mask()
 }
 
 pub struct VmxVcpu {
@@ -905,18 +900,7 @@ impl VmxVcpu {
     }
 
     fn lookup_cpuid(&self, func: u32, index: u32) -> (u32, u32, u32, u32) {
-        let cr4 = self.state.cr4;
-        for c in &self.cpuids {
-            let (c_func, c_idx, eax, ebx, mut ecx, edx) = c.x86_cpuid();
-            if c_func == func && (c_idx.is_none() || c_idx == Some(index)) {
-                if func == 0x1 && (ecx & (1 << 26)) != 0 {
-                    let osxsave = ((cr4 >> 18) & 1) as u32;
-                    ecx = (ecx & !(1 << 27)) | (osxsave << 27);
-                }
-                return (eax, ebx, ecx, edx);
-            }
-        }
-        (0, 0, 0, 0)
+        super::lookup_cpuid(&self.cpuids, self.state.cr4, self.guest_xcr0, func, index)
     }
 
     fn handle_cr_access(&mut self, lapic: &VcpuLapic, qual: u64, insn_len: u8) {
@@ -1216,12 +1200,13 @@ impl VmxVcpu {
                 let index = self.state.gprs[GPR_RCX] as u32;
                 let val = ((self.state.gprs[GPR_RDX] & 0xffff_ffff) << 32)
                     | (self.state.gprs[GPR_RAX] & 0xffff_ffff);
-                let valid = self.cpl() == 0
-                    && (self.state.cr4 & (1 << 18)) != 0
-                    && index == 0
-                    && (val & 1) != 0
-                    && (val & !self.host_xcr0_allow) == 0
-                    && (val & 0x6) != 0x4;
+                let valid = super::validate_xsetbv(
+                    self.cpl(),
+                    self.state.cr4,
+                    index,
+                    val,
+                    self.host_xcr0_allow,
+                );
                 if valid {
                     self.guest_xcr0 = val;
                     self.advance_rip(insn_len);

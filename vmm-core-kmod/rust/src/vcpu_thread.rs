@@ -34,6 +34,7 @@ struct GuestFpuSession {
     host_xcr0: u64,
     host_tsc_aux: u64,
     guest_tsc_aux: u64,
+    host_pkru: u32,
 }
 
 impl GuestFpuSession {
@@ -45,6 +46,7 @@ impl GuestFpuSession {
             host_xcr0: 0,
             host_tsc_aux: 0,
             guest_tsc_aux: 0,
+            host_pkru: 0,
         }
     }
 
@@ -62,6 +64,7 @@ impl GuestFpuSession {
         };
         let mut host_xcr0 = 0u64;
         let mut host_tsc_aux = 0u64;
+        let mut host_pkru = 0u32;
         unsafe {
             airlock_kapi_guest_fpu_load(
                 fpu_buf,
@@ -69,6 +72,7 @@ impl GuestFpuSession {
                 guest_tsc_aux,
                 &mut host_xcr0,
                 &mut host_tsc_aux,
+                &mut host_pkru,
             );
         }
         self.loaded = true;
@@ -76,6 +80,7 @@ impl GuestFpuSession {
         self.host_xcr0 = host_xcr0;
         self.host_tsc_aux = host_tsc_aux;
         self.guest_tsc_aux = guest_tsc_aux;
+        self.host_pkru = host_pkru;
     }
 
     #[inline]
@@ -95,6 +100,7 @@ impl GuestFpuSession {
                 self.host_xcr0,
                 self.host_tsc_aux,
                 self.guest_tsc_aux,
+                self.host_pkru,
             );
         }
     }

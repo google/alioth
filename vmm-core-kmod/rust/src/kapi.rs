@@ -247,13 +247,16 @@ unsafe extern "C" {
         guest_tsc_aux: u64,
         out_host_xcr0: *mut u64,
         out_host_tsc_aux: *mut u64,
+        out_host_pkru: *mut u32,
     );
     pub fn airlock_kapi_guest_fpu_put(
         fpu_buf: *mut u8,
         host_xcr0: u64,
         host_tsc_aux: u64,
         guest_tsc_aux: u64,
+        host_pkru: u32,
     );
+    pub fn airlock_kapi_host_xcr0_allow_mask() -> u64;
 
     pub fn airlock_kapi_alloc_contig_pages(
         order: u32,

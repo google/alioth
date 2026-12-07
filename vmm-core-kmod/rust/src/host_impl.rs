@@ -265,7 +265,8 @@ impl VmmHostCore for LinuxHvCore {
     }
 
     fn arch_caps(&self, out_hdr: &mut HvArchHeader, dst: &mut [HvArchFeature]) -> HvResult<usize> {
-        let mut leaves = try_vec_with_capacity(32).map_err(|_| HvError::NoMemory)?;
+        let mut leaves = try_vec_with_capacity(48).map_err(|_| HvError::NoMemory)?;
+        let allow_mask = unsafe { crate::kapi::airlock_kapi_host_xcr0_allow_mask() };
 
         let l0 = core::arch::x86_64::__cpuid(0x0);
         push_cpuid(
@@ -306,7 +307,7 @@ impl VmmHostCore for LinuxHvCore {
 
         if l0.eax >= 0x7 {
             let l7 = core::arch::x86_64::__cpuid_count(0x7, 0);
-            let ebx7_allow = (1 << 0)
+            let mut ebx7_allow = (1 << 0)
                 | (1 << 1)
                 | (1 << 3)
                 | (1 << 5)
@@ -319,7 +320,24 @@ impl VmmHostCore for LinuxHvCore {
                 | (1 << 23)
                 | (1 << 24)
                 | (1 << 29);
-            push_cpuid(&mut leaves, 0x7, Some(0), 0, l7.ebx & ebx7_allow, 0, 0);
+            let mut ecx7_allow = 0u32;
+            if (allow_mask & 0xe0) == 0xe0 {
+                ebx7_allow |= (1 << 16) | (1 << 17) | (1 << 21) | (1 << 28) | (1 << 30) | (1 << 31);
+                ecx7_allow |= (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
+            }
+            if (allow_mask & (1 << 9)) != 0 {
+                // Bit 3 = PKU; bit 4 = OSPKE is tracked dynamically from guest CR4.PKE.
+                ecx7_allow |= 1 << 3;
+            }
+            push_cpuid(
+                &mut leaves,
+                0x7,
+                Some(0),
+                0,
+                l7.ebx & ebx7_allow,
+                l7.ecx & ecx7_allow,
+                0,
+            );
         }
 
         push_cpuid(&mut leaves, 0xb, Some(0), 1, 1, 0x0100, 0);
@@ -327,14 +345,29 @@ impl VmmHostCore for LinuxHvCore {
 
         if l0.eax >= 0xd {
             let d0 = core::arch::x86_64::__cpuid_count(0xd, 0);
-            let xcr0_mask = d0.eax & 0x7;
-            let max_sz = if (xcr0_mask & 0x4) != 0 { 832 } else { 576 };
-            push_cpuid(&mut leaves, 0xd, Some(0), xcr0_mask, max_sz, max_sz, 0);
+            let xcr0_mask = ((d0.eax as u64) & allow_mask) as u32;
+            let mut max_sz = 576u32;
+            for bit in [2u32, 5, 6, 7, 9] {
+                if (xcr0_mask & (1 << bit)) != 0 {
+                    let sub = core::arch::x86_64::__cpuid_count(0xd, bit);
+                    let end = sub.ebx.saturating_add(sub.eax);
+                    if end > max_sz {
+                        max_sz = end;
+                    }
+                }
+            }
+            if max_sz > 4096 {
+                max_sz = 4096;
+            }
+            // Initial EBX=576 matches XCR0=1; `lookup_cpuid()` updates 0xD:{0,1} EBX dynamically.
+            push_cpuid(&mut leaves, 0xd, Some(0), xcr0_mask, 576, max_sz, 0);
             let d1 = core::arch::x86_64::__cpuid_count(0xd, 1);
-            push_cpuid(&mut leaves, 0xd, Some(1), d1.eax & 0x3, max_sz, 0, 0);
-            if (xcr0_mask & 0x4) != 0 {
-                let d2 = core::arch::x86_64::__cpuid_count(0xd, 2);
-                push_cpuid(&mut leaves, 0xd, Some(2), d2.eax, d2.ebx, d2.ecx, d2.edx);
+            push_cpuid(&mut leaves, 0xd, Some(1), d1.eax & 0x3, 576, 0, 0);
+            for bit in [2u32, 5, 6, 7, 9] {
+                if (xcr0_mask & (1 << bit)) != 0 {
+                    let sub = core::arch::x86_64::__cpuid_count(0xd, bit);
+                    push_cpuid(&mut leaves, 0xd, Some(bit), sub.eax, sub.ebx, sub.ecx, sub.edx);
+                }
             }
         }
 

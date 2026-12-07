@@ -378,12 +378,7 @@ fn vmcb_to_seg(seg: VmcbSeg) -> SegRegVal {
 }
 
 fn host_xcr0_allow_mask() -> u64 {
-    if core::arch::x86_64::__cpuid(0).eax >= 0xd {
-        let d0 = core::arch::x86_64::__cpuid_count(0xd, 0);
-        ((d0.eax as u64) & 0x7).max(1)
-    } else {
-        1
-    }
+    super::host_xcr0_allow_mask()
 }
 
 pub struct SvmVcpu {
@@ -910,18 +905,13 @@ impl SvmVcpu {
     }
 
     fn lookup_cpuid(&self, func: u32, index: u32) -> (u32, u32, u32, u32) {
-        let cr4 = self.vmcb().save.cr4;
-        for c in &self.cpuids {
-            let (c_func, c_idx, eax, ebx, mut ecx, edx) = c.x86_cpuid();
-            if c_func == func && (c_idx.is_none() || c_idx == Some(index)) {
-                if func == 0x1 && (ecx & (1 << 26)) != 0 {
-                    let osxsave = ((cr4 >> 18) & 1) as u32;
-                    ecx = (ecx & !(1 << 27)) | (osxsave << 27);
-                }
-                return (eax, ebx, ecx, edx);
-            }
-        }
-        (0, 0, 0, 0)
+        super::lookup_cpuid(
+            &self.cpuids,
+            self.vmcb().save.cr4,
+            self.guest_xcr0,
+            func,
+            index,
+        )
     }
 
     #[inline]
@@ -1196,12 +1186,7 @@ impl SvmVcpu {
                 let insn_len = Self::insn_step(self.vmcb(), 3) as u8;
                 let cpl = self.vmcb().save.cpl;
                 let cr4 = self.vmcb().save.cr4;
-                let valid = cpl == 0
-                    && (cr4 & (1 << 18)) != 0
-                    && index == 0
-                    && (val & 1) != 0
-                    && (val & !self.host_xcr0_allow) == 0
-                    && (val & 0x6) != 0x4;
+                let valid = super::validate_xsetbv(cpl, cr4, index, val, self.host_xcr0_allow);
                 if valid {
                     self.guest_xcr0 = val;
                     self.advance_rip(insn_len);
