@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use vmm_tests::{
     L0Engine, TempTestDir, VmmMode, acquire_linux_lock, acquire_motor_os_lock,
-    boot_airlock_linux_alpine, boot_airlock_linux_alpine_with_l0,
+    boot_airlock_and_kvm_concurrent_with_l0, boot_airlock_linux_alpine,
+    boot_airlock_linux_alpine_with_l0,
     boot_airlock_linux_concurrent_passthrough_and_initrd_with_l0, boot_airlock_linux_initrd,
     boot_airlock_linux_initrd_with_l0, boot_airlock_linux_motor_os,
     boot_airlock_linux_motor_os_with_l0, boot_airlock_linux_passthrough_all_alpine,
@@ -540,6 +541,12 @@ fn boot_airlock_linux_test_guest_wasm() {
 fn boot_airlock_linux_test_guest_chv() {
     let tmp = TempTestDir::new("airlock-linux-test-guest-chv");
     boot_airlock_linux_test_guest_with_l0(L0Engine::Chv, VmmMode::Cwasm, &tmp);
+}
+
+#[test]
+fn boot_airlock_and_kvm_concurrent_chv() {
+    let tmp = TempTestDir::new("airlock-and-kvm-concurrent-chv");
+    boot_airlock_and_kvm_concurrent_with_l0(L0Engine::Chv, &tmp);
 }
 
 fn run_airlock_linux_motor_os(mode: VmmMode) {

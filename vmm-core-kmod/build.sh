@@ -338,9 +338,9 @@ if objdump -d "$KMOD_DIR/airlock.ko" | grep -Eq '%(xmm|ymm|zmm|mm)[0-9]'; then
 fi
 
 cp -f "$KMOD_DIR/airlock.ko" "$OUT_DIR/airlock.ko"
+gcc -static -Os -Wall -Werror "$KMOD_DIR/c/airlock_ioctl_check.c" -o "$OUT_DIR/airlock-ioctl-check"
+strip "$OUT_DIR/airlock-ioctl-check"
 if [[ "$KMOD_ONLY" -eq 0 ]]; then
-    gcc -static -Os -Wall -Werror "$KMOD_DIR/c/airlock_ioctl_check.c" -o "$OUT_DIR/airlock-ioctl-check"
-    strip "$OUT_DIR/airlock-ioctl-check"
     gcc -static -Os -Wall -Werror -pthread "$KMOD_DIR/c/airlock_hardening_test.c" -o "$OUT_DIR/airlock-hardening-test"
     strip "$OUT_DIR/airlock-hardening-test"
     if [[ ! -f "$OUT_DIR/id_ed25519" ]]; then

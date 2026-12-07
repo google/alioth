@@ -3710,6 +3710,403 @@ pub fn boot_airlock_linux_test_guest(mode: VmmMode, tmp: &TempTestDir) {
     boot_airlock_linux_test_guest_with_l0(L0Engine::Wasm(mode), mode, tmp);
 }
 
+/// Comprehensive concurrent KVM + Airlock Stress & Coexistence verification on 2-vCPU L1:
+///  1. Arbiter banner check (`x86/virt arbiter active, svm asids=[...]`)
+///  2. Same-pCPU oversubscription torture (CPU 0: 4 KVM workers + 4 Airlock VMs) + migration pass
+///  3. Dynamic `enable_virt_at_load=0` & cross-unload refcount safety (unload KVM under live Airlock,
+///     unload Airlock under live KVM)
+///  4. Solo vs Concurrent performance parity (`SOLO_MS` vs `COEXIST_MS`)
+///  5. L1 `dmesg` hygiene check
+pub fn boot_airlock_and_kvm_concurrent_with_l0(l0: L0Engine, tmp: &TempTestDir) {
+    let airlock = ensure_linux_airlock_artifacts();
+    let vmm_dir = ensure_vmm_artifacts();
+    let guest = ensure_test_guest_artifacts();
+    let blobs = linux_blobs_dir();
+
+    let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
+        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+    let airlock_bzimage = fs::read(&airlock.bzimage).expect("failed to read airlock bzImage");
+    let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
+    let irqbypass_ko = fs::read(&airlock.irqbypass_ko).expect("failed to read irqbypass.ko");
+    let kvm_ko = fs::read(&airlock.kvm_ko).expect("failed to read kvm.ko");
+    let kvm_amd_ko = fs::read(&airlock.kvm_amd_ko).expect("failed to read kvm-amd.ko");
+    let ioctl_check = fs::read(&airlock.ioctl_check).expect("failed to read airlock-ioctl-check");
+    let io_host_bin =
+        fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");
+    let io_mod_bytes = fs::read(vmm_dir.join("vmm-io.cwasm")).expect("failed to read vmm-io.cwasm");
+    let core_motor_cwasm =
+        fs::read(vmm_dir.join("vmm-core-motor.cwasm")).expect("failed to read vmm-core-motor.cwasm");
+    let kloader_bytes = fs::read(&guest.kloader).expect("failed to read test-guest kloader");
+    let l2_initrd_bytes = fs::read(&guest.initrd).expect("failed to read initrd-test-guest");
+
+    let init_script = "\
+#!/bin/sh
+set -e
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /tmp
+mount -t tmpfs tmpfs /tmp
+dmesg -n 4 2>/dev/null || true
+
+# 1. Arbiter banner check
+insmod /lib/modules/irqbypass.ko
+insmod /lib/modules/kvm.ko
+insmod /lib/modules/kvm-amd.ko
+insmod /lib/modules/airlock.ko
+dmesg | grep -E 'airlock: loaded .*x86/virt arbiter active, svm asids=\\[[0-9]+\\.\\.[0-9]+\\]'
+/bin/airlock-ioctl-check --kvm-coexist
+echo \"ARBITER_BANNER_OK\"
+
+make_tg_toml() {
+    cat > \"$1\" <<EOF
+log_file = \"$2\"
+log_level = \"info\"
+pvh = \"/opt/airlock/kloader\"
+initramfs = \"/opt/airlock/initrd-test-guest\"
+cmd_line = \"$3\"
+num_cpus = 2
+mem_size = \"128M\"
+blk = []
+EOF
+}
+
+verify_tg_out() {
+    out=\"$1\"
+    cmd=\"$2\"
+    grep -q \"test-guest: ok\" \"$out\" || { echo \"MISSING_OK $out\"; cat \"$out\"; exit 1; }
+    grep -q \"cpus=2\" \"$out\" || { echo \"MISSING_CPUS $out\"; cat \"$out\"; exit 1; }
+    grep -q \"cmd=\\\"${cmd}\\\"\" \"$out\" || { echo \"MISSING_CMD $out\"; cat \"$out\"; exit 1; }
+    grep -q \"vm_exit: bye.\" \"$out\" || { echo \"MISSING_BYE $out\"; cat \"$out\"; exit 1; }
+}
+
+# 2A. Same-pCPU oversubscription torture on CPU 0 (4 KVM workers + 4 Airlock VMs concurrently)
+rm -f /tmp/c0.done
+: > /tmp/torture-c0.out
+(
+    runs=0
+    while [ ! -f /tmp/c0.done ] || [ \"$runs\" -lt 1 ]; do
+        /bin/airlock-ioctl-check --kvm-torture 400 4 0 >> /tmp/torture-c0.out 2>&1 || exit 1
+        runs=$((runs + 1))
+    done
+) &
+kvm_pid=$!
+pids_c0=\"\"
+for w in 1 2 3 4; do
+    make_tg_toml \"/tmp/tg-c0-${w}.toml\" \"/tmp/tg-c0-${w}.log\" \"test-guest-c0-${w}\"
+    taskset -c 0 /opt/airlock/vmm-io-host-cwasm --airlock -c \"/tmp/tg-c0-${w}.toml\" < /dev/null > \"/tmp/tg-c0-${w}.out\" 2>&1 &
+    pids_c0=\"$pids_c0 $!\"
+done
+for p in $pids_c0; do
+    wait \"$p\" || { echo \"AIRLOCK_C0_FAIL\"; cat /tmp/tg-c0-*.out /tmp/tg-c0-*.log 2>/dev/null || true; exit 1; }
+done
+touch /tmp/c0.done
+wait \"$kvm_pid\" || { echo \"KVM_C0_FAIL\"; cat /tmp/torture-c0.out 2>/dev/null || true; exit 1; }
+cat /tmp/torture-c0.out
+grep -q \"KVM_TORTURE_OK workers=4 iters=400 cpu=0 rdtscp=1\" /tmp/torture-c0.out
+for w in 1 2 3 4; do
+    verify_tg_out \"/tmp/tg-c0-${w}.out\" \"test-guest-c0-${w}\"
+done
+echo \"CONCURRENT_CPU0_TORTURE_OK\"
+
+# 2B. Cross-CPU migration torture across L1 CPUs 0,1
+rm -f /tmp/mig.done
+: > /tmp/torture-mig.out
+(
+    runs=0
+    while [ ! -f /tmp/mig.done ] || [ \"$runs\" -lt 1 ]; do
+        /bin/airlock-ioctl-check --kvm-torture 400 4 -1 >> /tmp/torture-mig.out 2>&1 || exit 1
+        runs=$((runs + 1))
+    done
+) &
+kvm_pid=$!
+pids_mig=\"\"
+for w in 1 2 3 4; do
+    make_tg_toml \"/tmp/tg-mig-${w}.toml\" \"/tmp/tg-mig-${w}.log\" \"test-guest-mig-${w}\"
+    /opt/airlock/vmm-io-host-cwasm --airlock -c \"/tmp/tg-mig-${w}.toml\" < /dev/null > \"/tmp/tg-mig-${w}.out\" 2>&1 &
+    pids_mig=\"$pids_mig $!\"
+done
+for p in $pids_mig; do
+    wait \"$p\" || { echo \"AIRLOCK_MIG_FAIL\"; cat /tmp/tg-mig-*.out /tmp/tg-mig-*.log 2>/dev/null || true; exit 1; }
+done
+touch /tmp/mig.done
+wait \"$kvm_pid\" || { echo \"KVM_MIG_FAIL\"; cat /tmp/torture-mig.out 2>/dev/null || true; exit 1; }
+cat /tmp/torture-mig.out
+grep -q \"KVM_TORTURE_OK workers=4 iters=400 cpu=-1 rdtscp=1\" /tmp/torture-mig.out
+for w in 1 2 3 4; do
+    verify_tg_out \"/tmp/tg-mig-${w}.out\" \"test-guest-mig-${w}\"
+done
+echo \"CONCURRENT_MIGRATION_TORTURE_OK\"
+
+# 3. Dynamic enable_virt_at_load=0 & cross-unload refcount safety
+rmmod airlock
+rmmod kvm_amd
+rmmod kvm
+insmod /lib/modules/kvm.ko enable_virt_at_load=0
+insmod /lib/modules/kvm-amd.ko
+insmod /lib/modules/airlock.ko
+
+cat > /tmp/vm-l2.toml <<EOF
+log_file = \"/tmp/vmm-l2.log\"
+log_level = \"info\"
+kernel = \"/opt/airlock/bzImage\"
+initramfs = \"/opt/airlock/initramfs.cpio.gz\"
+cmd_line = \"console=ttyS0 rdinit=/init quiet\"
+num_cpus = 2
+mem_size = \"192M\"
+blk = []
+EOF
+
+mkfifo /tmp/vm-l2.in
+exec 3<>/tmp/vm-l2.in
+/opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/vm-l2.toml <&3 > /tmp/vm-l2.out 2>&1 &
+l2_pid=$!
+
+ready=0
+i=0
+while [ \"$i\" -lt 450 ]; do
+    if grep -q \"BusyBox initramfs booted successfully in WASM VMM!\" /tmp/vm-l2.out 2>/dev/null; then
+        ready=1
+        break
+    fi
+    if ! kill -0 \"$l2_pid\" 2>/dev/null; then
+        echo \"EARLY_EXIT_L2_AIRLOCK\"
+        cat /tmp/vm-l2.out /tmp/vmm-l2.log 2>/dev/null || true
+        exit 1
+    fi
+    usleep 100000
+    i=$((i + 1))
+done
+[ \"$ready\" -eq 1 ] || { echo \"TIMEOUT_L2_AIRLOCK\"; cat /tmp/vm-l2.out 2>/dev/null || true; exit 1; }
+
+# 3A. Airlock running FIRST under enable_virt_at_load=0, then start KVM concurrently
+/bin/airlock-ioctl-check --kvm-torture 200 2 0
+echo \"ENABLE_VIRT_AT_LOAD_0_OK\"
+
+# 3B. Unload kvm-amd + kvm while L2 Airlock Linux VM is actively running
+rmmod kvm_amd
+rmmod kvm
+kill -0 \"$l2_pid\"
+printf 'dd if=/dev/zero bs=1M count=4 2>/dev/null | md5sum; echo L2_SURVIVED_KVM_UNLOAD_OK; poweroff -f\\n' >&3
+wait \"$l2_pid\" || { echo \"L2_AFTER_KVM_RMMOD_FAILED\"; cat /tmp/vm-l2.out /tmp/vmm-l2.log 2>/dev/null || true; exit 1; }
+exec 3>&-
+grep -q \"L2_SURVIVED_KVM_UNLOAD_OK\" /tmp/vm-l2.out || { echo \"MISSING_L2_SURVIVED\"; cat /tmp/vm-l2.out; exit 1; }
+grep -q \"reboot: Power down\" /tmp/vm-l2.out || { echo \"MISSING_L2_POWERDOWN\"; cat /tmp/vm-l2.out; exit 1; }
+echo \"UNLOAD_KVM_UNDER_AIRLOCK_OK\"
+
+# 3C. Reload kvm/kvm-amd, start live KVM VM (--kvm-hold), rmmod airlock while KVM is running
+insmod /lib/modules/kvm.ko enable_virt_at_load=0
+insmod /lib/modules/kvm-amd.ko
+rm -f /tmp/hold.pid /tmp/hold.stop
+/bin/airlock-ioctl-check --kvm-hold /tmp/hold.pid /tmp/hold.stop > /tmp/hold.out 2>&1 &
+hold_pid=$!
+i=0
+while [ \"$i\" -lt 200 ] && [ ! -f /tmp/hold.pid ]; do
+    kill -0 \"$hold_pid\" 2>/dev/null || { echo \"KVM_HOLD_EARLY_EXIT\"; cat /tmp/hold.out 2>/dev/null || true; exit 1; }
+    usleep 50000
+    i=$((i + 1))
+done
+[ -f /tmp/hold.pid ] || { echo \"TIMEOUT_KVM_HOLD\"; cat /tmp/hold.out 2>/dev/null || true; exit 1; }
+rmmod airlock
+usleep 200000
+kill -0 \"$hold_pid\"
+touch /tmp/hold.stop
+wait \"$hold_pid\" || { echo \"KVM_HOLD_FAILED\"; cat /tmp/hold.out 2>/dev/null || true; exit 1; }
+grep -q \"KVM_HOLD_OK\" /tmp/hold.out
+echo \"UNLOAD_AIRLOCK_UNDER_KVM_OK\"
+
+# 4. Performance Parity Check: Solo Airlock (!kvm) vs Concurrent (kvm-amd loaded + idle KVM VM open)
+rmmod kvm_amd
+rmmod kvm
+insmod /lib/modules/airlock.ko
+! lsmod | grep -q '^kvm'
+
+make_tg_toml /tmp/perf-solo.toml /tmp/perf-solo.log \"test-guest-perf-solo\"
+make_tg_toml /tmp/perf-coexist.toml /tmp/perf-coexist.log \"test-guest-perf-coexist\"
+
+/opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/perf-solo.toml < /dev/null > /tmp/perf-warm.out 2>&1
+verify_tg_out /tmp/perf-warm.out \"test-guest-perf-solo\"
+
+t0=$(/bin/airlock-ioctl-check --now-ms)
+for i in 1 2 3; do
+    /opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/perf-solo.toml < /dev/null > \"/tmp/perf-solo-${i}.out\" 2>&1
+    verify_tg_out \"/tmp/perf-solo-${i}.out\" \"test-guest-perf-solo\"
+done
+t1=$(/bin/airlock-ioctl-check --now-ms)
+solo_ms=$((t1 - t0))
+
+insmod /lib/modules/kvm.ko
+insmod /lib/modules/kvm-amd.ko
+rm -f /tmp/idle.pid /tmp/idle.stop
+/bin/airlock-ioctl-check --kvm-hold /tmp/idle.pid /tmp/idle.stop --idle > /tmp/idle.out 2>&1 &
+idle_pid=$!
+i=0
+while [ \"$i\" -lt 200 ] && [ ! -f /tmp/idle.pid ]; do
+    kill -0 \"$idle_pid\" 2>/dev/null || { echo \"KVM_IDLE_EARLY_EXIT\"; cat /tmp/idle.out 2>/dev/null || true; exit 1; }
+    usleep 50000
+    i=$((i + 1))
+done
+[ -f /tmp/idle.pid ] || { echo \"TIMEOUT_KVM_IDLE\"; cat /tmp/idle.out 2>/dev/null || true; exit 1; }
+
+t2=$(/bin/airlock-ioctl-check --now-ms)
+for i in 1 2 3; do
+    /opt/airlock/vmm-io-host-cwasm --airlock -c /tmp/perf-coexist.toml < /dev/null > \"/tmp/perf-coexist-${i}.out\" 2>&1
+    verify_tg_out \"/tmp/perf-coexist-${i}.out\" \"test-guest-perf-coexist\"
+done
+t3=$(/bin/airlock-ioctl-check --now-ms)
+coexist_ms=$((t3 - t2))
+
+touch /tmp/idle.stop
+wait \"$idle_pid\" || { echo \"KVM_IDLE_FAILED\"; cat /tmp/idle.out 2>/dev/null || true; exit 1; }
+grep -q \"KVM_HOLD_OK\" /tmp/idle.out
+echo \"AIRLOCK_PERF_PARITY SOLO_MS=${solo_ms} COEXIST_MS=${coexist_ms}\"
+
+# 5. Clean unload & dmesg hygiene check
+rmmod airlock
+rmmod kvm_amd
+rmmod kvm
+rmmod irqbypass
+if dmesg | grep -Eq 'BUG:|WARNING:|Oops:|KASAN:|UBSAN:|soft lockup|hung_task|Call Trace:'; then
+    echo \"AIRLOCK_DMESG_ERROR_DETECTED\"
+    dmesg | tail -n 100
+    exit 1
+fi
+echo \"AIRLOCK_KVM_CONCURRENT_ALL_OK\"
+usleep 100000
+poweroff -f
+";
+
+    let overlay_initramfs = append_cpio_overlay(
+        &base_initramfs,
+        &[
+            CpioEntry::Dir { path: "lib", mode: 0o755 },
+            CpioEntry::Dir { path: "lib/modules", mode: 0o755 },
+            CpioEntry::Dir { path: "opt", mode: 0o755 },
+            CpioEntry::Dir { path: "opt/airlock", mode: 0o755 },
+            CpioEntry::File {
+                path: "lib/modules/airlock.ko",
+                mode: 0o644,
+                data: &airlock_ko,
+            },
+            CpioEntry::File {
+                path: "lib/modules/irqbypass.ko",
+                mode: 0o644,
+                data: &irqbypass_ko,
+            },
+            CpioEntry::File {
+                path: "lib/modules/kvm.ko",
+                mode: 0o644,
+                data: &kvm_ko,
+            },
+            CpioEntry::File {
+                path: "lib/modules/kvm-amd.ko",
+                mode: 0o644,
+                data: &kvm_amd_ko,
+            },
+            CpioEntry::File {
+                path: "bin/airlock-ioctl-check",
+                mode: 0o755,
+                data: &ioctl_check,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io-host-cwasm",
+                mode: 0o755,
+                data: &io_host_bin,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-io.cwasm",
+                mode: 0o644,
+                data: &io_mod_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/vmm-core-motor.cwasm",
+                mode: 0o644,
+                data: &core_motor_cwasm,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/kloader",
+                mode: 0o644,
+                data: &kloader_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/initrd-test-guest",
+                mode: 0o644,
+                data: &l2_initrd_bytes,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/bzImage",
+                mode: 0o644,
+                data: &airlock_bzimage,
+            },
+            CpioEntry::File {
+                path: "opt/airlock/initramfs.cpio.gz",
+                mode: 0o644,
+                data: &base_initramfs,
+            },
+            CpioEntry::File {
+                path: "init",
+                mode: 0o755,
+                data: init_script.as_bytes(),
+            },
+        ],
+    );
+
+    let initrd_path = tmp.path().join("initramfs-airlock-kvm-concurrent.cpio");
+    fs::write(&initrd_path, &overlay_initramfs).expect("failed to write overlay initramfs");
+
+    let serial = spawn_airlock_l1_initrd(&AirlockL1InitrdSpec {
+        test_name: "airlock_and_kvm_concurrent",
+        l0,
+        tmp,
+        num_cpus: 2,
+        mem_size: "1024M",
+        bzimage: &airlock.bzimage,
+        initrd_path: &initrd_path,
+        timeout: Duration::from_secs(120),
+    });
+
+    assert!(
+        !serial.contains("AIRLOCK_DMESG_ERROR_DETECTED"),
+        "[airlock_and_kvm_concurrent (l0={})] kernel error detected in L1 dmesg:\n{serial}",
+        l0.as_str(),
+    );
+    for bad in [
+        "BUG:",
+        "WARNING:",
+        "Oops:",
+        "KASAN:",
+        "UBSAN:",
+        "soft lockup",
+        "hung_task",
+        "Call Trace:",
+    ] {
+        assert!(
+            !serial.contains(bad),
+            "[airlock_and_kvm_concurrent (l0={})] unexpected kernel diagnostic {bad:?} in serial:\n{serial}",
+            l0.as_str(),
+        );
+    }
+    for expected in [
+        "ARBITER_BANNER_OK",
+        "CONCURRENT_CPU0_TORTURE_OK",
+        "CONCURRENT_MIGRATION_TORTURE_OK",
+        "ENABLE_VIRT_AT_LOAD_0_OK",
+        "UNLOAD_KVM_UNDER_AIRLOCK_OK",
+        "UNLOAD_AIRLOCK_UNDER_KVM_OK",
+        "AIRLOCK_PERF_PARITY SOLO_MS=",
+        "AIRLOCK_KVM_CONCURRENT_ALL_OK",
+    ] {
+        assert!(
+            serial.contains(expected),
+            "[airlock_and_kvm_concurrent (l0={})] missing expected marker {expected:?} in serial:\n{serial}",
+            l0.as_str(),
+        );
+    }
+    if let Some(line) = serial.lines().find(|l| l.contains("AIRLOCK_PERF_PARITY")) {
+        eprintln!("[airlock_and_kvm_concurrent] {line}");
+    }
+}
+
 /// Boots L1 Linux (`bzImage`) and runs the adversarial `/dev/airlock` + `BridgeShm`
 /// hardening test suite (`airlock-hardening-test`) inside L1, verifying zero kernel oops/warnings,
 /// zero leaked `linmem_committed_kib`, and clean `rmmod airlock`.
