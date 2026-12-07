@@ -18,8 +18,9 @@ use crate::arch::FastExit;
 use crate::host_impl::{LinuxCoreBridge, LinuxHvCore, VcpuSlot};
 use crate::kapi::{
     airlock_kapi_cond_resched, airlock_kapi_guest_fpu_load, airlock_kapi_guest_fpu_put,
-    airlock_kapi_kthread_should_stop, airlock_kapi_need_resched, KernelMutex, LockClass,
-    WaitQueue, WasmCallGuard,
+    airlock_kapi_kthread_should_stop, airlock_kapi_need_resched,
+    airlock_kapi_vcpu_idle_wakeup_hint, AirlockVcpuSchedHint, KernelMutex, LockClass, WaitQueue,
+    WasmCallGuard,
 };
 use crate::kerr;
 use crate::lapic::IpiAction;
@@ -212,6 +213,7 @@ impl VcpuRunner {
     pub fn run_loop(&self) {
         let comm_offset = self.vcpu_wasm.lock().comm_offset;
         let mut fpu = GuestFpuSession::new();
+        let mut sched_hint = AirlockVcpuSchedHint::default();
 
         loop {
             if self.hv.shutting_down.load(Ordering::Acquire)
@@ -256,6 +258,7 @@ impl VcpuRunner {
                             }
                             if self.slot.lapic.has_pending_irr() {
                                 self.slot.lapic.set_mp_state_local(MpState::Runnable);
+                                unsafe { airlock_kapi_vcpu_idle_wakeup_hint(&mut sched_hint) };
                             }
                             continue;
                         }

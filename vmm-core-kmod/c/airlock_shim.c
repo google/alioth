@@ -29,6 +29,7 @@
 #include <linux/io.h>
 #include <linux/iommu.h>
 #include <linux/iversion.h>
+#include <linux/jiffies.h>
 #include <linux/kcov.h>
 #include <linux/kmsan-checks.h>
 #include <linux/kthread.h>
@@ -181,6 +182,7 @@ struct airlock_vmx_vmcs_slot {
 static DEFINE_PER_CPU(bool, airlock_virt_cpu_ref);
 static DEFINE_PER_CPU(struct list_head, airlock_loaded_vmcss);
 static DEFINE_PER_CPU(u64, airlock_current_vmcs_pa);
+static DEFINE_PER_CPU(atomic_t, airlock_vcpu_home_count);
 static DEFINE_MUTEX(airlock_virt_lock);
 static unsigned int airlock_virt_active_vms;
 static unsigned int airlock_virt_active_vms_fast;
@@ -404,6 +406,7 @@ static int airlock_alloc_percpu_areas(void)
         }
         INIT_LIST_HEAD(&per_cpu(airlock_loaded_vmcss, cpu));
         per_cpu(airlock_current_vmcs_pa, cpu) = ~0ULL;
+        atomic_set(&per_cpu(airlock_vcpu_home_count, cpu), 0);
         per_cpu(airlock_host_vmsave_cache, cpu).task = NULL;
         per_cpu(airlock_host_vmsave_cache, cpu).csw = 0;
         INIT_CSD(&per_cpu(airlock_kick_csd, cpu), airlock_kick_ipi_noop, NULL);
@@ -845,16 +848,65 @@ struct airlock_kthread {
     struct task_struct *task;
     airlock_kthread_fn_t fn;
     void *opaque;
+#ifdef X86_VIRT_ARBITER_API
+    cpumask_var_t orig_mask;
+    int home_cpu;
+    bool is_vcpu;
+    bool restore_mask_on_start;
+#endif
 #ifdef CONFIG_KCOV
     struct kcov_common_handle_id kcov_handle;
 #endif
 };
+
+#ifdef X86_VIRT_ARBITER_API
+static int airlock_pick_preferred_cpu(const struct cpumask *allowed,
+                                      int avoid_cpu,
+                                      bool prefer_existing_airlock)
+{
+    int tier1_cpu = -1, tier1_load = INT_MAX;
+    int tier2_cpu = -1, tier2_load = INT_MAX;
+    int c;
+
+    for (c = nr_cpu_ids - 1; c >= 0; c--) {
+        const struct x86_virt_owner_ops *owner;
+        int load;
+
+        if (c == avoid_cpu || !cpu_online(c) || !cpumask_test_cpu(c, allowed))
+            continue;
+
+        owner = READ_ONCE(per_cpu(x86_virt_cpu_owner, c));
+        if (owner != NULL && owner != &airlock_virt_owner)
+            continue;
+
+        load = atomic_read(&per_cpu(airlock_vcpu_home_count, c));
+        if (prefer_existing_airlock ? (owner == &airlock_virt_owner) : (owner == NULL)) {
+            if (load < tier1_load) {
+                tier1_load = load;
+                tier1_cpu = c;
+            }
+        } else {
+            if (load < tier2_load) {
+                tier2_load = load;
+                tier2_cpu = c;
+            }
+        }
+    }
+    return tier1_cpu >= 0 ? tier1_cpu : tier2_cpu;
+}
+#endif
 
 static int airlock_kthread_entry(void *arg)
 {
     struct airlock_kthread *kt = (struct airlock_kthread *)arg;
 
     current->timer_slack_ns = 0;
+#ifdef X86_VIRT_ARBITER_API
+    if (kt->restore_mask_on_start) {
+        (void)set_cpus_allowed_ptr(current, kt->orig_mask);
+        kt->restore_mask_on_start = false;
+    }
+#endif
 #ifdef CONFIG_KCOV
     if (kt->kcov_handle.val)
         kcov_remote_start_common(kt->kcov_handle);
@@ -890,19 +942,51 @@ int airlock_kapi_kthread_spawn(airlock_kthread_fn_t fn, void *opaque,
         return -ENOMEM;
     kt->fn = fn;
     kt->opaque = opaque;
+    if (name && name_len)
+        kmsan_unpoison_memory(name, name_len);
+#ifdef X86_VIRT_ARBITER_API
+    if (!zalloc_cpumask_var(&kt->orig_mask, GFP_KERNEL)) {
+        kfree(kt);
+        return -ENOMEM;
+    }
+    cpumask_copy(kt->orig_mask, current->cpus_ptr);
+    if (!cpumask_intersects(kt->orig_mask, cpu_online_mask))
+        cpumask_copy(kt->orig_mask, cpu_possible_mask);
+    kt->home_cpu = -1;
+    kt->is_vcpu = (name && name_len >= 13 && memcmp(name, "airlock-vcpu/", 13) == 0);
+#endif
 #ifdef CONFIG_KCOV
     kt->kcov_handle = kcov_common_handle();
 #endif
 
-    if (name && name_len)
-        kmsan_unpoison_memory(name, name_len);
     task = kthread_create_on_node(airlock_kthread_entry, kt, NUMA_NO_NODE,
                                   "%.*s", (int)name_len, name);
     if (IS_ERR(task)) {
         int err = PTR_ERR(task);
+#ifdef X86_VIRT_ARBITER_API
+        free_cpumask_var(kt->orig_mask);
+#endif
         kfree(kt);
         return err;
     }
+
+#ifdef X86_VIRT_ARBITER_API
+    if (cpumask_weight(kt->orig_mask) == 1) {
+        (void)set_cpus_allowed_ptr(task, kt->orig_mask);
+    } else if (kt->is_vcpu) {
+        int best = airlock_pick_preferred_cpu(kt->orig_mask, -1, false);
+
+        if (best >= 0 && set_cpus_allowed_ptr(task, cpumask_of(best)) == 0) {
+            atomic_inc(&per_cpu(airlock_vcpu_home_count, best));
+            kt->home_cpu = best;
+            kt->restore_mask_on_start = true;
+        } else if (!cpumask_equal(kt->orig_mask, cpu_possible_mask)) {
+            (void)set_cpus_allowed_ptr(task, kt->orig_mask);
+        }
+    } else if (!cpumask_equal(kt->orig_mask, cpu_possible_mask)) {
+        (void)set_cpus_allowed_ptr(task, kt->orig_mask);
+    }
+#endif
 
     get_task_struct(task);
     kt->task = task;
@@ -925,7 +1009,66 @@ void airlock_kapi_kthread_stop(struct airlock_kthread *kt)
         put_task_struct(kt->task);
         kt->task = NULL;
     }
+#ifdef X86_VIRT_ARBITER_API
+    if (kt->home_cpu >= 0 && cpu_possible(kt->home_cpu)) {
+        atomic_dec(&per_cpu(airlock_vcpu_home_count, kt->home_cpu));
+        kt->home_cpu = -1;
+    }
+    free_cpumask_var(kt->orig_mask);
+#endif
     kfree(kt);
+}
+
+void airlock_kapi_vcpu_idle_wakeup_hint(struct airlock_vcpu_sched_hint *hint)
+{
+#ifdef X86_VIRT_ARBITER_API
+    const struct x86_virt_owner_ops *cur_owner;
+
+    if (!hint)
+        return;
+
+    cur_owner = raw_cpu_read(x86_virt_cpu_owner);
+    if (likely(cur_owner == &airlock_virt_owner || cur_owner == NULL)) {
+        hint->clash_streak = 0;
+        return;
+    }
+
+    hint->clash_streak++;
+    if (hint->clash_streak >= 2 && hint->nudges_done < 4 &&
+        (hint->nudges_done == 0 ||
+         time_after(jiffies, (unsigned long)hint->last_nudge_jiffies + HZ / 2))) {
+        cpumask_var_t saved_mask;
+        int target;
+
+        if (!alloc_cpumask_var(&saved_mask, GFP_KERNEL))
+            return;
+
+        cpumask_copy(saved_mask, current->cpus_ptr);
+        if (cpumask_weight(saved_mask) > 1) {
+            target = airlock_pick_preferred_cpu(saved_mask, raw_smp_processor_id(), true);
+            if (target >= 0) {
+                if (set_cpus_allowed_ptr(current, cpumask_of(target)) == 0) {
+                    struct airlock_kthread *kt =
+                        (current->flags & PF_KTHREAD) ? kthread_data(current) : NULL;
+
+                    if (kt && kt->is_vcpu) {
+                        if (kt->home_cpu >= 0 && cpu_possible(kt->home_cpu))
+                            atomic_dec(&per_cpu(airlock_vcpu_home_count, kt->home_cpu));
+                        atomic_inc(&per_cpu(airlock_vcpu_home_count, target));
+                        kt->home_cpu = target;
+                    }
+                    hint->clash_streak = 0;
+                    hint->nudges_done++;
+                    hint->last_nudge_jiffies = (u64)jiffies;
+                }
+                (void)set_cpus_allowed_ptr(current, saved_mask);
+            }
+        }
+        free_cpumask_var(saved_mask);
+    }
+#else
+    (void)hint;
+#endif
 }
 
 /* =========================================================================

@@ -224,6 +224,14 @@ pub struct AirlockVmxVmcsSlot {
 }
 
 #[allow(dead_code)]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AirlockVcpuSchedHint {
+    pub clash_streak: u32,
+    pub nudges_done: u32,
+    pub last_nudge_jiffies: u64,
+}
+
 unsafe extern "C" {
     pub fn airlock_kapi_log_info(msg: *const u8, len: usize);
     pub fn airlock_kapi_log_err(msg: *const u8, len: usize);
@@ -294,6 +302,7 @@ unsafe extern "C" {
     ) -> i32;
     pub fn airlock_kapi_kthread_should_stop() -> bool;
     pub fn airlock_kapi_kthread_stop(kt: *mut AirlockKthread);
+    pub fn airlock_kapi_vcpu_idle_wakeup_hint(hint: *mut AirlockVcpuSchedHint);
 
     pub fn airlock_kapi_svm_asid_range(out_min: *mut u32, out_max: *mut u32) -> i32;
     pub fn airlock_kapi_svm_run_slice(

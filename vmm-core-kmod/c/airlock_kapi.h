@@ -71,12 +71,18 @@ void airlock_kapi_wq_free(struct airlock_wq *wq);
 
 /* Kernel threads (`airlock-vcpu/%u` and `airlock-rx`) */
 struct airlock_kthread;
+struct airlock_vcpu_sched_hint {
+    u32 clash_streak;
+    u32 nudges_done;
+    u64 last_nudge_jiffies;
+};
 typedef void (*airlock_kthread_fn_t)(void *opaque);
 int airlock_kapi_kthread_spawn(airlock_kthread_fn_t fn, void *opaque,
                                const char *name, size_t name_len,
                                struct airlock_kthread **out_kt);
 bool airlock_kapi_kthread_should_stop(void);
 void airlock_kapi_kthread_stop(struct airlock_kthread *kt);
+void airlock_kapi_vcpu_idle_wakeup_hint(struct airlock_vcpu_sched_hint *hint);
 
 /*
  * KVM-independent per-slice SVM guest entry (caller must hold guest FPU/`TSC_AUX`
