@@ -57,6 +57,7 @@
 #include <linux/string.h>
 #include <linux/syscore_ops.h>
 #include <linux/uaccess.h>
+#include <linux/user-return-notifier.h>
 #include <linux/vmalloc.h>
 #include <linux/wait.h>
 
@@ -188,6 +189,85 @@ static const struct x86_virt_owner_ops airlock_virt_owner = {
     .release_virt_cpu = airlock_release_virt_cpu,
     .handles_ibpb = false,
 };
+
+#ifdef CONFIG_USER_RETURN_NOTIFIER
+struct airlock_tsc_aux_cpu {
+    struct user_return_notifier urn;
+    u64 host_val;
+    u64 curr_val;
+    bool host_valid;
+    bool registered;
+};
+
+static DEFINE_PER_CPU(struct airlock_tsc_aux_cpu, airlock_tsc_aux_state);
+
+static void airlock_on_user_return(struct user_return_notifier *urn)
+{
+    struct airlock_tsc_aux_cpu *st =
+        container_of(urn, struct airlock_tsc_aux_cpu, urn);
+    unsigned long flags;
+
+    local_irq_save(flags);
+    if (st->registered) {
+        st->registered = false;
+        user_return_notifier_unregister(&st->urn);
+    }
+    if (st->host_valid && st->curr_val != st->host_val) {
+        wrmsrq_safe(MSR_TSC_AUX, st->host_val);
+        st->curr_val = st->host_val;
+    }
+    local_irq_restore(flags);
+}
+
+static inline void airlock_tsc_aux_set_guest_irqoff(u64 guest_tsc_aux)
+{
+    struct airlock_tsc_aux_cpu *st = this_cpu_ptr(&airlock_tsc_aux_state);
+    unsigned long flags;
+
+    local_irq_save(flags);
+    if (!st->host_valid) {
+        rdmsrq(MSR_TSC_AUX, st->host_val);
+        st->curr_val = st->host_val;
+        st->host_valid = true;
+    }
+    if (st->curr_val != guest_tsc_aux) {
+        wrmsrq(MSR_TSC_AUX, guest_tsc_aux);
+        st->curr_val = guest_tsc_aux;
+    }
+    if (st->curr_val != st->host_val && !st->registered) {
+        st->urn.on_user_return = airlock_on_user_return;
+        user_return_notifier_register(&st->urn);
+        st->registered = true;
+    } else if (st->curr_val == st->host_val && st->registered) {
+        st->registered = false;
+        user_return_notifier_unregister(&st->urn);
+    }
+    local_irq_restore(flags);
+}
+
+static void airlock_tsc_aux_drop_this_cpu(void)
+{
+    struct airlock_tsc_aux_cpu *st = this_cpu_ptr(&airlock_tsc_aux_state);
+    unsigned long flags;
+
+    local_irq_save(flags);
+    if (st->registered) {
+        st->registered = false;
+        user_return_notifier_unregister(&st->urn);
+    }
+    if (st->host_valid && st->curr_val != st->host_val)
+        wrmsrq_safe(MSR_TSC_AUX, st->host_val);
+    st->host_valid = false;
+    st->curr_val = 0;
+    local_irq_restore(flags);
+}
+
+static void airlock_tsc_aux_drop_ipi(void *unused)
+{
+    (void)unused;
+    airlock_tsc_aux_drop_this_cpu();
+}
+#endif /* CONFIG_USER_RETURN_NOTIFIER */
 #else /* !X86_VIRT_ARBITER_API */
 static DEFINE_PER_CPU(struct page *, airlock_hsave_page);
 static DEFINE_PER_CPU(struct page *, airlock_vmxon_page);
@@ -906,17 +986,32 @@ void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_au
      * still hold KVM's guest TSC_AUX until __x86_virt_switch_owner() fires it.
      */
     preempt_disable();
+#ifdef CONFIG_USER_RETURN_NOTIFIER
+    if (likely(!READ_ONCE(virt_rebooting) && !READ_ONCE(airlock_rebooting) &&
+               this_cpu_read(airlock_virt_cpu_ref))) {
+        x86_virt_claim_cpu(&airlock_virt_owner);
+        if (boot_cpu_has(X86_FEATURE_RDTSCP)) {
+            airlock_tsc_aux_set_guest_irqoff(guest_tsc_aux);
+            host_tsc_aux = guest_tsc_aux;
+        }
+    }
+#else
     if (likely(!READ_ONCE(virt_rebooting) && !READ_ONCE(airlock_rebooting) &&
                this_cpu_read(airlock_virt_cpu_ref)))
         x86_virt_claim_cpu(&airlock_virt_owner);
-#endif
     if (boot_cpu_has(X86_FEATURE_RDTSCP)) {
         rdmsrq(MSR_TSC_AUX, host_tsc_aux);
         if (host_tsc_aux != guest_tsc_aux)
             wrmsrq(MSR_TSC_AUX, guest_tsc_aux);
     }
-#ifdef X86_VIRT_ARBITER_API
+#endif
     preempt_enable();
+#else
+    if (boot_cpu_has(X86_FEATURE_RDTSCP)) {
+        rdmsrq(MSR_TSC_AUX, host_tsc_aux);
+        if (host_tsc_aux != guest_tsc_aux)
+            wrmsrq(MSR_TSC_AUX, guest_tsc_aux);
+    }
 #endif
     *out_host_tsc_aux = host_tsc_aux;
 }
@@ -927,8 +1022,17 @@ void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
     u32 xmask = (u32)(host_xcr0 & 0x7);
 
+#if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_USER_RETURN_NOTIFIER)
+    /*
+     * Host MSR_TSC_AUX is restored lazily via user_return_notifier (or eagerly
+     * on owner switch / suspend / CPU offline / module exit), so skip wrmsrq here.
+     */
+    (void)host_tsc_aux;
+    (void)guest_tsc_aux;
+#else
     if (boot_cpu_has(X86_FEATURE_RDTSCP) && host_tsc_aux != guest_tsc_aux)
         wrmsrq(MSR_TSC_AUX, host_tsc_aux);
+#endif
 
     if (has_xsave && airlock_xgetbv0() != host_xcr0)
         airlock_xsetbv0(host_xcr0);
@@ -1390,6 +1494,9 @@ static __always_inline u64 airlock_vmread(unsigned long field)
 #ifdef X86_VIRT_ARBITER_API
 static void airlock_release_virt_cpu(void)
 {
+#ifdef CONFIG_USER_RETURN_NOTIFIER
+    airlock_tsc_aux_drop_this_cpu();
+#endif
     this_cpu_write(airlock_current_vmcs_pa, ~0ULL);
     this_cpu_write(airlock_bp_spec_reduce_set, false);
 }
@@ -1429,6 +1536,9 @@ static void airlock_vmx_clear_local_loaded_vmcss(void)
 static void airlock_virt_release_this_cpu(void *unused)
 {
     (void)unused;
+#ifdef CONFIG_USER_RETURN_NOTIFIER
+    airlock_tsc_aux_drop_this_cpu();
+#endif
     if (airlock_virt_feat == X86_FEATURE_VMX)
         airlock_vmx_clear_local_loaded_vmcss();
 
@@ -5108,6 +5218,11 @@ static void __exit airlock_mod_exit(void)
     }
     x86_virt_unregister_emergency_callback(airlock_emergency_disable_virt_cpu);
     x86_virt_unregister_owner(&airlock_virt_owner);
+#ifdef CONFIG_USER_RETURN_NOTIFIER
+    cpus_read_lock();
+    on_each_cpu(airlock_tsc_aux_drop_ipi, NULL, 1);
+    cpus_read_unlock();
+#endif
     airlock_abi_rust_exit();
     airlock_free_percpu_areas();
     pr_info("unloaded\n");
