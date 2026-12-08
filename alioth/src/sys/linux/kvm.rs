@@ -15,14 +15,13 @@
 use std::fmt::{Debug, Formatter, Result};
 
 use bitfield::bitfield;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 use crate::arch::x86_64::msr::{ApicBase, Efer};
 use crate::arch::x86_64::reg::{Cr0, Cr3, Cr4};
 use crate::sys::ioctl::{ioctl_ior, ioctl_iowr};
 use crate::{
-    bitflags, consts, ioctl_none, ioctl_read, ioctl_write_buf, ioctl_write_ptr, ioctl_write_val,
-    ioctl_writeread, ioctl_writeread_buf,
+    bitflags, consts, ioctl_none, ioctl_read, ioctl_write_ptr, ioctl_write_val, ioctl_writeread,
 };
 
 pub const KVMIO: u8 = 0xAE;
@@ -43,8 +42,6 @@ consts! {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct KvmVmType(pub u64);
 
-pub const KVM_MAX_CPUID_ENTRIES: usize = 256;
-
 bitflags! {
     pub struct KvmCpuid2Flag(u32) {
         SIGNIFCANT_INDEX = 1 << 0;
@@ -52,7 +49,7 @@ bitflags! {
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, KnownLayout, Immutable, FromBytes)]
 pub struct KvmCpuidEntry2 {
     pub function: u32,
     pub index: u32,
@@ -65,11 +62,11 @@ pub struct KvmCpuidEntry2 {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
-pub struct KvmCpuid2<const N: usize> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct KvmCpuid2 {
     pub nent: u32,
     pub padding: u32,
-    pub entries: [KvmCpuidEntry2; N],
+    pub entries: [KvmCpuidEntry2],
 }
 
 pub const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
@@ -98,14 +95,14 @@ bitflags! {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
-pub struct KvmMsrList<const N: usize> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct KvmMsrList {
     pub nmsrs: u32,
-    pub indices: [u32; N],
+    pub indices: [u32],
 }
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, KnownLayout, Immutable, FromBytes)]
 pub struct KvmMsrEntry {
     pub index: u32,
     pub _reserved: u32,
@@ -113,11 +110,11 @@ pub struct KvmMsrEntry {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
-pub struct KvmMsrs<const N: usize> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct KvmMsrs {
     pub nmsrs: u32,
     pub _pad: u32,
-    pub entries: [KvmMsrEntry; N],
+    pub entries: [KvmMsrEntry],
 }
 
 const MAX_IO_MSRS: usize = 256;
@@ -421,14 +418,14 @@ pub const KVM_IRQ_ROUTING_MSI: u32 = 2;
 
 pub const KVM_IRQCHIP_IOAPIC: u32 = 2;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, KnownLayout, Immutable, FromZeros)]
 #[repr(C)]
 pub struct KvmIrqRoutingIrqchip {
     pub irqchip: u32,
     pub pin: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, KnownLayout, Immutable, FromZeros)]
 #[repr(C)]
 pub struct KvmIrqRoutingMsi {
     pub address_lo: u32,
@@ -437,7 +434,7 @@ pub struct KvmIrqRoutingMsi {
     pub devid: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, KnownLayout, Immutable, FromZeros)]
 #[repr(C)]
 pub union KvmIrqRoutingType {
     pub irqchip: KvmIrqRoutingIrqchip,
@@ -457,7 +454,7 @@ impl Default for KvmIrqRoutingType {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, KnownLayout, Immutable, FromZeros)]
 #[repr(C)]
 pub struct KvmIrqRoutingEntry {
     pub gsi: u32,
@@ -484,14 +481,14 @@ impl Debug for KvmIrqRoutingEntry {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct KvmIrqRouting<const N: usize> {
+#[derive(KnownLayout, Immutable, FromZeros)]
+pub struct KvmIrqRouting {
     pub nr: u32,
     pub _flags: u32,
-    pub entries: [KvmIrqRoutingEntry; N],
+    pub entries: [KvmIrqRoutingEntry],
 }
 
-impl<const N: usize> Debug for KvmIrqRouting<N> {
+impl Debug for KvmIrqRouting {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         f.debug_list()
             .entries(self.entries.iter().take(self.nr as usize))
@@ -864,10 +861,10 @@ bitflags! {
 
 ioctl_none!(kvm_get_api_version, KVMIO, 0x00);
 ioctl_write_val!(kvm_create_vm, KVMIO, 0x01, KvmVmType);
-ioctl_writeread_buf!(kvm_get_msr_index_list, KVMIO, 0x02, KvmMsrList);
+ioctl_writeread!(kvm_get_msr_index_list, KVMIO, 0x02, KvmMsrList);
 ioctl_write_val!(kvm_check_extension, KVMIO, 0x03, KvmCap);
 ioctl_none!(kvm_get_vcpu_mmap_size, KVMIO, 0x04);
-ioctl_writeread_buf!(kvm_get_supported_cpuid, KVMIO, 0x05, KvmCpuid2);
+ioctl_writeread!(kvm_get_supported_cpuid, KVMIO, 0x05, KvmCpuid2);
 
 ioctl_write_val!(kvm_create_vcpu, KVMIO, 0x41, u32);
 ioctl_write_ptr!(
@@ -886,7 +883,7 @@ ioctl_write_ptr!(
 );
 
 ioctl_none!(kvm_create_irqchip, KVMIO, 0x60);
-ioctl_write_buf!(kvm_set_gsi_routing, KVMIO, 0x6a, KvmIrqRouting);
+ioctl_write_ptr!(kvm_set_gsi_routing, KVMIO, 0x6a, KvmIrqRouting);
 
 ioctl_write_ptr!(kvm_irqfd, KVMIO, 0x76, KvmIrqfd);
 ioctl_write_ptr!(kvm_ioeventfd, KVMIO, 0x79, KvmIoEventFd);
@@ -896,15 +893,15 @@ ioctl_read!(kvm_get_regs, KVMIO, 0x81, KvmRegs);
 ioctl_write_ptr!(kvm_set_regs, KVMIO, 0x82, KvmRegs);
 ioctl_read!(kvm_get_sregs, KVMIO, 0x83, KvmSregs);
 ioctl_write_ptr!(kvm_set_sregs, KVMIO, 0x84, KvmSregs);
-ioctl_writeread_buf!(kvm_get_msrs, KVMIO, 0x88, KvmMsrs);
-ioctl_write_buf!(kvm_set_msrs, KVMIO, 0x89, KvmMsrs);
+ioctl_writeread!(kvm_get_msrs, KVMIO, 0x88, KvmMsrs);
+ioctl_write_ptr!(kvm_set_msrs, KVMIO, 0x89, KvmMsrs);
 ioctl_writeread!(
     kvm_get_lapic,
     ioctl_ior::<KvmLapicState>(KVMIO, 0x8e),
     KvmLapicState
 );
 ioctl_write_ptr!(kvm_set_lapic, KVMIO, 0x8f, KvmLapicState);
-ioctl_write_buf!(kvm_set_cpuid2, KVMIO, 0x90, KvmCpuid2);
+ioctl_write_ptr!(kvm_set_cpuid2, KVMIO, 0x90, KvmCpuid2);
 ioctl_read!(kvm_get_mp_state, KVMIO, 0x98, KvmMpState);
 ioctl_write_ptr!(kvm_set_mp_state, KVMIO, 0x99, KvmMpState);
 ioctl_read!(kvm_get_vcpu_events, KVMIO, 0x9f, KvmVcpuEvents);

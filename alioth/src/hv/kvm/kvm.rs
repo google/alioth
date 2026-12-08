@@ -60,8 +60,6 @@ pub enum KvmError {
     GsiRouting { error: std::io::Error },
     #[snafu(display("Failed to allocate a GSI number"))]
     AllocateGsi,
-    #[snafu(display("CPUID table too long"))]
-    CpuidTableTooLong,
     #[snafu(display("Failed to get KVM API version"))]
     KvmApi { error: std::io::Error },
     #[snafu(display("Failed to open {path:?}"))]

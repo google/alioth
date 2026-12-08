@@ -131,33 +131,6 @@ macro_rules! ioctl_write_ptr {
 }
 
 #[macro_export]
-macro_rules! ioctl_write_buf {
-    ($name:ident, $code:expr, $ty:ident) => {
-        #[allow(clippy::missing_safety_doc)]
-        pub unsafe fn $name<F: ::std::os::fd::AsFd, const N: usize>(
-            fd: &F,
-            val: &$ty<N>,
-        ) -> ::std::io::Result<libc::c_int> {
-            let op = $code;
-            $crate::ffi!(unsafe {
-                ::libc::ioctl(
-                    ::std::os::fd::AsRawFd::as_raw_fd(&fd.as_fd()),
-                    op as _,
-                    val as *const $ty<N>,
-                )
-            })
-        }
-    };
-    ($name:ident, $type_:expr, $nr:expr, $ty:ident) => {
-        $crate::ioctl_write_buf!(
-            $name,
-            $crate::sys::ioctl::ioctl_iow::<$ty<0>>($type_, $nr),
-            $ty
-        );
-    };
-}
-
-#[macro_export]
 macro_rules! ioctl_writeread {
     ($name:ident, $code:expr, $ty:ty) => {
         #[allow(clippy::missing_safety_doc)]
@@ -197,33 +170,6 @@ macro_rules! ioctl_writeread {
                 )
             })
         }
-    };
-}
-
-#[macro_export]
-macro_rules! ioctl_writeread_buf {
-    ($name:ident, $code:expr, $ty:ident) => {
-        #[allow(clippy::missing_safety_doc)]
-        pub unsafe fn $name<F: ::std::os::fd::AsFd, const N: usize>(
-            fd: &F,
-            val: &mut $ty<N>,
-        ) -> ::std::io::Result<libc::c_int> {
-            let op = $code;
-            $crate::ffi!(unsafe {
-                ::libc::ioctl(
-                    ::std::os::fd::AsRawFd::as_raw_fd(&fd.as_fd()),
-                    op as _,
-                    val as *mut $ty<N>,
-                )
-            })
-        }
-    };
-    ($name:ident, $type_:expr, $nr:expr, $ty:ident) => {
-        $crate::ioctl_writeread_buf!(
-            $name,
-            $crate::sys::ioctl::ioctl_iowr::<$ty<0>>($type_, $nr),
-            $ty
-        );
     };
 }
 
