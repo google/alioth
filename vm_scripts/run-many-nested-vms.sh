@@ -21,6 +21,8 @@ L2_VCPUS=2
 L2_RAM="256M"
 BATCH_SIZE=16
 SAMPLE_SECS=5
+SKIP_BUILD="${SKIP_BUILD:-0}"
+USE_RUST_RUNNER="${USE_RUST_RUNNER:-0}"
 
 usage() {
     cat >&2 <<EOF
@@ -38,12 +40,15 @@ Options:
   --batch-size N        Wave launch concurrency inside L1 (default: 16)
   --sample-secs N       Steady-state host CPU/memory sampling window in s (default: 5)
   --pcp-high-fraction N Kernel vm.percpu_pagelist_high_fraction for Airlock L1 (default: 4096; 0=kernel default)
+  --skip-build          Skip kernel make, cargo build, and airlock.ko build (require prebuilt artifacts)
   -h, --help            Show this help message
 
 Environment overrides:
   OUTER_VCPUS           Outer L1 CHV vCPU count (default: 128)
   OUTER_RAM             Outer L1 CHV RAM size (default: 128G)
   PCP_HIGH_FRACTION     Airlock L1 vm.percpu_pagelist_high_fraction (default: 4096)
+  SKIP_BUILD            Set to 1 to skip kernel/cargo/kmod builds (same as --skip-build)
+  USE_RUST_RUNNER       Set to 1 to use stage_airlock_guest run-many-nested instead of python3
   CHV_BIN               Path to cloud-hypervisor-static binary
   LINUX_SRC             Path to linux-stable source tree
   LINUX_BLOBS_DIR       Path to linux-blobs directory
@@ -137,6 +142,10 @@ while [ "$#" -gt 0 ]; do
             PCP_HIGH_FRACTION="${1#--pcp-high-fraction=}"
             shift
             ;;
+        --skip-build)
+            SKIP_BUILD=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -152,6 +161,11 @@ done
 if [ -z "$MODE" ]; then
     MODE="mixed"
 fi
+
+case "$SKIP_BUILD" in
+    1|true|TRUE|yes|YES) SKIP_BUILD=1 ;;
+    *) SKIP_BUILD=0 ;;
+esac
 
 require_pos_int "--num-vms" "$NUM_VMS"
 require_pos_int "--vcpus" "$L2_VCPUS"
@@ -176,11 +190,13 @@ case "$L2_RAM" in
         ;;
 esac
 
-if [ ! -f "$LINUX_SRC/Makefile" ]; then
+if [ "$SKIP_BUILD" -eq 0 ] && [ ! -f "$LINUX_SRC/Makefile" ]; then
     echo "run-many-nested-vms: Linux source tree not found at '$LINUX_SRC'" >&2
     exit 1
 fi
-LINUX_SRC=$(CDPATH= cd -- "$LINUX_SRC" && pwd)
+if [ -d "$LINUX_SRC" ]; then
+    LINUX_SRC=$(CDPATH= cd -- "$LINUX_SRC" && pwd)
+fi
 
 if [ ! -d "$LINUX_BLOBS_DIR" ]; then
     echo "run-many-nested-vms: Linux blobs directory '$LINUX_BLOBS_DIR' not found" >&2
@@ -213,57 +229,94 @@ KBUILD_DIR="$RUNTIME_DIR/kbuild-$MODE"
 FRAG_CFG="$RUNTIME_DIR/fragment-$MODE.config"
 mkdir -p "$KBUILD_DIR"
 
-if [ "$MODE" = "kvm" ] || [ "$MODE" = "mixed" ]; then
-    cat > "$FRAG_CFG" <<EOF
+L1_KERNEL="$KBUILD_DIR/arch/x86/boot/bzImage"
+AIRLOCK_OUT_DIR="$RUNTIME_DIR/airlock-out-$MODE"
+AIRLOCK_KO="$AIRLOCK_OUT_DIR/airlock.ko"
+if [ "$SKIP_BUILD" -eq 1 ]; then
+    banner "[Step 1/4] Verifying prebuilt L1 kernel ($MODE, NR_CPUS=$L1_NR_CPUS) & host/guest binaries"
+    if [ ! -f "$L1_KERNEL" ]; then
+        echo "run-many-nested-vms: missing prebuilt L1 kernel '$L1_KERNEL'" >&2
+        exit 1
+    fi
+    if [ "$MODE" = "airlock" ] || [ "$MODE" = "mixed" ]; then
+        if [ ! -f "$AIRLOCK_KO" ] && [ -f "$RUNTIME_DIR/airlock-out/airlock.ko" ]; then
+            AIRLOCK_KO="$RUNTIME_DIR/airlock-out/airlock.ko"
+        fi
+        for prebuilt_req in \
+            "$HOST_TARGET_DIR/vmm-io-host-cwasm" \
+            "$HOST_TARGET_DIR/vmm-io.cwasm" \
+            "$HOST_TARGET_DIR/vmm-core-motor.cwasm" \
+            "$AIRLOCK_KO"; do
+            if [ ! -f "$prebuilt_req" ]; then
+                echo "run-many-nested-vms: missing prebuilt Airlock artifact '$prebuilt_req'" >&2
+                exit 1
+            fi
+        done
+    fi
+    if [ -x "$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest" ]; then
+        STAGE_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest"
+    elif [ -x "$REPO_ROOT/target/release/stage_airlock_guest" ]; then
+        STAGE_BIN="$REPO_ROOT/target/release/stage_airlock_guest"
+    else
+        echo "run-many-nested-vms: missing prebuilt stage_airlock_guest binary in '$REPO_ROOT/target/{x86_64-unknown-linux-musl/release,release}/stage_airlock_guest'" >&2
+        exit 1
+    fi
+else
+    if [ "$MODE" = "kvm" ] || [ "$MODE" = "mixed" ]; then
+        cat > "$FRAG_CFG" <<EOF
 CONFIG_NR_CPUS=$L1_NR_CPUS
 CONFIG_KVM=y
 CONFIG_KVM_AMD=y
 CONFIG_KVM_INTEL=y
 EOF
-else
-    cat > "$FRAG_CFG" <<EOF
+    else
+        cat > "$FRAG_CFG" <<EOF
 CONFIG_NR_CPUS=$L1_NR_CPUS
 EOF
+    fi
+
+    STAMP_HASH=$(sha256sum \
+        "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
+        "$LINUX_SRC/kernel/configs/kvm_guest.config" \
+        "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
+        "$FRAG_CFG" | sha256sum | awk '{print $1}')
+    STAMP_FILE="$KBUILD_DIR/.config_stamp"
+
+    banner "[Step 1/4] Preparing L1 kernel ($MODE, NR_CPUS=$L1_NR_CPUS) & host/guest binaries"
+    if [ ! -f "$KBUILD_DIR/.config" ] || [ ! -f "$KBUILD_DIR/arch/x86/boot/bzImage" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$STAMP_HASH" ]; then
+        echo "[many-nested-vms] Configuring L1 Linux kernel in $KBUILD_DIR ..."
+        (
+            cd "$LINUX_SRC"
+            KCONFIG_CONFIG="$KBUILD_DIR/.config" \
+                ./scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
+                "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
+                "$LINUX_SRC/kernel/configs/kvm_guest.config" \
+                "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
+                "$FRAG_CFG" >/dev/null
+        )
+        make -C "$LINUX_SRC" O="$KBUILD_DIR" olddefconfig >/dev/null
+        echo "$STAMP_HASH" > "$STAMP_FILE"
+    fi
+
+    echo "[many-nested-vms] Building L1 bzImage in $KBUILD_DIR ..."
+    make -C "$LINUX_SRC" O="$KBUILD_DIR" -j"$(nproc)" bzImage modules >/dev/null
+
+    if [ "$MODE" = "airlock" ] || [ "$MODE" = "mixed" ]; then
+        echo "[many-nested-vms] Building vmm-core-host + vmm-io-host (musl release) ..."
+        cargo build --release --target=x86_64-unknown-linux-musl \
+            --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-core-host -p vmm-io-host
+        echo "[many-nested-vms] Building airlock.ko against $KBUILD_DIR ..."
+        OUT_DIR="$AIRLOCK_OUT_DIR" \
+            "$REPO_ROOT/vmm-core-kmod/build.sh" --kmod-only --kdir "$KBUILD_DIR"
+    fi
+
+    if [ -x "$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest" ]; then
+        STAGE_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest"
+    else
+        cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-tests --bin stage_airlock_guest
+        STAGE_BIN="$REPO_ROOT/target/release/stage_airlock_guest"
+    fi
 fi
-
-STAMP_HASH=$(sha256sum \
-    "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
-    "$LINUX_SRC/kernel/configs/kvm_guest.config" \
-    "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
-    "$FRAG_CFG" | sha256sum | awk '{print $1}')
-STAMP_FILE="$KBUILD_DIR/.config_stamp"
-
-banner "[Step 1/4] Preparing L1 kernel ($MODE, NR_CPUS=$L1_NR_CPUS) & host/guest binaries"
-if [ ! -f "$KBUILD_DIR/.config" ] || [ ! -f "$KBUILD_DIR/arch/x86/boot/bzImage" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$STAMP_HASH" ]; then
-    echo "[many-nested-vms] Configuring L1 Linux kernel in $KBUILD_DIR ..."
-    (
-        cd "$LINUX_SRC"
-        KCONFIG_CONFIG="$KBUILD_DIR/.config" \
-            ./scripts/kconfig/merge_config.sh -m -O "$KBUILD_DIR" \
-            "$LINUX_SRC/arch/x86/configs/x86_64_defconfig" \
-            "$LINUX_SRC/kernel/configs/kvm_guest.config" \
-            "$REPO_ROOT/vmm-core-kmod/l1-guest.config" \
-            "$FRAG_CFG" >/dev/null
-    )
-    make -C "$LINUX_SRC" O="$KBUILD_DIR" olddefconfig >/dev/null
-    echo "$STAMP_HASH" > "$STAMP_FILE"
-fi
-
-echo "[many-nested-vms] Building L1 bzImage in $KBUILD_DIR ..."
-make -C "$LINUX_SRC" O="$KBUILD_DIR" -j"$(nproc)" bzImage modules >/dev/null
-L1_KERNEL="$KBUILD_DIR/arch/x86/boot/bzImage"
-
-if [ "$MODE" = "airlock" ] || [ "$MODE" = "mixed" ]; then
-    echo "[many-nested-vms] Building vmm-core-host + vmm-io-host (musl release) ..."
-    cargo build --release --target=x86_64-unknown-linux-musl \
-        --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-core-host -p vmm-io-host
-    echo "[many-nested-vms] Building airlock.ko against $KBUILD_DIR ..."
-    OUT_DIR="$RUNTIME_DIR/airlock-out" \
-        "$REPO_ROOT/vmm-core-kmod/build.sh" --kmod-only --kdir "$KBUILD_DIR"
-fi
-
-cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-tests --bin stage_airlock_guest
-STAGE_BIN="$REPO_ROOT/target/release/stage_airlock_guest"
 
 banner "[Step 2/4] Packing L1 initramfs overlay ($MODE, num_vms=$NUM_VMS, vcpus=$L2_VCPUS, ram=$L2_RAM)"
 STAGE_DIR="$RUNTIME_DIR/stage-$MODE"
@@ -1063,7 +1116,7 @@ if [ "$MODE" = "airlock" ]; then
         --mkdir opt/many \
         --put "$LINUX_BLOBS_DIR/bzImage:opt/many/bzImage:0644" \
         --put "$LINUX_BLOBS_DIR/initramfs.cpio.gz:opt/many/initramfs.cpio.gz:0644" \
-        --put "$RUNTIME_DIR/airlock-out/airlock.ko:opt/many/airlock.ko:0644" \
+        --put "$AIRLOCK_KO:opt/many/airlock.ko:0644" \
         --put "$HOST_TARGET_DIR/vmm-io-host-cwasm:opt/many/vmm-io-host-cwasm:0755" \
         --put "$HOST_TARGET_DIR/vmm-io.cwasm:opt/many/vmm-io.cwasm:0644" \
         --put "$HOST_TARGET_DIR/vmm-core-motor.cwasm:opt/many/vmm-core-motor.cwasm:0644" \
@@ -1077,7 +1130,7 @@ elif [ "$MODE" = "mixed" ]; then
         --put "$LINUX_BLOBS_DIR/bzImage:opt/many/bzImage:0644" \
         --put "$LINUX_BLOBS_DIR/initramfs.cpio.gz:opt/many/initramfs.cpio.gz:0644" \
         --put "$CHV_BIN:opt/many/cloud-hypervisor-static:0755" \
-        --put "$RUNTIME_DIR/airlock-out/airlock.ko:opt/many/airlock.ko:0644" \
+        --put "$AIRLOCK_KO:opt/many/airlock.ko:0644" \
         --put "$HOST_TARGET_DIR/vmm-io-host-cwasm:opt/many/vmm-io-host-cwasm:0755" \
         --put "$HOST_TARGET_DIR/vmm-io.cwasm:opt/many/vmm-io.cwasm:0644" \
         --put "$HOST_TARGET_DIR/vmm-core-motor.cwasm:opt/many/vmm-core-motor.cwasm:0644" \
@@ -1100,9 +1153,14 @@ RESULTS_JSON="$RUNTIME_DIR/results-${MODE}-${NUM_VMS}vms.json"
 
 banner "[Step 3/4] Running outer CHV (${OUTER_VCPUS} vCPUs, ${OUTER_RAM}) -> ${NUM_VMS}x (${L2_VCPUS} vCPU, ${L2_RAM}) $MODE VMs"
 
-python3 - "$CHV_BIN" "$OUTER_VCPUS" "$OUTER_RAM" "$L1_KERNEL" "$L1_INITRD" \
-    "$MODE" "$NUM_VMS" "$L2_VCPUS" "$L2_RAM" "$BATCH_SIZE" "$SAMPLE_SECS" \
-    "$SERIAL_LOG" "$RESULTS_JSON" <<'PYEOF'
+if [ "$USE_RUST_RUNNER" = "1" ] || [ "$USE_RUST_RUNNER" = "true" ] || ! command -v python3 >/dev/null 2>&1; then
+    "$STAGE_BIN" run-many-nested "$CHV_BIN" "$OUTER_VCPUS" "$OUTER_RAM" "$L1_KERNEL" "$L1_INITRD" \
+        "$MODE" "$NUM_VMS" "$L2_VCPUS" "$L2_RAM" "$BATCH_SIZE" "$SAMPLE_SECS" \
+        "$SERIAL_LOG" "$RESULTS_JSON"
+else
+    python3 - "$CHV_BIN" "$OUTER_VCPUS" "$OUTER_RAM" "$L1_KERNEL" "$L1_INITRD" \
+        "$MODE" "$NUM_VMS" "$L2_VCPUS" "$L2_RAM" "$BATCH_SIZE" "$SAMPLE_SECS" \
+        "$SERIAL_LOG" "$RESULTS_JSON" <<'PYEOF'
 import json
 import os
 import pty
@@ -1730,3 +1788,4 @@ finally:
     except OSError:
         pass
 PYEOF
+fi

@@ -35,6 +35,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod many_nested;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmmMode {
     Cwasm,
@@ -93,7 +95,31 @@ pub fn find_chv_binary() -> PathBuf {
     panic!("cloud-hypervisor-static not found in PATH or ~/bin (set CHV_BIN)");
 }
 
+pub fn vmm_prebuilt() -> bool {
+    matches!(
+        std::env::var("VMM_PREBUILT").ok().as_deref(),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    )
+}
+
+fn require_prebuilt_file(path: &Path, label: &str) {
+    assert!(
+        path.is_file(),
+        "VMM_PREBUILT=1: missing prebuilt {label} '{}'",
+        path.display()
+    );
+}
+
 pub fn repo_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("VMM_WORKSPACE_ROOT") {
+        let p = PathBuf::from(root);
+        assert!(
+            p.is_dir(),
+            "VMM_WORKSPACE_ROOT='{}' does not point to an existing directory",
+            p.display()
+        );
+        return p;
+    }
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("tests crate must live directly under workspace root")
@@ -247,10 +273,41 @@ pub fn build_test_guest() -> TestGuestArtifacts {
     let root = repo_root();
     let tests_dir = root.join("tests");
     let out_dir = root.join("target/test-guest");
+    let vmm_core_motor_cwasm = out_dir.join("vmm-core-motor.cwasm");
+    let kernel = out_dir.join("kernel");
+    let kloader = out_dir.join("kloader");
+    let stripped_init = out_dir.join("test-init");
+    let initrd = out_dir.join("initrd-test-guest");
+    let stripped_nested = out_dir.join("test-init-nested");
+    let nested_initrd = out_dir.join("initrd-test-guest-nested");
+
+    if vmm_prebuilt() {
+        for (artifact, label) in [
+            (&kernel, "test-guest kernel"),
+            (&kloader, "test-guest kloader"),
+            (&stripped_init, "test-guest test-init"),
+            (&initrd, "test-guest initrd"),
+            (&vmm_core_motor_cwasm, "vmm-core-motor.cwasm"),
+            (&stripped_nested, "test-guest test-init-nested"),
+            (&nested_initrd, "test-guest initrd-nested"),
+        ] {
+            require_prebuilt_file(artifact, label);
+        }
+        return TestGuestArtifacts {
+            dir: out_dir,
+            kernel,
+            kloader,
+            test_init: stripped_init,
+            initrd,
+            vmm_core_motor_cwasm,
+            nested_test_init: stripped_nested,
+            nested_initrd,
+        };
+    }
+
     let obj_dir = out_dir.join("obj");
     fs::create_dir_all(&obj_dir).expect("failed to create target/test-guest/obj");
 
-    let vmm_core_motor_cwasm = out_dir.join("vmm-core-motor.cwasm");
     fs::copy(vmm_dir.join("vmm-core-motor.cwasm"), &vmm_core_motor_cwasm)
         .expect("failed to copy vmm-core-motor.cwasm into target/test-guest");
 
@@ -381,6 +438,7 @@ pub struct LinuxAirlockArtifacts {
     pub irqbypass_ko: PathBuf,
     pub kvm_ko: PathBuf,
     pub kvm_amd_ko: PathBuf,
+    pub kvm_intel_ko: PathBuf,
     pub ioctl_check: PathBuf,
     pub hardening_test: PathBuf,
     pub ssh_key: PathBuf,
@@ -392,20 +450,23 @@ pub fn build_linux_airlock() -> LinuxAirlockArtifacts {
     let _ = ensure_vmm_artifacts();
     let root = repo_root();
     let out_dir = root.join("target/airlock");
-    let build_script = root.join("vmm-core-kmod/build.sh");
 
-    let mut cmd = Command::new(&build_script);
-    clear_host_rustup_env(&mut cmd);
-    let status = cmd
-        .status()
-        .unwrap_or_else(|e| panic!("failed to execute '{}': {e}", build_script.display()));
-    assert!(status.success(), "vmm-core-kmod/build.sh failed");
+    if !vmm_prebuilt() {
+        let build_script = root.join("vmm-core-kmod/build.sh");
+        let mut cmd = Command::new(&build_script);
+        clear_host_rustup_env(&mut cmd);
+        let status = cmd
+            .status()
+            .unwrap_or_else(|e| panic!("failed to execute '{}': {e}", build_script.display()));
+        assert!(status.success(), "vmm-core-kmod/build.sh failed");
+    }
 
     let bzimage = out_dir.join("bzImage");
     let airlock_ko = out_dir.join("airlock.ko");
     let irqbypass_ko = out_dir.join("irqbypass.ko");
     let kvm_ko = out_dir.join("kvm.ko");
     let kvm_amd_ko = out_dir.join("kvm-amd.ko");
+    let kvm_intel_ko = out_dir.join("kvm-intel.ko");
     let ioctl_check = out_dir.join("airlock-ioctl-check");
     let hardening_test = out_dir.join("airlock-hardening-test");
     let ssh_key = out_dir.join("id_ed25519");
@@ -416,6 +477,7 @@ pub fn build_linux_airlock() -> LinuxAirlockArtifacts {
         &irqbypass_ko,
         &kvm_ko,
         &kvm_amd_ko,
+        &kvm_intel_ko,
         &ioctl_check,
         &hardening_test,
         &ssh_key,
@@ -434,6 +496,7 @@ pub fn build_linux_airlock() -> LinuxAirlockArtifacts {
         irqbypass_ko,
         kvm_ko,
         kvm_amd_ko,
+        kvm_intel_ko,
         ioctl_check,
         hardening_test,
         ssh_key,
@@ -539,6 +602,18 @@ pub fn ensure_motor_io_host_artifacts() -> &'static Path {
         let _ = ensure_vmm_artifacts();
         let root = repo_root();
         let motor_out = root.join("target/motor");
+        if vmm_prebuilt() {
+            for artifact in [
+                "motor-io-host-cwasm",
+                "motor-io-host-wasm",
+                "vmm-core.cwasm",
+                "vmm-io.cwasm",
+                "vmm-io.wasm",
+            ] {
+                require_prebuilt_file(&motor_out.join(artifact), artifact);
+            }
+            return motor_out;
+        }
         let mut build_cmd = Command::new(root.join("tests/motor-io-host/build.sh"));
         clear_host_rustup_env(&mut build_cmd);
         let status = build_cmd
@@ -554,11 +629,25 @@ fn build_nested_motor_os_artifacts() -> NestedMotorOsArtifacts {
     let guest = ensure_test_guest_artifacts();
     let motor_out = ensure_motor_io_host_artifacts();
     let moto_dir = motor_os_release_dir();
+    let l1_initrd = moto_dir.join("initrd");
+    let ssh_key = moto_dir.join("test.key");
+    let l1_template_raw = motor_out.join("l1-nested-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_initrd, "Motor OS initrd");
+        require_prebuilt_file(&ssh_key, "Motor OS test.key");
+        require_prebuilt_file(&l1_template_raw, "l1-nested-template.raw");
+        return NestedMotorOsArtifacts {
+            l1_kloader: guest.kloader.clone(),
+            l1_initrd,
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
     let imager = moto_dir.join("tools/imager");
     let qcow2 = moto_dir.join("motor-os.qcow2");
-    let l1_initrd = moto_dir.join("initrd");
     let stock_kloader = moto_dir.join("kloader");
-    let ssh_key = moto_dir.join("test.key");
 
     for required in [&imager, &qcow2, &l1_initrd, &stock_kloader, &ssh_key] {
         assert!(
@@ -718,10 +807,22 @@ fn build_nested_linux_initrd_artifacts() -> NestedLinuxInitrdArtifacts {
     let guest = ensure_test_guest_artifacts();
     let motor_out = ensure_motor_io_host_artifacts();
     let moto_dir = motor_os_release_dir();
+    let l1_initrd = moto_dir.join("initrd");
+    let l1_template_raw = motor_out.join("l1-linux-initrd-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_initrd, "Motor OS initrd");
+        require_prebuilt_file(&l1_template_raw, "l1-linux-initrd-template.raw");
+        return NestedLinuxInitrdArtifacts {
+            l1_kloader: guest.kloader.clone(),
+            l1_initrd,
+            l1_template_raw,
+        };
+    }
+
     let blobs = linux_blobs_dir();
     let imager = moto_dir.join("tools/imager");
     let qcow2 = moto_dir.join("motor-os.qcow2");
-    let l1_initrd = moto_dir.join("initrd");
     let bzimage = blobs.join("bzImage");
     let initramfs = blobs.join("initramfs.cpio.gz");
 
@@ -923,11 +1024,25 @@ fn build_nested_alpine_artifacts() -> NestedAlpineArtifacts {
     let guest = ensure_test_guest_artifacts();
     let motor_out = ensure_motor_io_host_artifacts();
     let moto_dir = motor_os_release_dir();
+    let l1_initrd = moto_dir.join("initrd");
+    let ssh_key = moto_dir.join("test.key");
+    let l1_template_raw = motor_out.join("l1-alpine-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_initrd, "Motor OS initrd");
+        require_prebuilt_file(&ssh_key, "Motor OS test.key");
+        require_prebuilt_file(&l1_template_raw, "l1-alpine-template.raw");
+        return NestedAlpineArtifacts {
+            l1_kloader: guest.kloader.clone(),
+            l1_initrd,
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
     let blobs = linux_blobs_dir();
     let imager = moto_dir.join("tools/imager");
     let qcow2 = moto_dir.join("motor-os.qcow2");
-    let l1_initrd = moto_dir.join("initrd");
-    let ssh_key = moto_dir.join("test.key");
     let bzimage = blobs.join("bzImage");
     let src_alpine = blobs.join("alpine.raw");
 
@@ -1054,25 +1169,27 @@ pub fn ensure_vmm_artifacts() -> &'static Path {
     static ARTIFACT_DIR: OnceLock<PathBuf> = OnceLock::new();
     ARTIFACT_DIR.get_or_init(|| {
         let root = repo_root();
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = Command::new(&cargo)
-            .arg("build")
-            .arg("--manifest-path")
-            .arg(root.join("Cargo.toml"))
-            .arg("-p")
-            .arg("vmm-core-host")
-            .arg("-p")
-            .arg("vmm-io-host")
-            .arg("--release")
-            .arg("--target=x86_64-unknown-linux-musl")
-            .status()
-            .expect("failed to invoke cargo build for wasm-vmm host/guest artifacts");
-        assert!(
-            status.success(),
-            "cargo build for x86_64-unknown-linux-musl release artifacts failed"
-        );
-
         let target_dir = root.join("target/x86_64-unknown-linux-musl/release");
+        if !vmm_prebuilt() {
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+            let status = Command::new(&cargo)
+                .arg("build")
+                .arg("--manifest-path")
+                .arg(root.join("Cargo.toml"))
+                .arg("-p")
+                .arg("vmm-core-host")
+                .arg("-p")
+                .arg("vmm-io-host")
+                .arg("--release")
+                .arg("--target=x86_64-unknown-linux-musl")
+                .status()
+                .expect("failed to invoke cargo build for wasm-vmm host/guest artifacts");
+            assert!(
+                status.success(),
+                "cargo build for x86_64-unknown-linux-musl release artifacts failed"
+            );
+        }
+
         for artifact in [
             "vmm-io-host-cwasm",
             "vmm-io-host-wasm",
@@ -1206,6 +1323,18 @@ pub fn copy_sparse_raw(src: &Path, dst: &Path) {
 }
 
 pub fn convert_qcow2_to_raw(src_qcow2: &Path, dst_raw: &Path) {
+    if vmm_prebuilt() {
+        if src_qcow2.file_name().and_then(|n| n.to_str()) == Some("motor-os.qcow2") {
+            let prebuilt_raw = repo_root().join("target/airlock/motor-os-pt-all-template.raw");
+            require_prebuilt_file(&prebuilt_raw, "motor-os raw template");
+            copy_sparse_raw(&prebuilt_raw, dst_raw);
+            return;
+        }
+        panic!(
+            "VMM_PREBUILT=1: cannot convert '{}' without qemu-img",
+            src_qcow2.display()
+        );
+    }
     let status = Command::new("qemu-img")
         .arg("convert")
         .arg("-f")
@@ -2864,11 +2993,25 @@ fn build_passthrough_net_alpine_artifacts() -> PassthroughNetAlpineArtifacts {
     let guest = ensure_test_guest_artifacts();
     let motor_out = ensure_motor_io_host_artifacts();
     let moto_dir = motor_os_release_dir();
+    let l1_initrd = moto_dir.join("initrd");
+    let ssh_key = moto_dir.join("test.key");
+    let l1_template_raw = motor_out.join("l1-passthrough-net-alpine-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_initrd, "Motor OS initrd");
+        require_prebuilt_file(&ssh_key, "Motor OS test.key");
+        require_prebuilt_file(&l1_template_raw, "l1-passthrough-net-alpine-template.raw");
+        return PassthroughNetAlpineArtifacts {
+            l1_kloader: guest.kloader.clone(),
+            l1_initrd,
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
     let blobs = linux_blobs_dir();
     let imager = moto_dir.join("tools/imager");
     let qcow2 = moto_dir.join("motor-os.qcow2");
-    let l1_initrd = moto_dir.join("initrd");
-    let ssh_key = moto_dir.join("test.key");
     let bzimage = blobs.join("bzImage");
     let src_alpine = blobs.join("alpine.raw");
 
@@ -3207,8 +3350,24 @@ pub struct PassthroughBlkAlpineArtifacts {
 fn build_passthrough_blk_alpine_artifacts() -> PassthroughBlkAlpineArtifacts {
     let guest = ensure_test_guest_artifacts();
     let moto_dir = motor_os_release_dir();
-    let blobs = linux_blobs_dir();
     let ssh_key = moto_dir.join("test.key");
+    let out_dir = guest.dir.join("passthrough-blk-alpine");
+    let alpine_template_raw = out_dir.join("alpine-template.raw");
+    let l1_passthrough_initrd = out_dir.join("initrd-passthrough-blk-alpine");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&ssh_key, "Motor OS test.key");
+        require_prebuilt_file(&alpine_template_raw, "passthrough-blk alpine-template.raw");
+        require_prebuilt_file(&l1_passthrough_initrd, "initrd-passthrough-blk-alpine");
+        return PassthroughBlkAlpineArtifacts {
+            l1_kloader: guest.kloader.clone(),
+            l1_passthrough_initrd,
+            alpine_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let bzimage = blobs.join("bzImage");
     let src_alpine = blobs.join("alpine.raw");
 
@@ -3469,6 +3628,7 @@ pub fn boot_airlock_linux_test_guest_with_l0(
     let irqbypass_ko = fs::read(&airlock.irqbypass_ko).expect("failed to read irqbypass.ko");
     let kvm_ko = fs::read(&airlock.kvm_ko).expect("failed to read kvm.ko");
     let kvm_amd_ko = fs::read(&airlock.kvm_amd_ko).expect("failed to read kvm-amd.ko");
+    let kvm_intel_ko = fs::read(&airlock.kvm_intel_ko).expect("failed to read kvm-intel.ko");
     let ioctl_check = fs::read(&airlock.ioctl_check).expect("failed to read airlock-ioctl-check");
 
     let (io_host_bin_name, io_mod_name) = match l1_io_mode {
@@ -3521,20 +3681,27 @@ insmod /lib/modules/airlock.ko\n\
 echo \"AIRLOCK_SOLO_L2_OK\"\n\
 rmmod airlock\n\
 echo \"AIRLOCK_SOLO_UNLOAD_OK\"\n\
-# 2. Load airlock.ko FIRST, then load kvm + kvm-amd and verify KVM_CREATE_VM succeeds\n\
+if grep -qw vmx /proc/cpuinfo; then
+    KVM_ARCH_KO=kvm-intel.ko
+    KVM_ARCH_MOD=kvm_intel
+else
+    KVM_ARCH_KO=kvm-amd.ko
+    KVM_ARCH_MOD=kvm_amd
+fi
+# 2. Load airlock.ko FIRST, then load kvm + arch KVM and verify KVM_CREATE_VM succeeds\n\
 insmod /lib/modules/airlock.ko\n\
 insmod /lib/modules/irqbypass.ko\n\
 insmod /lib/modules/kvm.ko\n\
-insmod /lib/modules/kvm-amd.ko\n\
+insmod /lib/modules/\"$KVM_ARCH_KO\"\n\
 /bin/airlock-ioctl-check --kvm-coexist\n\
 rmmod airlock\n\
-# 3. With kvm + kvm-amd ALREADY loaded, load airlock.ko and boot SMP L2 test-guest concurrently\n\
+# 3. With kvm + arch KVM ALREADY loaded, load airlock.ko and boot SMP L2 test-guest concurrently\n\
 insmod /lib/modules/airlock.ko\n\
 /bin/airlock-ioctl-check --kvm-coexist\n\
 /opt/airlock/{io_host_bin_name} --airlock -c /opt/airlock/vm-coexist.toml < /dev/null\n\
 echo \"AIRLOCK_COEXIST_L2_OK\"\n\
 rmmod airlock\n\
-rmmod kvm_amd\n\
+rmmod \"$KVM_ARCH_MOD\"\n\
 rmmod kvm\n\
 rmmod irqbypass\n\
 dmesg | grep 'airlock:'\n\
@@ -3584,6 +3751,11 @@ poweroff -f\n"
                 path: "lib/modules/kvm-amd.ko",
                 mode: 0o644,
                 data: &kvm_amd_ko,
+            },
+            CpioEntry::File {
+                path: "lib/modules/kvm-intel.ko",
+                mode: 0o644,
+                data: &kvm_intel_ko,
             },
             CpioEntry::File {
                 path: "bin/airlock-ioctl-check",
@@ -3676,9 +3848,15 @@ poweroff -f\n"
         l0_engine.as_str(),
         l1_io_mode.as_str(),
     );
+    assert!(
+        serial.contains("(svm=1, npt=1,") || serial.contains("(vmx=1, ept=1,"),
+        "[airlock_linux_test_guest (l0={}, l1_io={})] missing expected SVM/VMX hw-virt marker in serial output:\n{serial}",
+        l0_engine.as_str(),
+        l1_io_mode.as_str(),
+    );
     for expected in [
         "virtio_iommu",
-        "airlock: Rust Ring-0 core + #![no_std] Wasmtime ready (svm=1, npt=1,",
+        "airlock: Rust Ring-0 core + #![no_std] Wasmtime ready ",
         "airlock: loaded (/dev/airlock ready,",
         "AIRLOCK_IOCTL_OK ver=1 caps=0x",
         "test-guest: ok | cpus=2",
@@ -3730,6 +3908,7 @@ pub fn boot_airlock_and_kvm_concurrent_with_l0(l0: L0Engine, tmp: &TempTestDir) 
     let irqbypass_ko = fs::read(&airlock.irqbypass_ko).expect("failed to read irqbypass.ko");
     let kvm_ko = fs::read(&airlock.kvm_ko).expect("failed to read kvm.ko");
     let kvm_amd_ko = fs::read(&airlock.kvm_amd_ko).expect("failed to read kvm-amd.ko");
+    let kvm_intel_ko = fs::read(&airlock.kvm_intel_ko).expect("failed to read kvm-intel.ko");
     let ioctl_check = fs::read(&airlock.ioctl_check).expect("failed to read airlock-ioctl-check");
     let io_host_bin =
         fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");
@@ -3749,12 +3928,20 @@ mkdir -p /tmp
 mount -t tmpfs tmpfs /tmp
 dmesg -n 4 2>/dev/null || true
 
+if grep -qw vmx /proc/cpuinfo; then
+    KVM_ARCH_KO=kvm-intel.ko
+    KVM_ARCH_MOD=kvm_intel
+else
+    KVM_ARCH_KO=kvm-amd.ko
+    KVM_ARCH_MOD=kvm_amd
+fi
+
 # 1. Arbiter banner check
 insmod /lib/modules/irqbypass.ko
 insmod /lib/modules/kvm.ko
-insmod /lib/modules/kvm-amd.ko
+insmod \"/lib/modules/$KVM_ARCH_KO\"
 insmod /lib/modules/airlock.ko
-dmesg | grep -E 'airlock: loaded .*x86/virt arbiter active, svm asids=\\[[0-9]+\\.\\.[0-9]+\\]'
+dmesg | grep -E 'airlock: loaded .*x86/virt arbiter active, (svm asids=\\[[0-9]+\\.\\.[0-9]+\\]|vmx)'
 /bin/airlock-ioctl-check --kvm-coexist
 echo \"ARBITER_BANNER_OK\"
 
@@ -3840,10 +4027,10 @@ echo \"CONCURRENT_MIGRATION_TORTURE_OK\"
 
 # 3. Dynamic enable_virt_at_load=0 & cross-unload refcount safety
 rmmod airlock
-rmmod kvm_amd
+rmmod \"$KVM_ARCH_MOD\"
 rmmod kvm
 insmod /lib/modules/kvm.ko enable_virt_at_load=0
-insmod /lib/modules/kvm-amd.ko
+insmod \"/lib/modules/$KVM_ARCH_KO\"
 insmod /lib/modules/airlock.ko
 
 cat > /tmp/vm-l2.toml <<EOF
@@ -3883,8 +4070,8 @@ done
 /bin/airlock-ioctl-check --kvm-torture 200 2 0
 echo \"ENABLE_VIRT_AT_LOAD_0_OK\"
 
-# 3B. Unload kvm-amd + kvm while L2 Airlock Linux VM is actively running
-rmmod kvm_amd
+# 3B. Unload kvm-amd/kvm-intel + kvm while L2 Airlock Linux VM is actively running
+rmmod \"$KVM_ARCH_MOD\"
 rmmod kvm
 kill -0 \"$l2_pid\"
 printf 'dd if=/dev/zero bs=1M count=4 2>/dev/null | md5sum; echo L2_SURVIVED_KVM_UNLOAD_OK; poweroff -f\\n' >&3
@@ -3894,9 +4081,9 @@ grep -q \"L2_SURVIVED_KVM_UNLOAD_OK\" /tmp/vm-l2.out || { echo \"MISSING_L2_SURV
 grep -q \"reboot: Power down\" /tmp/vm-l2.out || { echo \"MISSING_L2_POWERDOWN\"; cat /tmp/vm-l2.out; exit 1; }
 echo \"UNLOAD_KVM_UNDER_AIRLOCK_OK\"
 
-# 3C. Reload kvm/kvm-amd, start live KVM VM (--kvm-hold), rmmod airlock while KVM is running
+# 3C. Reload kvm/arch-kvm, start live KVM VM (--kvm-hold), rmmod airlock while KVM is running
 insmod /lib/modules/kvm.ko enable_virt_at_load=0
-insmod /lib/modules/kvm-amd.ko
+insmod \"/lib/modules/$KVM_ARCH_KO\"
 rm -f /tmp/hold.pid /tmp/hold.stop
 /bin/airlock-ioctl-check --kvm-hold /tmp/hold.pid /tmp/hold.stop > /tmp/hold.out 2>&1 &
 hold_pid=$!
@@ -3915,8 +4102,8 @@ wait \"$hold_pid\" || { echo \"KVM_HOLD_FAILED\"; cat /tmp/hold.out 2>/dev/null 
 grep -q \"KVM_HOLD_OK\" /tmp/hold.out
 echo \"UNLOAD_AIRLOCK_UNDER_KVM_OK\"
 
-# 4. Performance Parity Check: Solo Airlock (!kvm) vs Concurrent (kvm-amd loaded + idle KVM VM open)
-rmmod kvm_amd
+# 4. Performance Parity Check: Solo Airlock (!kvm) vs Concurrent (arch KVM loaded + idle KVM VM open)
+rmmod \"$KVM_ARCH_MOD\"
 rmmod kvm
 insmod /lib/modules/airlock.ko
 ! lsmod | grep -q '^kvm'
@@ -3936,7 +4123,7 @@ t1=$(/bin/airlock-ioctl-check --now-ms)
 solo_ms=$((t1 - t0))
 
 insmod /lib/modules/kvm.ko
-insmod /lib/modules/kvm-amd.ko
+insmod \"/lib/modules/$KVM_ARCH_KO\"
 rm -f /tmp/idle.pid /tmp/idle.stop
 /bin/airlock-ioctl-check --kvm-hold /tmp/idle.pid /tmp/idle.stop --idle > /tmp/idle.out 2>&1 &
 idle_pid=$!
@@ -3963,7 +4150,7 @@ echo \"AIRLOCK_PERF_PARITY SOLO_MS=${solo_ms} COEXIST_MS=${coexist_ms}\"
 
 # 5. Clean unload & dmesg hygiene check
 rmmod airlock
-rmmod kvm_amd
+rmmod \"$KVM_ARCH_MOD\"
 rmmod kvm
 rmmod irqbypass
 if dmesg | grep -Eq 'BUG:|WARNING:|Oops:|KASAN:|UBSAN:|soft lockup|hung_task|Call Trace:'; then
@@ -4002,6 +4189,11 @@ poweroff -f
                 path: "lib/modules/kvm-amd.ko",
                 mode: 0o644,
                 data: &kvm_amd_ko,
+            },
+            CpioEntry::File {
+                path: "lib/modules/kvm-intel.ko",
+                mode: 0o644,
+                data: &kvm_intel_ko,
             },
             CpioEntry::File {
                 path: "bin/airlock-ioctl-check",
@@ -4306,8 +4498,12 @@ pub fn ensure_conformance_guest_binary() -> &'static Path {
         let root = repo_root();
         let src_dir = root.join("tests/conformance-guest");
         let out_dir = root.join("target/test-guest");
-        fs::create_dir_all(&out_dir).expect("failed to create target/test-guest");
         let out_bin = out_dir.join("conformance-guest");
+        if vmm_prebuilt() {
+            require_prebuilt_file(&out_bin, "conformance-guest binary");
+            return out_bin;
+        }
+        fs::create_dir_all(&out_dir).expect("failed to create target/test-guest");
         let tmp_bin = out_dir.join(format!("conformance-guest.tmp.{}", std::process::id()));
 
         let status = Command::new("gcc")
@@ -4800,13 +4996,24 @@ fn build_airlock_motor_os_artifacts() -> AirlockMotorOsArtifacts {
     let airlock = ensure_linux_airlock_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
     let moto_dir = motor_os_release_dir();
-    let blobs = linux_blobs_dir();
+    let ssh_key = moto_dir.join("test.key");
+    let l1_template_raw = airlock.dir.join("l1-airlock-motor-os-template.raw");
 
+    if vmm_prebuilt() {
+        require_prebuilt_file(&ssh_key, "Motor OS test.key");
+        require_prebuilt_file(&l1_template_raw, "l1-airlock-motor-os-template.raw");
+        return AirlockMotorOsArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let imager = moto_dir.join("tools/imager");
     let qcow2 = moto_dir.join("motor-os.qcow2");
     let stock_kloader = moto_dir.join("kloader");
     let stock_initrd = moto_dir.join("initrd");
-    let ssh_key = moto_dir.join("test.key");
     let src_alpine = blobs.join("alpine.raw");
 
     for required in [
@@ -4938,6 +5145,11 @@ fn build_airlock_motor_os_artifacts() -> AirlockMotorOsArtifacts {
                 AlpineStageFile {
                     src: &airlock.kvm_amd_ko,
                     dst_in_guest: "/opt/airlock/kvm-amd.ko",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &airlock.kvm_intel_ko,
+                    dst_in_guest: "/opt/airlock/kvm-intel.ko",
                     mode_octal: 0o644,
                 },
                 AlpineStageFile {
@@ -5273,6 +5485,16 @@ pub struct AirlockLinuxInitrdArtifacts {
 fn build_airlock_linux_initrd_artifacts() -> AirlockLinuxInitrdArtifacts {
     let airlock = ensure_linux_airlock_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
+    let l1_template_raw = airlock.dir.join("l1-airlock-initrd-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_template_raw, "l1-airlock-initrd-template.raw");
+        return AirlockLinuxInitrdArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+        };
+    }
+
     let blobs = linux_blobs_dir();
 
     let src_alpine = blobs.join("alpine.raw");
@@ -5567,9 +5789,19 @@ pub struct AirlockAlpineArtifacts {
 fn build_airlock_alpine_artifacts() -> AirlockAlpineArtifacts {
     let airlock = ensure_linux_airlock_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
-    let blobs = linux_blobs_dir();
-
     let ssh_key = airlock.ssh_key.clone();
+    let l1_template_raw = airlock.dir.join("l1-airlock-alpine-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_template_raw, "l1-airlock-alpine-template.raw");
+        return AirlockAlpineArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let src_alpine = blobs.join("alpine.raw");
     let l2_bzimage = blobs.join("bzImage");
 
@@ -5689,6 +5921,11 @@ fn build_airlock_alpine_artifacts() -> AirlockAlpineArtifacts {
                 AlpineStageFile {
                     src: &airlock.kvm_amd_ko,
                     dst_in_guest: "/opt/airlock/kvm-amd.ko",
+                    mode_octal: 0o644,
+                },
+                AlpineStageFile {
+                    src: &airlock.kvm_intel_ko,
+                    dst_in_guest: "/opt/airlock/kvm-intel.ko",
                     mode_octal: 0o644,
                 },
                 AlpineStageFile {
@@ -5983,9 +6220,19 @@ pub struct AirlockPassthroughNetArtifacts {
 fn build_airlock_passthrough_net_artifacts() -> AirlockPassthroughNetArtifacts {
     let airlock = ensure_linux_airlock_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
-    let blobs = linux_blobs_dir();
-
     let ssh_key = airlock.ssh_key.clone();
+    let l1_template_raw = airlock.dir.join("l1-airlock-pt-net-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_template_raw, "l1-airlock-pt-net-template.raw");
+        return AirlockPassthroughNetArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let src_alpine = blobs.join("alpine.raw");
     let l2_bzimage = blobs.join("bzImage");
 
@@ -6451,9 +6698,25 @@ pub struct AirlockPassthroughAllAlpineArtifacts {
 fn build_airlock_passthrough_all_alpine_artifacts() -> AirlockPassthroughAllAlpineArtifacts {
     let airlock = ensure_linux_airlock_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
-    let blobs = linux_blobs_dir();
-
     let ssh_key = airlock.ssh_key.clone();
+    let alpine_template_raw = airlock.dir.join("alpine-pt-all-template.raw");
+    let l1_initrd_cwasm = airlock.dir.join("initramfs-airlock-pt-all-alpine-cwasm.cpio");
+    let l1_initrd_wasm = airlock.dir.join("initramfs-airlock-pt-all-alpine-wasm.cpio");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&alpine_template_raw, "alpine-pt-all-template.raw");
+        require_prebuilt_file(&l1_initrd_cwasm, "initramfs-airlock-pt-all-alpine-cwasm.cpio");
+        require_prebuilt_file(&l1_initrd_wasm, "initramfs-airlock-pt-all-alpine-wasm.cpio");
+        return AirlockPassthroughAllAlpineArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_initrd_cwasm,
+            l1_initrd_wasm,
+            alpine_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let src_alpine = blobs.join("alpine.raw");
     let l2_bzimage = blobs.join("bzImage");
     let base_initramfs_path = blobs.join("initramfs.cpio.gz");
@@ -6755,13 +7018,46 @@ fn build_airlock_passthrough_all_motor_os_artifacts() -> AirlockPassthroughAllMo
     let airlock = ensure_linux_airlock_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
     let moto_dir = motor_os_release_dir();
-    let blobs = linux_blobs_dir();
+    let ssh_key = moto_dir.join("test.key");
+    let motor_template_raw = airlock.dir.join("motor-os-pt-all-template.raw");
+    let motor_puff_tap_template_raw = airlock.dir.join("motor-os-pt-all-puff-tap-template.raw");
+    let l1_initrd_cwasm = airlock
+        .dir
+        .join("initramfs-airlock-pt-all-motor-os-cwasm.cpio");
+    let l1_initrd_wasm = airlock
+        .dir
+        .join("initramfs-airlock-pt-all-motor-os-wasm.cpio");
 
+    if vmm_prebuilt() {
+        require_prebuilt_file(&ssh_key, "Motor OS test.key");
+        require_prebuilt_file(&motor_template_raw, "motor-os-pt-all-template.raw");
+        require_prebuilt_file(
+            &motor_puff_tap_template_raw,
+            "motor-os-pt-all-puff-tap-template.raw",
+        );
+        require_prebuilt_file(
+            &l1_initrd_cwasm,
+            "initramfs-airlock-pt-all-motor-os-cwasm.cpio",
+        );
+        require_prebuilt_file(
+            &l1_initrd_wasm,
+            "initramfs-airlock-pt-all-motor-os-wasm.cpio",
+        );
+        return AirlockPassthroughAllMotorOsArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_initrd_cwasm,
+            l1_initrd_wasm,
+            motor_template_raw,
+            motor_puff_tap_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let imager = moto_dir.join("tools/imager");
     let qcow2 = moto_dir.join("motor-os.qcow2");
     let stock_kloader = moto_dir.join("kloader");
     let stock_initrd = moto_dir.join("initrd");
-    let ssh_key = moto_dir.join("test.key");
     let base_initramfs_path = blobs.join("initramfs.cpio.gz");
 
     for required in [
@@ -7111,9 +7407,26 @@ struct AirlockBaseArtifacts {
 fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
     static BASE: OnceLock<AirlockBaseArtifacts> = OnceLock::new();
     BASE.get_or_init(|| {
+        let _ = ensure_vmm_artifacts();
         let root = repo_root();
         let out_dir = root.join("target/airlock");
-        let kvm_present = ["irqbypass.ko", "kvm.ko", "kvm-amd.ko"]
+        let bzimage = out_dir.join("bzImage");
+        let airlock_ko = out_dir.join("airlock.ko");
+        let ssh_key = out_dir.join("id_ed25519");
+
+        if vmm_prebuilt() {
+            require_prebuilt_file(&bzimage, "airlock bzImage");
+            require_prebuilt_file(&airlock_ko, "airlock.ko");
+            require_prebuilt_file(&ssh_key, "airlock id_ed25519");
+            return AirlockBaseArtifacts {
+                dir: out_dir,
+                bzimage,
+                airlock_ko,
+                ssh_key,
+            };
+        }
+
+        let kvm_present = ["irqbypass.ko", "kvm.ko", "kvm-amd.ko", "kvm-intel.ko"]
             .iter()
             .all(|name| out_dir.join(name).is_file());
         if kvm_present {
@@ -7126,7 +7439,6 @@ fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
             };
         }
 
-        let _ = ensure_vmm_artifacts();
         let build_script = root.join("vmm-core-kmod/build.sh");
         let mut cmd = Command::new(&build_script);
         clear_host_rustup_env(&mut cmd);
@@ -7135,9 +7447,6 @@ fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
             .unwrap_or_else(|e| panic!("failed to execute '{}': {e}", build_script.display()));
         assert!(status.success(), "vmm-core-kmod/build.sh failed");
 
-        let bzimage = out_dir.join("bzImage");
-        let airlock_ko = out_dir.join("airlock.ko");
-        let ssh_key = out_dir.join("id_ed25519");
         for artifact in [&bzimage, &airlock_ko, &ssh_key] {
             assert!(
                 artifact.is_file(),
@@ -7625,9 +7934,19 @@ pub struct AirlockTwoAlpineArtifacts {
 fn build_airlock_two_alpine_artifacts() -> AirlockTwoAlpineArtifacts {
     let airlock = ensure_airlock_base_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
-    let blobs = linux_blobs_dir();
-
     let ssh_key = airlock.ssh_key.clone();
+    let l1_template_raw = airlock.dir.join("l1-airlock-two-alpine-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(&l1_template_raw, "l1-airlock-two-alpine-template.raw");
+        return AirlockTwoAlpineArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let src_alpine = blobs.join("alpine.raw");
     let l2_bzimage = blobs.join("bzImage");
     let host_io_cwasm = vmm_dir.join("vmm-io-host-cwasm");
@@ -7649,7 +7968,6 @@ fn build_airlock_two_alpine_artifacts() -> AirlockTwoAlpineArtifacts {
         );
     }
 
-    let l1_template_raw = airlock.dir.join("l1-airlock-two-alpine-template.raw");
     let stamp_path = airlock.dir.join("l1-airlock-two-alpine-template.stamp");
     let expected_stamp = [
         "v1",
@@ -8196,9 +8514,24 @@ pub struct AirlockConcurrentPtInitrdArtifacts {
 fn build_airlock_concurrent_pt_initrd_artifacts() -> AirlockConcurrentPtInitrdArtifacts {
     let airlock = ensure_airlock_base_artifacts();
     let vmm_dir = ensure_vmm_artifacts();
-    let blobs = linux_blobs_dir();
-
     let ssh_key = airlock.ssh_key.clone();
+    let l1_template_raw = airlock
+        .dir
+        .join("l1-airlock-concurrent-pt-initrd-template.raw");
+
+    if vmm_prebuilt() {
+        require_prebuilt_file(
+            &l1_template_raw,
+            "l1-airlock-concurrent-pt-initrd-template.raw",
+        );
+        return AirlockConcurrentPtInitrdArtifacts {
+            l1_bzimage: airlock.bzimage.clone(),
+            l1_template_raw,
+            ssh_key,
+        };
+    }
+
+    let blobs = linux_blobs_dir();
     let src_alpine = blobs.join("alpine.raw");
     let l2_bzimage = blobs.join("bzImage");
     let l2_initramfs = blobs.join("initramfs.cpio.gz");
@@ -8222,9 +8555,6 @@ fn build_airlock_concurrent_pt_initrd_artifacts() -> AirlockConcurrentPtInitrdAr
         );
     }
 
-    let l1_template_raw = airlock
-        .dir
-        .join("l1-airlock-concurrent-pt-initrd-template.raw");
     let stamp_path = airlock
         .dir
         .join("l1-airlock-concurrent-pt-initrd-template.stamp");

@@ -15,6 +15,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use vmm_tests::many_nested::run_many_nested;
 use vmm_tests::{AlpineStageFile, AlpineStageSpec, CpioEntry, append_cpio_overlay, stage_alpine_raw};
 
 fn parse_put_spec(spec: &str) -> (PathBuf, String, u32) {
@@ -180,11 +181,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     assert!(
         args.len() >= 2,
-        "Usage: stage_airlock_guest <stage-alpine | pack-cpio-overlay> [options]"
+        "Usage: stage_airlock_guest <stage-alpine | pack-cpio-overlay | run-many-nested> [options]"
     );
     match args[1].as_str() {
         "stage-alpine" => run_stage_alpine(&args[2..]),
         "pack-cpio-overlay" => run_pack_cpio_overlay(&args[2..]),
+        "run-many-nested" => run_many_nested(&args[2..]),
         other => panic!("unknown subcommand '{other}'"),
     }
 }

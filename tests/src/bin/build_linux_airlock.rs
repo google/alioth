@@ -20,6 +20,7 @@ fn main() {
     );
     println!("  bzImage:    {}", artifacts.bzimage.display());
     println!("  airlock.ko: {}", artifacts.airlock_ko.display());
-    println!("  kvm.ko:     {}", artifacts.kvm_ko.display());
-    println!("  kvm-amd.ko: {}", artifacts.kvm_amd_ko.display());
+    println!("  kvm.ko:       {}", artifacts.kvm_ko.display());
+    println!("  kvm-amd.ko:   {}", artifacts.kvm_amd_ko.display());
+    println!("  kvm-intel.ko: {}", artifacts.kvm_intel_ko.display());
 }
