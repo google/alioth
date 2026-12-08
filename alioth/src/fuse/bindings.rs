@@ -914,9 +914,9 @@ pub struct FuseExtHeader {
 
 #[repr(C)]
 #[derive(Debug, FromBytes, KnownLayout, Immutable)]
-pub struct FuseSuppGroups<const N: usize> {
+pub struct FuseSuppGroups {
     pub nr_groups: u32,
-    pub groups: [u32; N],
+    pub groups: [u32],
 }
 
 #[repr(C)]
