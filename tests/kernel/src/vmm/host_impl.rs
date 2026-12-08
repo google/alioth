@@ -431,7 +431,7 @@ impl VmmHostCore for MotorHvCore {
 
     fn vcpu_get_regs(&self, vcpu: VcpuId, regs: &mut [RegEntry]) -> HvResult<()> {
         let slot = self.get_or_create_vcpu(vcpu)?;
-        let arch = slot.arch.lock(line!());
+        let mut arch = slot.arch.lock(line!());
         arch.get_regs(&slot.lapic, regs)
     }
 

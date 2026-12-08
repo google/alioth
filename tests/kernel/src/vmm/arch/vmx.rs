@@ -273,6 +273,17 @@ const DIRTY_DT: u32 = 1 << 7;
 const DIRTY_MSRS: u32 = 1 << 8;
 const DIRTY_ALL: u32 = 0x01ff;
 
+// Guest VMCS state groups left stale on fast VM-exits and VMREAD lazily only when needed.
+const STALE_SEGS: u32 = 1 << 0;
+const STALE_DT: u32 = 1 << 1;
+const STALE_SYSENTER: u32 = 1 << 2;
+const STALE_ALL: u32 = STALE_SEGS | STALE_DT | STALE_SYSENTER;
+
+#[inline]
+const fn is_canonical(addr: u64) -> bool {
+    (((addr as i64) << 16) >> 16) as u64 == addr
+}
+
 const VPID_MAX: u32 = 4095;
 const TLB_OWNER_SLOTS: usize = 4096;
 
@@ -822,10 +833,6 @@ impl VmxSharedTables {
             MSR_SYSENTER_CS,
             MSR_SYSENTER_ESP,
             MSR_SYSENTER_EIP,
-            MSR_STAR,
-            MSR_LSTAR,
-            MSR_CSTAR,
-            MSR_SFMASK,
             MSR_FS_BASE,
             MSR_GS_BASE,
             MSR_KERNEL_GS_BASE,
@@ -1006,6 +1013,8 @@ pub struct VmxVcpu {
     cached_host_cr3: u64,
     cached_host_rsp: u64,
     written_proc_ctls: u32,
+    written_activity_state: u32,
+    vmcs_stale_mask: u32,
     dirty_mask: u32,
 
     gprs: [u64; 16],
@@ -1072,10 +1081,12 @@ impl Drop for VmxVcpu {
     fn drop(&mut self) {
         if self.vmcs_phys != 0 {
             if self.loaded_on_cpu == Some(current_cpu() as u32) {
+                self.sync_guest_state(STALE_ALL);
                 x86_64::instructions::interrupts::without_interrupts(|| {
                     let _ = unsafe { vmclear_raw(self.vmcs_phys) };
                 });
                 self.loaded_on_cpu = None;
+                self.written_activity_state = u32::MAX;
             }
             phys_deallocate_frameless(self.vmcs_phys, PageType::SmallPage);
             self.vmcs_phys = 0;
@@ -1118,6 +1129,8 @@ impl VmxVcpu {
             cached_host_cr3: 0,
             cached_host_rsp: 0,
             written_proc_ctls: u32::MAX,
+            written_activity_state: u32::MAX,
+            vmcs_stale_mask: 0,
             dirty_mask: DIRTY_ALL,
 
             gprs: [0; 16],
@@ -1247,6 +1260,8 @@ impl VmxVcpu {
         self.irq_window_exit = false;
         self.interruptibility_state = 0;
         self.activity_state = 0;
+        self.written_activity_state = u32::MAX;
+        self.vmcs_stale_mask = 0;
         self.entry_intr_info = 0;
         self.entry_exception_err = 0;
         self.entry_insn_len = 0;
@@ -1257,6 +1272,7 @@ impl VmxVcpu {
     fn sync_lma(&mut self) {
         if (self.cr0 & CR0_PG) != 0 && (self.efer & EFER_LME) != 0 {
             self.efer |= EFER_LMA;
+            self.sync_guest_state(STALE_SEGS);
             if (self.tr.ar & 0xf) != 0xb || (self.tr.ar & 0x1_0000) != 0 {
                 self.tr.ar = ((self.tr.ar & 0xf0f0) & !0x10) | 0x8b;
                 self.dirty_mask |= DIRTY_SEGS;
@@ -1264,7 +1280,7 @@ impl VmxVcpu {
         } else {
             self.efer &= !EFER_LMA;
         }
-        self.dirty_mask |= DIRTY_CRS | DIRTY_MSRS;
+        self.dirty_mask |= DIRTY_CRS;
     }
 
     #[inline]
@@ -1342,6 +1358,7 @@ impl VmxVcpu {
     pub fn on_schedule_out(&mut self) {
         let cur_cpu = current_cpu() as u32;
         if self.loaded_on_cpu == Some(cur_cpu) {
+            self.sync_guest_state(STALE_ALL);
             x86_64::instructions::interrupts::without_interrupts(|| {
                 let _ = unsafe { vmclear_raw(self.vmcs_phys) };
             });
@@ -1351,6 +1368,7 @@ impl VmxVcpu {
             self.cached_host_cr3 = 0;
             self.cached_host_rsp = 0;
             self.written_proc_ctls = u32::MAX;
+            self.written_activity_state = u32::MAX;
             self.dirty_mask = DIRTY_ALL;
         }
     }
@@ -1377,9 +1395,91 @@ impl VmxVcpu {
         }
     }
 
-    pub fn get_regs(&self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
+    fn sync_guest_state(&mut self, mask: u32) {
+        let need = self.vmcs_stale_mask & mask;
+        if need == 0 {
+            return;
+        }
+        assert_eq!(self.loaded_on_cpu, Some(current_cpu() as u32));
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+            if (need & STALE_SEGS) != 0 {
+                self.cs = Self::read_seg(
+                    VMCS_GUEST_CS_SEL,
+                    VMCS_GUEST_CS_BASE,
+                    VMCS_GUEST_CS_LIMIT,
+                    VMCS_GUEST_CS_AR,
+                );
+                self.ss = Self::read_seg(
+                    VMCS_GUEST_SS_SEL,
+                    VMCS_GUEST_SS_BASE,
+                    VMCS_GUEST_SS_LIMIT,
+                    VMCS_GUEST_SS_AR,
+                );
+                self.ds = Self::read_seg(
+                    VMCS_GUEST_DS_SEL,
+                    VMCS_GUEST_DS_BASE,
+                    VMCS_GUEST_DS_LIMIT,
+                    VMCS_GUEST_DS_AR,
+                );
+                self.es = Self::read_seg(
+                    VMCS_GUEST_ES_SEL,
+                    VMCS_GUEST_ES_BASE,
+                    VMCS_GUEST_ES_LIMIT,
+                    VMCS_GUEST_ES_AR,
+                );
+                self.fs = Self::read_seg(
+                    VMCS_GUEST_FS_SEL,
+                    VMCS_GUEST_FS_BASE,
+                    VMCS_GUEST_FS_LIMIT,
+                    VMCS_GUEST_FS_AR,
+                );
+                self.gs = Self::read_seg(
+                    VMCS_GUEST_GS_SEL,
+                    VMCS_GUEST_GS_BASE,
+                    VMCS_GUEST_GS_LIMIT,
+                    VMCS_GUEST_GS_AR,
+                );
+                self.tr = Self::read_seg(
+                    VMCS_GUEST_TR_SEL,
+                    VMCS_GUEST_TR_BASE,
+                    VMCS_GUEST_TR_LIMIT,
+                    VMCS_GUEST_TR_AR,
+                );
+                self.ldtr = Self::read_seg(
+                    VMCS_GUEST_LDTR_SEL,
+                    VMCS_GUEST_LDTR_BASE,
+                    VMCS_GUEST_LDTR_LIMIT,
+                    VMCS_GUEST_LDTR_AR,
+                );
+            }
+            if (need & STALE_DT) != 0 {
+                self.gdtr_base = vmread_raw(VMCS_GUEST_GDTR_BASE);
+                self.gdtr_limit = vmread_raw(VMCS_GUEST_GDTR_LIMIT) as u32;
+                self.idtr_base = vmread_raw(VMCS_GUEST_IDTR_BASE);
+                self.idtr_limit = vmread_raw(VMCS_GUEST_IDTR_LIMIT) as u32;
+            }
+            if (need & STALE_SYSENTER) != 0 {
+                self.sysenter_cs = vmread_raw(VMCS_GUEST_SYSENTER_CS);
+                self.sysenter_esp = vmread_raw(VMCS_GUEST_SYSENTER_ESP);
+                self.sysenter_eip = vmread_raw(VMCS_GUEST_SYSENTER_EIP);
+            }
+        });
+        self.vmcs_stale_mask &= !need;
+    }
+
+    pub fn get_regs(&mut self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
         for entry in regs.iter_mut() {
             let id = entry.to_id()?;
+            match id {
+                RegId::SegReg(_) | RegId::SysReg(MSR_FS_BASE | MSR_GS_BASE) => {
+                    self.sync_guest_state(STALE_SEGS)
+                }
+                RegId::DtReg(_) => self.sync_guest_state(STALE_DT),
+                RegId::SysReg(MSR_SYSENTER_CS | MSR_SYSENTER_ESP | MSR_SYSENTER_EIP) => {
+                    self.sync_guest_state(STALE_SYSENTER)
+                }
+                _ => {}
+            }
             let val = match id {
                 RegId::Gpr(Reg::Rip) => RegVal::Scalar(self.rip),
                 RegId::Gpr(Reg::Rflags) => RegVal::Scalar(self.rflags),
@@ -1441,6 +1541,16 @@ impl VmxVcpu {
     pub fn set_regs(&mut self, lapic: &VcpuLapic, regs: &[RegEntry]) -> HvResult<()> {
         for entry in regs {
             let (id, val) = entry.to_pair()?;
+            match id {
+                RegId::SegReg(_) | RegId::SysReg(MSR_FS_BASE | MSR_GS_BASE) => {
+                    self.sync_guest_state(STALE_SEGS)
+                }
+                RegId::DtReg(_) => self.sync_guest_state(STALE_DT),
+                RegId::SysReg(
+                    MSR_SYSENTER_CS | MSR_SYSENTER_ESP | MSR_SYSENTER_EIP | MSR_PAT,
+                ) => self.sync_guest_state(STALE_SYSENTER),
+                _ => {}
+            }
             match (id, val) {
                 (RegId::Gpr(Reg::Rip), RegVal::Scalar(v)) => {
                     self.rip = v;
@@ -1579,7 +1689,8 @@ impl VmxVcpu {
         Ok(())
     }
 
-    pub fn sync_to_comm(&self, comm: &mut VcpuCommPage) {
+    pub fn sync_to_comm(&mut self, comm: &mut VcpuCommPage) {
+        self.sync_guest_state(STALE_SEGS);
         let x86 = comm.x86_mut();
         x86.gprs = self.gprs;
         x86.rip = self.rip;
@@ -1595,6 +1706,19 @@ impl VmxVcpu {
         x86.seg_bases[SEG_BASE_DS] = self.ds.base;
         x86.seg_bases[SEG_BASE_FS] = self.fs.base;
         x86.seg_bases[SEG_BASE_GS] = self.gs.base;
+        comm.synced_regs = SYNC_GPRS | SYNC_PC_PSTATE | SYNC_SYSREGS;
+    }
+
+    pub fn sync_pio_to_comm(&self, comm: &mut VcpuCommPage) {
+        let x86 = comm.x86_mut();
+        x86.gprs = self.gprs;
+        x86.rip = self.rip;
+        x86.rflags = self.rflags;
+        x86.cr0 = self.cr0;
+        x86.cr2 = self.cr2;
+        x86.cr3 = self.cr3;
+        x86.cr4 = self.cr4;
+        x86.efer = self.efer;
         comm.synced_regs = SYNC_GPRS | SYNC_PC_PSTATE | SYNC_SYSREGS;
     }
 
@@ -1615,6 +1739,7 @@ impl VmxVcpu {
             self.dirty_mask |= DIRTY_RIP_RFLAGS;
         }
         if (dirty & SYNC_SYSREGS) != 0 {
+            self.sync_guest_state(STALE_SEGS);
             self.cr0 = x86.cr0;
             self.cr2 = x86.cr2;
             self.cr3 = x86.cr3;
@@ -1920,7 +2045,7 @@ impl VmxVcpu {
                 vmwrite_raw(VMCS_GUEST_IDTR_BASE, self.idtr_base)?;
                 vmwrite_raw(VMCS_GUEST_IDTR_LIMIT, self.idtr_limit as u64)?;
             }
-            if (dirty & (DIRTY_MSRS | DIRTY_CRS)) != 0 {
+            if (dirty & DIRTY_CRS) != 0 {
                 let entry_ctls = if (self.efer & EFER_LMA) != 0 {
                     self.ctls.entry_ctls_base | VM_ENTRY_IA32E_MODE
                 } else {
@@ -1928,6 +2053,8 @@ impl VmxVcpu {
                 };
                 vmwrite_raw(VMCS_VM_ENTRY_CTLS, entry_ctls as u64)?;
                 vmwrite_raw(VMCS_GUEST_IA32_EFER, self.efer)?;
+            }
+            if (dirty & DIRTY_MSRS) != 0 {
                 vmwrite_raw(VMCS_GUEST_IA32_PAT, self.pat)?;
                 vmwrite_raw(VMCS_GUEST_SYSENTER_CS, (self.sysenter_cs as u32) as u64)?;
                 vmwrite_raw(VMCS_GUEST_SYSENTER_ESP, self.sysenter_esp)?;
@@ -1946,7 +2073,10 @@ impl VmxVcpu {
             }
 
             vmwrite_raw(VMCS_GUEST_INTR_STATE, self.interruptibility_state as u64)?;
-            vmwrite_raw(VMCS_GUEST_ACTIVITY_STATE, self.activity_state as u64)?;
+            if (dirty & DIRTY_INIT) != 0 || self.activity_state != self.written_activity_state {
+                vmwrite_raw(VMCS_GUEST_ACTIVITY_STATE, self.activity_state as u64)?;
+                self.written_activity_state = self.activity_state;
+            }
             vmwrite_raw(VMCS_ENTRY_INTR_INFO, self.entry_intr_info as u64)?;
             if (self.entry_intr_info & INTR_INFO_VALID) != 0 {
                 if (self.entry_intr_info & INTR_INFO_DELIVER_ERR) != 0 {
@@ -1963,81 +2093,39 @@ impl VmxVcpu {
         unsafe {
             let basic_reason = self.exit_reason & 0xffff;
             self.exit_qual = vmread_raw(VMCS_EXIT_QUAL);
-            self.exit_intr_info = vmread_raw(VMCS_EXIT_INTR_INFO) as u32;
-            self.exit_intr_err = vmread_raw(VMCS_EXIT_INTR_ERR) as u32;
+            if basic_reason == EXIT_REASON_EXCEPTION_NMI {
+                self.exit_intr_info = vmread_raw(VMCS_EXIT_INTR_INFO) as u32;
+                self.exit_intr_err = if (self.exit_intr_info & INTR_INFO_DELIVER_ERR) != 0 {
+                    vmread_raw(VMCS_EXIT_INTR_ERR) as u32
+                } else {
+                    0
+                };
+            }
             self.idt_vectoring_info = vmread_raw(VMCS_IDT_VEC_INFO) as u32;
-            self.idt_vectoring_err = vmread_raw(VMCS_IDT_VEC_ERR) as u32;
+            self.idt_vectoring_err = if (self.idt_vectoring_info & INTR_INFO_VALID) != 0 {
+                vmread_raw(VMCS_IDT_VEC_ERR) as u32
+            } else {
+                0
+            };
             self.exit_insn_len = vmread_raw(VMCS_EXIT_INSN_LEN) as u32;
 
             self.rip = vmread_raw(VMCS_GUEST_RIP);
             self.gprs[GPR_RSP] = vmread_raw(VMCS_GUEST_RSP);
             self.rflags = vmread_raw(VMCS_GUEST_RFLAGS);
             self.interruptibility_state = vmread_raw(VMCS_GUEST_INTR_STATE) as u32;
-            self.activity_state = vmread_raw(VMCS_GUEST_ACTIVITY_STATE) as u32;
+            self.activity_state = 0;
+            self.written_activity_state = 0;
 
             let hw_cr0 = vmread_raw(VMCS_GUEST_CR0);
             let hw_cr4 = vmread_raw(VMCS_GUEST_CR4);
             self.cr0 = (hw_cr0 & !cr0_gh_mask) | (self.cr0 & cr0_gh_mask);
             self.cr3 = vmread_raw(VMCS_GUEST_CR3);
             self.cr4 = (hw_cr4 & !cr4_gh_mask) | (self.cr4 & cr4_gh_mask);
-            self.efer = vmread_raw(VMCS_GUEST_IA32_EFER);
-            self.pat = vmread_raw(VMCS_GUEST_IA32_PAT);
-            self.sysenter_cs = vmread_raw(VMCS_GUEST_SYSENTER_CS);
-            self.sysenter_esp = vmread_raw(VMCS_GUEST_SYSENTER_ESP);
-            self.sysenter_eip = vmread_raw(VMCS_GUEST_SYSENTER_EIP);
 
-            self.cs = Self::read_seg(
-                VMCS_GUEST_CS_SEL,
-                VMCS_GUEST_CS_BASE,
-                VMCS_GUEST_CS_LIMIT,
-                VMCS_GUEST_CS_AR,
-            );
-            self.ss = Self::read_seg(
-                VMCS_GUEST_SS_SEL,
-                VMCS_GUEST_SS_BASE,
-                VMCS_GUEST_SS_LIMIT,
-                VMCS_GUEST_SS_AR,
-            );
-            self.ds = Self::read_seg(
-                VMCS_GUEST_DS_SEL,
-                VMCS_GUEST_DS_BASE,
-                VMCS_GUEST_DS_LIMIT,
-                VMCS_GUEST_DS_AR,
-            );
-            self.es = Self::read_seg(
-                VMCS_GUEST_ES_SEL,
-                VMCS_GUEST_ES_BASE,
-                VMCS_GUEST_ES_LIMIT,
-                VMCS_GUEST_ES_AR,
-            );
-            self.fs = Self::read_seg(
-                VMCS_GUEST_FS_SEL,
-                VMCS_GUEST_FS_BASE,
-                VMCS_GUEST_FS_LIMIT,
-                VMCS_GUEST_FS_AR,
-            );
-            self.gs = Self::read_seg(
-                VMCS_GUEST_GS_SEL,
-                VMCS_GUEST_GS_BASE,
-                VMCS_GUEST_GS_LIMIT,
-                VMCS_GUEST_GS_AR,
-            );
-            self.tr = Self::read_seg(
-                VMCS_GUEST_TR_SEL,
-                VMCS_GUEST_TR_BASE,
-                VMCS_GUEST_TR_LIMIT,
-                VMCS_GUEST_TR_AR,
-            );
-            self.ldtr = Self::read_seg(
-                VMCS_GUEST_LDTR_SEL,
-                VMCS_GUEST_LDTR_BASE,
-                VMCS_GUEST_LDTR_LIMIT,
-                VMCS_GUEST_LDTR_AR,
-            );
-            self.gdtr_base = vmread_raw(VMCS_GUEST_GDTR_BASE);
-            self.gdtr_limit = vmread_raw(VMCS_GUEST_GDTR_LIMIT) as u32;
-            self.idtr_base = vmread_raw(VMCS_GUEST_IDTR_BASE);
-            self.idtr_limit = vmread_raw(VMCS_GUEST_IDTR_LIMIT) as u32;
+            // EFER and PAT are trapped via MSR bitmap and updated by software transitions;
+            // keep only cs.ar for CPL checks and defer segments/DTs/SYSENTER reads until needed.
+            self.cs.ar = vmread_raw(VMCS_GUEST_CS_AR) as u32;
+            self.vmcs_stale_mask = STALE_ALL;
 
             if basic_reason == EXIT_REASON_EPT_VIOLATION || basic_reason == EXIT_REASON_EPT_MISCONFIG
             {
@@ -2119,6 +2207,7 @@ impl VmxVcpu {
             self.cached_host_cr3 = 0;
             self.cached_host_rsp = 0;
             self.written_proc_ctls = u32::MAX;
+            self.written_activity_state = u32::MAX;
             self.dirty_mask = DIRTY_ALL;
         }
 
@@ -2131,6 +2220,8 @@ impl VmxVcpu {
             self.launched = false;
             self.host_state_loaded = false;
             self.cached_host_rsp = 0;
+            self.written_proc_ctls = u32::MAX;
+            self.written_activity_state = u32::MAX;
             x86_64::instructions::interrupts::enable();
             return Err(e);
         }
@@ -2143,6 +2234,8 @@ impl VmxVcpu {
             self.launched = false;
             self.host_state_loaded = false;
             self.cached_host_rsp = 0;
+            self.written_proc_ctls = u32::MAX;
+            self.written_activity_state = u32::MAX;
             x86_64::instructions::interrupts::enable();
             return Err(e);
         }
@@ -2186,11 +2279,21 @@ impl VmxVcpu {
         let host_cstar = rdmsr(MSR_CSTAR);
         let host_sfmask = rdmsr(MSR_SFMASK);
         let host_kgs = rdmsr(MSR_KERNEL_GS_BASE);
-        wrmsr(MSR_STAR, self.star);
-        wrmsr(MSR_LSTAR, self.lstar);
-        wrmsr(MSR_CSTAR, self.cstar);
-        wrmsr(MSR_SFMASK, self.sfmask);
-        wrmsr(MSR_KERNEL_GS_BASE, self.kernel_gs_base);
+        if self.star != host_star {
+            wrmsr(MSR_STAR, self.star);
+        }
+        if self.lstar != host_lstar {
+            wrmsr(MSR_LSTAR, self.lstar);
+        }
+        if self.cstar != host_cstar {
+            wrmsr(MSR_CSTAR, self.cstar);
+        }
+        if self.sfmask != host_sfmask {
+            wrmsr(MSR_SFMASK, self.sfmask);
+        }
+        if self.kernel_gs_base != host_kgs {
+            wrmsr(MSR_KERNEL_GS_BASE, self.kernel_gs_base);
+        }
 
         let host_tsc_aux = rdmsr(MSR_TSC_AUX);
         if host_tsc_aux != self.tsc_aux {
@@ -2216,16 +2319,22 @@ impl VmxVcpu {
             unsafe { write_cr2(host_cr2) };
         }
 
-        self.star = rdmsr(MSR_STAR);
-        self.lstar = rdmsr(MSR_LSTAR);
-        self.cstar = rdmsr(MSR_CSTAR);
-        self.sfmask = rdmsr(MSR_SFMASK);
         self.kernel_gs_base = rdmsr(MSR_KERNEL_GS_BASE);
-        wrmsr(MSR_STAR, host_star);
-        wrmsr(MSR_LSTAR, host_lstar);
-        wrmsr(MSR_CSTAR, host_cstar);
-        wrmsr(MSR_SFMASK, host_sfmask);
-        wrmsr(MSR_KERNEL_GS_BASE, host_kgs);
+        if self.star != host_star {
+            wrmsr(MSR_STAR, host_star);
+        }
+        if self.lstar != host_lstar {
+            wrmsr(MSR_LSTAR, host_lstar);
+        }
+        if self.cstar != host_cstar {
+            wrmsr(MSR_CSTAR, host_cstar);
+        }
+        if self.sfmask != host_sfmask {
+            wrmsr(MSR_SFMASK, host_sfmask);
+        }
+        if self.kernel_gs_base != host_kgs {
+            wrmsr(MSR_KERNEL_GS_BASE, host_kgs);
+        }
 
         if enter_rc != 0 {
             let insn_err = if enter_rc == 1 {
@@ -2240,6 +2349,8 @@ impl VmxVcpu {
             self.launched = false;
             self.host_state_loaded = false;
             self.cached_host_rsp = 0;
+            self.written_proc_ctls = u32::MAX;
+            self.written_activity_state = u32::MAX;
 
             thread.process_stats.stop_cpu_usage_uspace();
             thread.process_stats.start_cpu_usage_kernel();
@@ -2264,6 +2375,8 @@ impl VmxVcpu {
             self.launched = false;
             self.host_state_loaded = false;
             self.cached_host_rsp = 0;
+            self.written_proc_ctls = u32::MAX;
+            self.written_activity_state = u32::MAX;
 
             thread.process_stats.stop_cpu_usage_uspace();
             thread.process_stats.start_cpu_usage_kernel();
@@ -2369,7 +2482,7 @@ impl VmxVcpu {
                     };
                     Some((self.gprs[GPR_RAX] & mask) as u32)
                 };
-                self.sync_to_comm(comm);
+                self.sync_pio_to_comm(comm);
                 comm.exit = VmExitAbi::from_exit(VmExit::Io { port, write, size });
                 Ok(FastExit::Pio {
                     port,
@@ -2402,6 +2515,22 @@ impl VmxVcpu {
                         self.complete_rdmsr(self.guest_tsc_adjust, insn_len);
                         Ok(FastExit::EmulateHandled)
                     }
+                    MSR_STAR => {
+                        self.complete_rdmsr(self.star, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_LSTAR => {
+                        self.complete_rdmsr(self.lstar, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_CSTAR => {
+                        self.complete_rdmsr(self.cstar, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_SFMASK => {
+                        self.complete_rdmsr(self.sfmask, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
                     _ => Ok(FastExit::MsrRead { msr, insn_len }),
                 }
             }
@@ -2417,8 +2546,37 @@ impl VmxVcpu {
                         Ok(FastExit::EmulateHandled)
                     }
                     MSR_PAT => {
+                        self.sync_guest_state(STALE_SYSENTER);
                         self.pat = val;
                         self.dirty_mask |= DIRTY_MSRS;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_STAR => {
+                        self.star = val;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_LSTAR => {
+                        if !is_canonical(val) {
+                            self.inject_gp0();
+                        } else {
+                            self.lstar = val;
+                            self.advance_rip(insn_len);
+                        }
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_CSTAR => {
+                        if !is_canonical(val) {
+                            self.inject_gp0();
+                        } else {
+                            self.cstar = val;
+                            self.advance_rip(insn_len);
+                        }
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_SFMASK => {
+                        self.sfmask = val;
                         self.advance_rip(insn_len);
                         Ok(FastExit::EmulateHandled)
                     }
