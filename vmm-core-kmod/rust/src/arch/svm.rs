@@ -643,7 +643,7 @@ impl SvmVcpu {
         }
     }
 
-    pub fn get_regs(&self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
+    pub fn get_regs(&mut self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
         let vmcb = self.vmcb();
         for entry in regs.iter_mut() {
             let id = entry.to_id()?;
@@ -814,7 +814,7 @@ impl SvmVcpu {
         Ok(())
     }
 
-    pub fn sync_to_comm(&self, comm: &mut VcpuCommPage) {
+    pub fn sync_to_comm(&mut self, comm: &mut VcpuCommPage) {
         let vmcb = self.vmcb();
         let x86 = comm.x86_mut();
         x86.gprs = self.gprs;

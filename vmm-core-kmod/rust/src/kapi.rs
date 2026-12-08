@@ -31,6 +31,11 @@ pub const AIRLOCK_VMX_DIRTY_TSC_OFFSET: u32 = 1 << 7;
 pub const AIRLOCK_VMX_DIRTY_EPTP: u32 = 1 << 8;
 pub const AIRLOCK_VMX_DIRTY_ALL: u32 = 0x01ff;
 
+pub const AIRLOCK_VMX_STALE_SEGS: u32 = 1 << 0;
+pub const AIRLOCK_VMX_STALE_DT: u32 = 1 << 1;
+pub const AIRLOCK_VMX_STALE_SYSENTER: u32 = 1 << 2;
+pub const AIRLOCK_VMX_STALE_ALL: u32 = 0x07;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AirlockVmxSeg {
@@ -100,6 +105,8 @@ pub struct AirlockVmxState {
     pub entry_exception_err: u32,
     pub entry_insn_len: u32,
     pub dirty_mask: u32,
+    pub vmcs_stale_mask: u32,
+    pub _pad_stale: u32,
 
     pub exit_reason: u32,
     pub exit_intr_info: u32,
@@ -323,6 +330,11 @@ unsafe extern "C" {
     ) -> *mut AirlockVmxVmcsSlot;
     pub fn airlock_kapi_vmx_prepare_cpu(slot: *mut AirlockVmxVmcsSlot);
     pub fn airlock_kapi_vmx_vmcs_destroy(slot: *mut AirlockVmxVmcsSlot);
+    pub fn airlock_kapi_vmx_sync_guest_state(
+        state: *mut AirlockVmxState,
+        slot: *mut AirlockVmxVmcsSlot,
+        mask: u32,
+    );
     pub fn airlock_kapi_vmx_run_slice(
         state: *mut AirlockVmxState,
         vmcs_pa: u64,

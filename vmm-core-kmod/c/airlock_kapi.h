@@ -120,6 +120,11 @@ struct airlock_vmx_seg {
 #define AIRLOCK_VMX_DIRTY_EPTP        (1U << 8)
 #define AIRLOCK_VMX_DIRTY_ALL         0x01ffU
 
+#define AIRLOCK_VMX_STALE_SEGS        (1U << 0)
+#define AIRLOCK_VMX_STALE_DT          (1U << 1)
+#define AIRLOCK_VMX_STALE_SYSENTER    (1U << 2)
+#define AIRLOCK_VMX_STALE_ALL         0x07U
+
 struct airlock_vmx_state {
     u64 gprs[16];
     u64 rip;
@@ -177,6 +182,8 @@ struct airlock_vmx_state {
     u32 entry_exception_err;
     u32 entry_insn_len;
     u32 dirty_mask;
+    u32 vmcs_stale_mask;
+    u32 _pad_stale;
 
     /* Outputs populated on VM-exit */
     u32 exit_reason;
@@ -206,6 +213,9 @@ void airlock_kapi_vmx_free_vpid(u16 vpid);
 struct airlock_vmx_vmcs_slot *airlock_kapi_vmx_vmcs_alloc(u64 vmcs_pa, void *vmcs_va);
 void airlock_kapi_vmx_prepare_cpu(struct airlock_vmx_vmcs_slot *slot);
 void airlock_kapi_vmx_vmcs_destroy(struct airlock_vmx_vmcs_slot *slot);
+void airlock_kapi_vmx_sync_guest_state(struct airlock_vmx_state *state,
+                                       struct airlock_vmx_vmcs_slot *slot,
+                                       u32 mask);
 
 int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
                                u64 vmcs_pa, void *vmcs_va,

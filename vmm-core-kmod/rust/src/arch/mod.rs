@@ -116,7 +116,7 @@ impl ArchVcpu {
         }
     }
 
-    pub fn get_regs(&self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
+    pub fn get_regs(&mut self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
         match self {
             Self::Svm(v) => v.get_regs(lapic, regs),
             Self::Vmx(v) => v.get_regs(lapic, regs),
@@ -172,7 +172,7 @@ impl ArchVcpu {
         }
     }
 
-    pub fn sync_to_comm(&self, comm: &mut VcpuCommPage) {
+    pub fn sync_to_comm(&mut self, comm: &mut VcpuCommPage) {
         match self {
             Self::Svm(v) => v.sync_to_comm(comm),
             Self::Vmx(v) => v.sync_to_comm(comm),
