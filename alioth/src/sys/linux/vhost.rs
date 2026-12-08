@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::{bitflags, ioctl_none, ioctl_read, ioctl_write_buf, ioctl_write_ptr};
+use zerocopy::{FromBytes, Immutable, KnownLayout};
+
+use crate::{bitflags, ioctl_none, ioctl_read, ioctl_write_ptr};
 
 pub const VHOST_VIRTIO: u8 = 0xAF;
 
 #[repr(C)]
-#[derive(Debug, Copy, Clone, Default)]
+#[derive(Debug, Copy, Clone, Default, KnownLayout, Immutable, FromBytes)]
 pub struct MemoryRegion {
     pub gpa: u64,
     pub size: u64,
@@ -26,11 +28,11 @@ pub struct MemoryRegion {
 }
 
 #[repr(C)]
-#[derive(Debug)]
-pub struct MemoryMultipleRegion<const N: usize> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct MemoryMultipleRegion {
     pub num: u32,
     pub _padding: u32,
-    pub regions: [MemoryRegion; N],
+    pub regions: [MemoryRegion],
 }
 
 #[repr(C)]
@@ -71,7 +73,7 @@ ioctl_read!(vhost_get_features, VHOST_VIRTIO, 0x00, u64);
 ioctl_write_ptr!(vhost_set_features, VHOST_VIRTIO, 0x00, u64);
 ioctl_none!(vhost_set_owner, VHOST_VIRTIO, 0x01);
 
-ioctl_write_buf!(
+ioctl_write_ptr!(
     vhost_set_mem_table,
     VHOST_VIRTIO,
     0x03,
