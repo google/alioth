@@ -16,10 +16,7 @@ use bitfield::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::sys::ioctl::ioctl_io;
-use crate::{
-    bitflags, consts, ioctl_none, ioctl_write_buf, ioctl_write_ptr, ioctl_write_val,
-    ioctl_writeread,
-};
+use crate::{bitflags, consts, ioctl_none, ioctl_write_ptr, ioctl_write_val, ioctl_writeread};
 
 pub const VFIO_TYPE: u8 = b';';
 pub const IOMMUFD_TYPE: u8 = b';';
@@ -161,21 +158,14 @@ bitflags! {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub union VfioIrqSetData<const N: usize> {
-    pub eventfds: [i32; N],
-    pub bools: [bool; N],
-}
-
-#[repr(C)]
-#[derive(Clone)]
-pub struct VfioIrqSet<const N: usize> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct VfioIrqSet<T: ?Sized = [u8]> {
     pub argsz: u32,
     pub flags: VfioIrqSetFlag,
     pub index: u32,
     pub start: u32,
     pub count: u32,
-    pub data: VfioIrqSetData<N>,
+    pub data: T,
 }
 
 #[repr(C)]
@@ -324,8 +314,8 @@ bitfield! {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
-pub struct VfioDeviceFeature<T> {
+#[derive(Debug)]
+pub struct VfioDeviceFeature<T: ?Sized> {
     pub argsz: u32,
     pub flags: VfioDeviceFeatureFlag,
     pub data: T,
@@ -347,7 +337,12 @@ ioctl_writeread!(
     VfioIrqInfo
 );
 
-ioctl_write_buf!(vfio_device_set_irqs, ioctl_io(VFIO_TYPE, 110), VfioIrqSet);
+ioctl_write_ptr!(
+    vfio_device_set_irqs,
+    ioctl_io(VFIO_TYPE, 110),
+    VfioIrqSet<T>,
+    T
+);
 
 ioctl_none!(vfio_device_reset, VFIO_TYPE, 111);
 
