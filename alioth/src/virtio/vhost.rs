@@ -13,17 +13,19 @@
 // limitations under the License.
 
 use std::fs::File;
+use std::iter::zip;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 
 use snafu::{ResultExt, Snafu};
+use zerocopy::FromZeros;
 
 use crate::errors::{BoxTrace, DebugTrace, trace_error};
 use crate::mem::mapped::Ram;
 use crate::mem::{self, LayoutUpdated};
 use crate::sys::vhost::{
-    MemoryMultipleRegion, MemoryRegion, VhostFeature, VirtqAddr, VirtqFile, VirtqState,
+    MemoryMultipleRegion, VhostFeature, VirtqAddr, VirtqFile, VirtqState,
     vhost_get_backend_features, vhost_get_features, vhost_set_backend_features, vhost_set_features,
     vhost_set_mem_table, vhost_set_owner, vhost_set_virtq_addr, vhost_set_virtq_base,
     vhost_set_virtq_call, vhost_set_virtq_err, vhost_set_virtq_kick, vhost_set_virtq_num,
@@ -117,7 +119,7 @@ impl VhostDev {
         Ok(())
     }
 
-    pub fn set_mem_table<const N: usize>(&self, table: &MemoryMultipleRegion<N>) -> Result<()> {
+    pub fn set_mem_table(&self, table: &MemoryMultipleRegion) -> Result<()> {
         unsafe { vhost_set_mem_table(&self.fd, table) }?;
         Ok(())
     }
@@ -140,23 +142,20 @@ pub struct UpdateVsockMem {
 
 impl LayoutUpdated for UpdateVsockMem {
     fn ram_updated(&self, ram: &Ram) -> mem::Result<()> {
-        let mut table = MemoryMultipleRegion {
-            num: 0,
-            _padding: 0,
-            regions: [MemoryRegion::default(); 64],
-        };
-        for (index, (gpa, user_mem)) in ram.iter().enumerate() {
-            table.num += 1;
-            table.regions[index].gpa = gpa;
-            table.regions[index].hva = user_mem.addr() as u64;
-            table.regions[index].size = user_mem.size();
+        let count = ram.iter().count();
+        let mut table = MemoryMultipleRegion::new_box_zeroed_with_elems(count).unwrap();
+        table.num = count as u32;
+        for (region, (gpa, user_mem)) in zip(&mut table.regions, ram.iter()) {
+            region.gpa = gpa;
+            region.hva = user_mem.addr() as u64;
+            region.size = user_mem.size();
         }
         let ret = self.dev.set_mem_table(&table);
         ret.box_trace(mem::error::ChangeLayout)?;
         log::trace!(
             "vhost-{}: updated mem table to {:x?}",
             self.dev.fd.as_raw_fd(),
-            &table.regions[..table.num as usize]
+            &table.regions
         );
         Ok(())
     }
