@@ -67,6 +67,14 @@ impl ArchSharedTables {
             Self::Vmx(_) => Stage2Format::Ept,
         }
     }
+
+    #[inline]
+    pub fn uses_vapic(&self) -> bool {
+        match self {
+            Self::Svm(_) => false,
+            Self::Vmx(t) => t.uses_vapic(),
+        }
+    }
 }
 
 pub enum ArchVcpu {
@@ -82,16 +90,16 @@ impl ArchVcpu {
     }
 
     #[inline(never)]
-    fn new_vmx(t: &vmx::VmxSharedTables, eptp: u64) -> HvResult<Self> {
-        let v = try_box(vmx::VmxVcpu::new(t, eptp)?).map_err(|_| HvError::NoMemory)?;
+    fn new_vmx(t: &vmx::VmxSharedTables, eptp: u64, vapic_pa: u64) -> HvResult<Self> {
+        let v = try_box(vmx::VmxVcpu::new(t, eptp, vapic_pa)?).map_err(|_| HvError::NoMemory)?;
         Ok(Self::Vmx(v))
     }
 
     #[inline(never)]
-    pub fn new(shared: &ArchSharedTables, npt_root_pa: u64) -> HvResult<Self> {
+    pub fn new(shared: &ArchSharedTables, npt_root_pa: u64, vapic_pa: u64) -> HvResult<Self> {
         match shared {
             ArchSharedTables::Svm(t) => Self::new_svm(t, npt_root_pa),
-            ArchSharedTables::Vmx(t) => Self::new_vmx(t, npt_root_pa),
+            ArchSharedTables::Vmx(t) => Self::new_vmx(t, npt_root_pa, vapic_pa),
         }
     }
 

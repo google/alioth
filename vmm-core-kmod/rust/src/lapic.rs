@@ -8,8 +8,9 @@ use vmm_core::host::abi::{VcpuCommPage, VmExitAbi, SYNC_GPRS, SYNC_PC_PSTATE};
 use vmm_core::host::{HvError, HvResult, MpState};
 
 use crate::kapi::{
-    airlock_kapi_phys_to_virt, airlock_kapi_raw_smp_processor_id, airlock_kapi_send_reschedule,
-    nanos_to_tsc_delta, rdtsc_now, tsc_delta_to_nanos, KernelMutex, LockClass, WaitQueue,
+    airlock_kapi_alloc_contig_pages, airlock_kapi_free_contig_pages, airlock_kapi_phys_to_virt,
+    airlock_kapi_raw_smp_processor_id, airlock_kapi_send_reschedule, nanos_to_tsc_delta, rdtsc_now,
+    tsc_delta_to_nanos, KernelMutex, LockClass, WaitQueue,
 };
 use crate::kerr;
 use crate::stage2::Stage2Mmu;
@@ -53,8 +54,8 @@ const SVR_APIC_ENABLED: u32 = 1 << 8;
 
 pub const DEFAULT_APIC_BASE: u64 = 0xfee0_0000;
 const APIC_BASE_BSP: u64 = 1 << 8;
-const APIC_BASE_EXTD: u64 = 1 << 10;
-const APIC_BASE_EN: u64 = 1 << 11;
+pub const APIC_BASE_EXTD: u64 = 1 << 10;
+pub const APIC_BASE_EN: u64 = 1 << 11;
 
 #[inline]
 fn timer_divide_shift(div_conf: u32) -> u32 {
@@ -109,8 +110,75 @@ impl PvEoiState {
     }
 }
 
+struct VapicPage {
+    phys: u64,
+    virt: *mut u8,
+}
+
+// SAFETY: `virt` uniquely owns a 4 KiB page-aligned kernel page freed on `Drop`.
+unsafe impl Send for VapicPage {}
+unsafe impl Sync for VapicPage {}
+
+impl VapicPage {
+    fn new(vcpu_id: u32) -> HvResult<Self> {
+        let mut phys = 0u64;
+        let mut virt: *mut u8 = core::ptr::null_mut();
+        let rc = unsafe { airlock_kapi_alloc_contig_pages(0, -1, &mut phys, &mut virt) };
+        if rc != 0 || virt.is_null() {
+            return Err(HvError::NoMemory);
+        }
+        let vp = Self { phys, virt };
+        vp.init_defaults(vcpu_id);
+        Ok(vp)
+    }
+
+    #[inline]
+    fn phys(&self) -> u64 {
+        self.phys
+    }
+
+    #[inline]
+    fn reg_atomic(&self, offset: usize) -> &AtomicU32 {
+        unsafe { &*(self.virt.add(offset) as *const AtomicU32) }
+    }
+
+    #[inline]
+    fn read32(&self, offset: usize) -> u32 {
+        self.reg_atomic(offset).load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn write32(&self, offset: usize, val: u32) {
+        self.reg_atomic(offset).store(val, Ordering::Release);
+    }
+
+    fn init_defaults(&self, vcpu_id: u32) {
+        unsafe { core::ptr::write_bytes(self.virt, 0, 4096) };
+        let ldr = ((vcpu_id >> 4) << 16) | (1u32 << (vcpu_id & 0xf));
+        self.write32(0x020, vcpu_id);
+        self.write32(0x030, 0x0005_0014);
+        self.write32(0x0d0, ldr);
+        self.write32(0x0f0, 0x1ff);
+        for off in (0x320..=0x370).step_by(0x10) {
+            self.write32(off, LVT_MASKED);
+        }
+        self.write32(0x3e0, 0);
+    }
+}
+
+impl Drop for VapicPage {
+    fn drop(&mut self) {
+        if self.phys != 0 {
+            unsafe { airlock_kapi_free_contig_pages(self.phys, 0) };
+            self.phys = 0;
+            self.virt = core::ptr::null_mut();
+        }
+    }
+}
+
 pub struct VcpuLapic {
     vcpu_id: u32,
+    vapic: Option<VapicPage>,
     apic_base: AtomicU64,
     tpr: AtomicU32,
     svr: AtomicU32,
@@ -147,6 +215,15 @@ pub struct VcpuLapic {
 
 impl VcpuLapic {
     pub fn new(vcpu_id: u32) -> HvResult<Self> {
+        Self::new_with_vapic(vcpu_id, false)
+    }
+
+    pub fn new_with_vapic(vcpu_id: u32, use_vapic: bool) -> HvResult<Self> {
+        let vapic = if use_vapic {
+            Some(VapicPage::new(vcpu_id)?)
+        } else {
+            None
+        };
         let kick_wq = WaitQueue::new().map_err(|_| HvError::NoMemory)?;
         let pv_eoi =
             KernelMutex::new(LockClass::PvEoi, PvEoiState::new()).map_err(|_| HvError::NoMemory)?;
@@ -158,6 +235,7 @@ impl VcpuLapic {
         };
         Ok(Self {
             vcpu_id,
+            vapic,
             apic_base: AtomicU64::new(base),
             tpr: AtomicU32::new(0),
             svr: AtomicU32::new(0x1ff),
@@ -233,6 +311,131 @@ impl VcpuLapic {
         self.mp_state.store(state as u32, Ordering::Release);
     }
 
+    #[inline]
+    pub fn apicv_enabled(&self) -> bool {
+        self.vapic.is_some()
+    }
+
+    #[inline]
+    pub fn vapic_pa(&self) -> u64 {
+        self.vapic.as_ref().map_or(0, |v| v.phys())
+    }
+
+    #[inline]
+    pub fn is_apic_enabled(&self) -> bool {
+        (self.apic_base.load(Ordering::Acquire) & APIC_BASE_EN) != 0
+            && (self.svr.load(Ordering::Acquire) & SVR_APIC_ENABLED) != 0
+    }
+
+    #[inline]
+    fn highest_vapic_bitmap(vp: &VapicPage, base_off: usize) -> Option<u8> {
+        for w in (0..8).rev() {
+            let v = vp.read32(base_off + w * 0x10);
+            if v != 0 {
+                let bit = 31 - v.leading_zeros() as u8;
+                return Some((w as u8) * 32 + bit);
+            }
+        }
+        None
+    }
+
+    pub fn highest_vapic_irr(&self) -> u8 {
+        let soft = Self::highest_bit(&self.irr);
+        let hw = self
+            .vapic
+            .as_ref()
+            .and_then(|vp| Self::highest_vapic_bitmap(vp, 0x200));
+        let vec = match (soft, hw) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0,
+        };
+        if vec >= 16 { vec } else { 0 }
+    }
+
+    /// Drains staged `self.irr` bits into `vapic_page[VIRR]` exclusively from the owning
+    /// vCPU thread in VMX root mode (never touched concurrently from remote CPUs / IRQs).
+    pub fn sync_irr_to_vapic(&self) -> u8 {
+        let Some(vp) = &self.vapic else {
+            return 0;
+        };
+        let mut highest = 0u8;
+        for w in (0..4).rev() {
+            let pending = if self.irr[w].load(Ordering::Acquire) != 0 {
+                self.irr[w].swap(0, Ordering::AcqRel)
+            } else {
+                0
+            };
+            let lo_off = 0x200 + (w * 2) * 0x10;
+            let hi_off = 0x200 + (w * 2 + 1) * 0x10;
+            let mut hi = vp.read32(hi_off);
+            let mut lo = vp.read32(lo_off);
+            if pending != 0 {
+                let p_hi = (pending >> 32) as u32;
+                let p_lo = pending as u32;
+                if p_hi != 0 {
+                    hi |= p_hi;
+                    vp.write32(hi_off, hi);
+                }
+                if p_lo != 0 {
+                    lo |= p_lo;
+                    vp.write32(lo_off, lo);
+                }
+            }
+            if highest == 0 {
+                if hi != 0 {
+                    highest = ((w * 2 + 1) as u8) * 32 + (31 - hi.leading_zeros() as u8);
+                } else if lo != 0 {
+                    highest = ((w * 2) as u8) * 32 + (31 - lo.leading_zeros() as u8);
+                }
+            }
+        }
+        if highest >= 16 { highest } else { 0 }
+    }
+
+    pub fn highest_vapic_isr(&self) -> u8 {
+        let vec = if let Some(vp) = &self.vapic {
+            Self::highest_vapic_bitmap(vp, 0x100).unwrap_or(0)
+        } else {
+            Self::highest_bit(&self.isr).unwrap_or(0)
+        };
+        if vec >= 16 { vec } else { 0 }
+    }
+
+    pub fn reset_on_init_sipi(&self) {
+        let base = DEFAULT_APIC_BASE
+            | APIC_BASE_EN
+            | if self.vcpu_id == 0 { APIC_BASE_BSP } else { 0 };
+        self.apic_base.store(base, Ordering::Release);
+        self.tpr.store(0, Ordering::Release);
+        self.svr.store(0x1ff, Ordering::Release);
+        self.esr.store(0, Ordering::Release);
+        self.icr_hi.store(0, Ordering::Release);
+        self.dfr.store(0xffff_ffff, Ordering::Release);
+        self.xapic_ldr.store(0, Ordering::Release);
+        self.lvt_timer.store(LVT_MASKED, Ordering::Release);
+        self.lvt_lint0.store(LVT_MASKED, Ordering::Release);
+        self.lvt_lint1.store(LVT_MASKED, Ordering::Release);
+        self.lvt_error.store(LVT_MASKED, Ordering::Release);
+        self.lvt_pmi.store(LVT_MASKED, Ordering::Release);
+        self.lvt_thermal.store(LVT_MASKED, Ordering::Release);
+        self.init_count.store(0, Ordering::Release);
+        self.div_conf.store(0, Ordering::Release);
+        self.count_deadline_tsc.store(0, Ordering::Release);
+        self.count_period_tsc.store(0, Ordering::Release);
+        self.tsc_deadline.store(0, Ordering::Release);
+        for w in &self.irr {
+            w.store(0, Ordering::Release);
+        }
+        for w in &self.isr {
+            w.store(0, Ordering::Release);
+        }
+        self.reset_pv_eoi();
+        if let Some(vp) = &self.vapic {
+            vp.init_defaults(self.vcpu_id);
+        }
+    }
+
     pub fn apic_base(&self) -> u64 {
         self.apic_base.load(Ordering::Acquire)
     }
@@ -242,11 +445,21 @@ impl VcpuLapic {
     }
 
     pub fn tpr(&self) -> u64 {
-        (self.tpr.load(Ordering::Acquire) >> 4) as u64 & 0xf
+        let val = if let Some(vp) = &self.vapic {
+            vp.read32(0x080)
+        } else {
+            self.tpr.load(Ordering::Acquire)
+        };
+        ((val >> 4) as u64) & 0xf
     }
 
     pub fn set_tpr_cr8(&self, cr8: u64) {
-        self.tpr.store((cr8 as u32 & 0xf) << 4, Ordering::Release);
+        let val = (cr8 as u32 & 0xf) << 4;
+        self.tpr.store(val, Ordering::Release);
+        if let Some(vp) = &self.vapic {
+            vp.write32(0x080, val);
+            vp.write32(0x0a0, self.ppr() as u32);
+        }
     }
 
     pub fn receive_init(&self) {
@@ -281,19 +494,28 @@ impl VcpuLapic {
             )
             .is_ok()
         {
-            Some(self.sipi_vector.load(Ordering::Acquire))
+            let vec = self.sipi_vector.load(Ordering::Acquire);
+            self.reset_on_init_sipi();
+            Some(vec)
         } else {
             None
         }
+    }
+
+    #[inline]
+    fn set_irr_bit(&self, vector: u8) {
+        // Always stage into software `self.irr`; never touch `vapic_page[VIRR]` from
+        // remote CPUs or IRQs to avoid racing with hardware VID / SELF_IPI non-locked RMWs.
+        let word = (vector >> 6) as usize;
+        let bit = 1u64 << (vector & 63);
+        self.irr[word].fetch_or(bit, Ordering::AcqRel);
     }
 
     pub fn set_irr(&self, vector: u8) {
         if vector < 16 {
             return;
         }
-        let word = (vector >> 6) as usize;
-        let bit = 1u64 << (vector & 63);
-        self.irr[word].fetch_or(bit, Ordering::AcqRel);
+        self.set_irr_bit(vector);
         if self.mp_state.load(Ordering::Acquire) == MpState::Halted as u32 {
             let _ = self.mp_state.compare_exchange(
                 MpState::Halted as u32,
@@ -352,8 +574,7 @@ impl VcpuLapic {
         if (lvt & LVT_MASKED) == 0 {
             let vec = (lvt & 0xff) as u8;
             if vec >= 16 {
-                let word = (vec >> 6) as usize;
-                self.irr[word].fetch_or(1u64 << (vec & 63), Ordering::AcqRel);
+                self.set_irr_bit(vec);
             }
         }
     }
@@ -458,9 +679,15 @@ impl VcpuLapic {
     }
 
     fn ppr(&self) -> u8 {
-        let tpr_class = (self.tpr.load(Ordering::Acquire) as u8) & 0xf0;
-        let isrv_class = Self::highest_bit(&self.isr).map_or(0, |v| v & 0xf0);
-        tpr_class.max(isrv_class)
+        if let Some(vp) = &self.vapic {
+            let tpr_class = (vp.read32(0x080) as u8) & 0xf0;
+            let isrv_class = Self::highest_vapic_bitmap(vp, 0x100).map_or(0, |v| v & 0xf0);
+            tpr_class.max(isrv_class)
+        } else {
+            let tpr_class = (self.tpr.load(Ordering::Acquire) as u8) & 0xf0;
+            let isrv_class = Self::highest_bit(&self.isr).map_or(0, |v| v & 0xf0);
+            tpr_class.max(isrv_class)
+        }
     }
 
     pub fn has_pending_irr(&self) -> bool {
@@ -469,6 +696,10 @@ impl VcpuLapic {
             return false;
         }
         Self::highest_bit(&self.irr).is_some()
+            || self
+                .vapic
+                .as_ref()
+                .is_some_and(|vp| Self::highest_vapic_bitmap(vp, 0x200).is_some())
     }
 
     pub fn pop_injectable_interrupt(&self, guest_if: bool) -> (Option<u8>, bool) {
@@ -476,28 +707,62 @@ impl VcpuLapic {
         if (self.svr.load(Ordering::Acquire) & SVR_APIC_ENABLED) == 0 {
             return (None, false);
         }
-        let Some(irr_vec) = Self::highest_bit(&self.irr) else {
-            return (None, false);
-        };
-        let ppr = self.ppr();
-        if (irr_vec & 0xf0) <= ppr {
-            return (None, false);
-        }
-        if !guest_if {
-            return (None, true);
-        }
-        let word = (irr_vec >> 6) as usize;
-        let mask = 1u64 << (irr_vec & 63);
-        if (self.irr[word].fetch_and(!mask, Ordering::AcqRel) & mask) != 0 {
-            self.isr[word].fetch_or(mask, Ordering::AcqRel);
-            (Some(irr_vec), Self::highest_bit(&self.irr).is_some())
+        if let Some(vp) = &self.vapic {
+            let _ = self.sync_irr_to_vapic();
+            let Some(irr_vec) = Self::highest_vapic_bitmap(vp, 0x200) else {
+                return (None, false);
+            };
+            let ppr = self.ppr();
+            if (irr_vec & 0xf0) <= ppr {
+                return (None, false);
+            }
+            if !guest_if {
+                return (None, true);
+            }
+            let word_off = 0x200 + ((irr_vec >> 5) as usize) * 0x10;
+            let isr_off = 0x100 + ((irr_vec >> 5) as usize) * 0x10;
+            let mask = 1u32 << (irr_vec & 31);
+            if (vp.reg_atomic(word_off).fetch_and(!mask, Ordering::AcqRel) & mask) != 0 {
+                vp.reg_atomic(isr_off).fetch_or(mask, Ordering::AcqRel);
+                vp.write32(0x0a0, self.ppr() as u32);
+                (
+                    Some(irr_vec),
+                    Self::highest_vapic_bitmap(vp, 0x200).is_some(),
+                )
+            } else {
+                (None, Self::highest_vapic_bitmap(vp, 0x200).is_some())
+            }
         } else {
-            (None, Self::highest_bit(&self.irr).is_some())
+            let Some(irr_vec) = Self::highest_bit(&self.irr) else {
+                return (None, false);
+            };
+            let ppr = self.ppr();
+            if (irr_vec & 0xf0) <= ppr {
+                return (None, false);
+            }
+            if !guest_if {
+                return (None, true);
+            }
+            let word = (irr_vec >> 6) as usize;
+            let mask = 1u64 << (irr_vec & 63);
+            if (self.irr[word].fetch_and(!mask, Ordering::AcqRel) & mask) != 0 {
+                self.isr[word].fetch_or(mask, Ordering::AcqRel);
+                (Some(irr_vec), Self::highest_bit(&self.irr).is_some())
+            } else {
+                (None, Self::highest_bit(&self.irr).is_some())
+            }
         }
     }
 
     fn eoi(&self) {
-        if let Some(isr_vec) = Self::highest_bit(&self.isr) {
+        if let Some(vp) = &self.vapic {
+            if let Some(isr_vec) = Self::highest_vapic_bitmap(vp, 0x100) {
+                let isr_off = 0x100 + ((isr_vec >> 5) as usize) * 0x10;
+                let mask = 1u32 << (isr_vec & 31);
+                vp.reg_atomic(isr_off).fetch_and(!mask, Ordering::AcqRel);
+                vp.write32(0x0a0, self.ppr() as u32);
+            }
+        } else if let Some(isr_vec) = Self::highest_bit(&self.isr) {
             let word = (isr_vec >> 6) as usize;
             let mask = 1u64 << (isr_vec & 63);
             self.isr[word].fetch_and(!mask, Ordering::AcqRel);
@@ -650,6 +915,9 @@ impl VcpuLapic {
 
     #[inline]
     pub fn sync_pv_eoi_to_guest(&self, stage2: &Stage2Mmu) {
+        if self.apicv_enabled() {
+            return;
+        }
         if !self.pv_eoi_enabled.load(Ordering::Acquire) {
             return;
         }
@@ -689,7 +957,11 @@ impl VcpuLapic {
             MSR_IA32_TSC_DEADLINE => Some(self.tsc_deadline.load(Ordering::Acquire)),
             X2APIC_ID => Some(self.vcpu_id as u64),
             X2APIC_VER => Some(0x0005_0014),
-            X2APIC_TPR => Some(self.tpr.load(Ordering::Acquire) as u64),
+            X2APIC_TPR => Some(if let Some(vp) = &self.vapic {
+                vp.read32(0x080) as u64
+            } else {
+                self.tpr.load(Ordering::Acquire) as u64
+            }),
             X2APIC_PPR => Some(self.ppr() as u64),
             X2APIC_LDR => {
                 let cluster = (self.vcpu_id >> 4) << 16;
@@ -698,12 +970,25 @@ impl VcpuLapic {
             }
             X2APIC_SVR => Some(self.svr.load(Ordering::Acquire) as u64),
             m if (X2APIC_ISR_BASE..X2APIC_ISR_BASE + 8).contains(&m) => {
-                Some(Self::read_bitmap_32(&self.isr, m - X2APIC_ISR_BASE))
+                let idx = m - X2APIC_ISR_BASE;
+                if let Some(vp) = &self.vapic {
+                    Some(vp.read32(0x100 + (idx as usize) * 0x10) as u64)
+                } else {
+                    Some(Self::read_bitmap_32(&self.isr, idx))
+                }
             }
             m if (X2APIC_TMR_BASE..X2APIC_TMR_BASE + 8).contains(&m) => Some(0),
             m if (X2APIC_IRR_BASE..X2APIC_IRR_BASE + 8).contains(&m) => {
                 self.poll_timer();
-                Some(Self::read_bitmap_32(&self.irr, m - X2APIC_IRR_BASE))
+                let idx = m - X2APIC_IRR_BASE;
+                if let Some(vp) = &self.vapic {
+                    Some(
+                        (vp.read32(0x200 + (idx as usize) * 0x10) as u64)
+                            | Self::read_bitmap_32(&self.irr, idx),
+                    )
+                } else {
+                    Some(Self::read_bitmap_32(&self.irr, idx))
+                }
             }
             X2APIC_ESR => Some(self.esr.load(Ordering::Acquire) as u64),
             X2APIC_ICR => Some(0),
@@ -733,7 +1018,12 @@ impl VcpuLapic {
                 Some(IpiAction::None)
             }
             X2APIC_TPR => {
-                self.tpr.store((val as u32) & 0xff, Ordering::Release);
+                let tpr = (val as u32) & 0xff;
+                self.tpr.store(tpr, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x080, tpr);
+                    vp.write32(0x0a0, self.ppr() as u32);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_EOI => {
@@ -741,11 +1031,18 @@ impl VcpuLapic {
                 Some(IpiAction::None)
             }
             X2APIC_SVR => {
-                self.svr.store((val as u32) & 0x1ff, Ordering::Release);
+                let svr = (val as u32) & 0x1ff;
+                self.svr.store(svr, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x0f0, svr);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_ESR => {
                 self.esr.store(0, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x280, 0);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_ICR => {
@@ -781,34 +1078,65 @@ impl VcpuLapic {
                         self.count_period_tsc.store(0, Ordering::Release);
                     }
                 }
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x320, new_lvt);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_LVT_THERMAL => {
-                self.lvt_thermal.store(val as u32, Ordering::Release);
+                let v = val as u32;
+                self.lvt_thermal.store(v, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x330, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_LVT_PMI => {
-                self.lvt_pmi.store(val as u32, Ordering::Release);
+                let v = val as u32;
+                self.lvt_pmi.store(v, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x340, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_LVT_LINT0 => {
-                self.lvt_lint0.store(val as u32, Ordering::Release);
+                let v = val as u32;
+                self.lvt_lint0.store(v, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x350, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_LVT_LINT1 => {
-                self.lvt_lint1.store(val as u32, Ordering::Release);
+                let v = val as u32;
+                self.lvt_lint1.store(v, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x360, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_LVT_ERROR => {
-                self.lvt_error.store(val as u32, Ordering::Release);
+                let v = val as u32;
+                self.lvt_error.store(v, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x370, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_INIT_COUNT => {
-                self.arm_countdown(val as u32);
+                let v = val as u32;
+                self.arm_countdown(v);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x380, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_DIV_CONF => {
-                self.div_conf.store(val as u32, Ordering::Release);
+                let v = val as u32;
+                self.div_conf.store(v, Ordering::Release);
+                if let Some(vp) = &self.vapic {
+                    vp.write32(0x3e0, v);
+                }
                 Some(IpiAction::None)
             }
             X2APIC_SELF_IPI => {

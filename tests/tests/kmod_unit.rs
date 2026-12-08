@@ -581,6 +581,7 @@ mod tests {
     const X2APIC_ISR2: u32 = 0x812;
     const X2APIC_ISR3: u32 = 0x813;
     const X2APIC_IRR2: u32 = 0x822;
+    const X2APIC_IRR3: u32 = 0x823;
     const X2APIC_ESR: u32 = 0x828;
     const X2APIC_ICR: u32 = 0x830;
     const X2APIC_LVT_TIMER: u32 = 0x832;
@@ -979,6 +980,144 @@ mod tests {
             lapic.try_wrmsr(MSR_IA32_APIC_BASE, DEFAULT_APIC_BASE | (1 << 11) | (1 << 10))
                 .unwrap();
             assert!(!lapic.in_xapic_mmio_range(DEFAULT_APIC_BASE + 0x20));
+        });
+    }
+
+    #[test]
+    fn test_lapic_vapic_page_and_pv_eoi_suppression() {
+        run_isolated(|| {
+            let mem = PinnedUserMem::new(16, false);
+            let s2 = Stage2Mmu::new(mem, 0, Stage2Format::Npt).unwrap();
+            let obj = s2.mem_alloc(4096, MemAllocFlags::empty()).unwrap();
+            s2.gpa_map(0x10_0000, 4096, obj, 0, GpaMapFlags::RWX | GpaMapFlags::MEM_WB)
+                .unwrap();
+
+            let lapic = VcpuLapic::new_with_vapic(3, true).unwrap();
+            assert!(lapic.apicv_enabled());
+            let vapic_pa = lapic.vapic_pa();
+            assert_ne!(vapic_pa, 0);
+
+            let read_vp = |off: u64| unsafe {
+                let va = airlock_kapi_phys_to_virt(vapic_pa).add(off as usize) as *const u32;
+                core::ptr::read_volatile(va)
+            };
+            let write_vp = |off: u64, val: u32| unsafe {
+                let va = airlock_kapi_phys_to_virt(vapic_pa).add(off as usize) as *mut u32;
+                core::ptr::write_volatile(va, val);
+            };
+
+            // Verify architectural initial values in virtual-APIC page.
+            assert_eq!(read_vp(0x020), 3); // x2APIC ID
+            assert_eq!(read_vp(0x030), 0x0005_0014); // VER
+            assert_eq!(read_vp(0x0d0), 1 << 3); // x2APIC LDR
+            assert_eq!(read_vp(0x0f0), 0x1ff); // SVR
+            assert_eq!(read_vp(0x320), 0x1_0000); // LVT_TIMER masked
+
+            // `set_irr` / `set_irr_from_irq` stage into software `irr` without touching `vapic_page`.
+            lapic.set_irr(0x42);
+            assert!(lapic.set_irr_from_irq(0x65));
+            assert!(lapic.has_pending_irr());
+            assert_eq!(lapic.highest_vapic_irr(), 0x65);
+            assert_eq!(read_vp(0x200 + 2 * 0x10), 0);
+            assert_eq!(read_vp(0x200 + 3 * 0x10), 0);
+            assert_eq!(lapic.try_rdmsr(X2APIC_IRR2), Some(1u64 << (0x42 & 31)));
+            assert_eq!(lapic.try_rdmsr(X2APIC_IRR3), Some(1u64 << (0x65 & 31)));
+
+            // `sync_irr_to_vapic` drains staged bits into `vapic_page[VIRR]` and preserves
+            // hardware-set bits already in `vapic_page[VIRR]` (e.g. timer vector `0xec`).
+            write_vp(0x200 + 7 * 0x10, 1u32 << (0xec & 31));
+            assert_eq!(lapic.sync_irr_to_vapic(), 0xec);
+            assert_eq!(read_vp(0x200 + 2 * 0x10), 1u32 << (0x42 & 31));
+            assert_eq!(read_vp(0x200 + 3 * 0x10), 1u32 << (0x65 & 31));
+            assert_eq!(read_vp(0x200 + 7 * 0x10), 1u32 << (0xec & 31));
+
+            // Clear hardware-delivered `0xec`; remaining highest in `vapic_page[VIRR]` is `0x65`.
+            write_vp(0x200 + 7 * 0x10, 0);
+            assert_eq!(lapic.sync_irr_to_vapic(), 0x65);
+
+            // `set_tpr_cr8` mirrors into `VTPR` (0x080) and `VPPR` (0x0a0).
+            lapic.set_tpr_cr8(0x5);
+            assert_eq!(lapic.tpr(), 5);
+            assert_eq!(read_vp(0x080), 0x50);
+            assert_eq!(read_vp(0x0a0), 0x50);
+
+            // Software `pop_injectable_interrupt` syncs staged `irr` and updates `VISR`.
+            lapic.set_tpr_cr8(0);
+            lapic.set_irr(0x71);
+            assert_eq!(lapic.pop_injectable_interrupt(true), (Some(0x71), true));
+            assert_eq!(lapic.highest_vapic_isr(), 0x71);
+            assert_eq!(read_vp(0x100 + 3 * 0x10), 1u32 << (0x71 & 31));
+
+            let pv_gpa = 0x10_0040u64;
+            assert_eq!(lapic.try_wrmsr_pv_eoi(MSR_KVM_PV_EOI_EN, pv_gpa | 1, &s2), Some(Ok(())));
+            lapic.sync_pv_eoi_to_guest(&s2);
+            assert_eq!(read_guest_u32(&s2, pv_gpa), 0);
+
+            // INIT/SIPI reset clears VIRR/VISR/VTPR and restores architectural defaults.
+            lapic.reset_on_init_sipi();
+            assert!(!lapic.has_pending_irr());
+            assert_eq!(lapic.highest_vapic_irr(), 0);
+            assert_eq!(lapic.highest_vapic_isr(), 0);
+            assert_eq!(read_vp(0x080), 0);
+            assert_eq!(read_vp(0x020), 3);
+
+            // Concurrent remote `set_irr` into dword 7 (`0xfb`/`0xfc`) while vCPU thread executes
+            // non-locked RMW clearing `0xec` (simulating hardware VID) followed by `sync_irr_to_vapic`:
+            // zero SMP IPI vectors may be dropped.
+            let env = current_env_handle();
+            let sent = core::sync::atomic::AtomicUsize::new(0);
+            let acked = core::sync::atomic::AtomicUsize::new(0);
+            let rounds = 128usize;
+
+            std::thread::scope(|scope| {
+                let lapic_ref = &lapic;
+                let sent_ref = &sent;
+                let acked_ref = &acked;
+                let sender_env = env.clone();
+
+                let sender = scope.spawn(move || {
+                    let _attach = attach_thread_env(sender_env);
+                    for r in 0..rounds {
+                        while acked_ref.load(Ordering::Acquire) != r {
+                            core::hint::spin_loop();
+                        }
+                        lapic_ref.set_irr(0xfb);
+                        lapic_ref.set_irr(0xfc);
+                        sent_ref.store(r + 1, Ordering::Release);
+                    }
+                });
+
+                let ec_mask = 1u32 << (0xec & 31);
+                let fb_mask = 1u32 << (0xfb & 31);
+                let fc_mask = 1u32 << (0xfc & 31);
+                let mut seen_fb = 0usize;
+                let mut seen_fc = 0usize;
+                let mut cur_round = 0usize;
+
+                while cur_round < rounds {
+                    // Simulate non-locked hardware VID write clearing `0xec` in dword 7 (`0x270`)
+                    // concurrently with remote `set_irr(0xfb/0xfc)`.
+                    write_vp(0x200 + 7 * 0x10, read_vp(0x200 + 7 * 0x10) | ec_mask);
+                    let cur = read_vp(0x200 + 7 * 0x10);
+                    write_vp(0x200 + 7 * 0x10, cur & !ec_mask);
+
+                    let _ = lapic.sync_irr_to_vapic();
+                    let w7 = read_vp(0x200 + 7 * 0x10);
+                    if sent.load(Ordering::Acquire) == cur_round + 1
+                        && (w7 & fb_mask) != 0
+                        && (w7 & fc_mask) != 0
+                    {
+                        seen_fb += 1;
+                        seen_fc += 1;
+                        write_vp(0x200 + 7 * 0x10, w7 & !(fb_mask | fc_mask));
+                        cur_round += 1;
+                        acked.store(cur_round, Ordering::Release);
+                    }
+                }
+                sender.join().unwrap();
+                assert_eq!(seen_fb, rounds);
+                assert_eq!(seen_fc, rounds);
+            });
         });
     }
 

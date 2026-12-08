@@ -118,7 +118,8 @@ struct airlock_vmx_seg {
 #define AIRLOCK_VMX_DIRTY_MSRS        (1U << 6)
 #define AIRLOCK_VMX_DIRTY_TSC_OFFSET  (1U << 7)
 #define AIRLOCK_VMX_DIRTY_EPTP        (1U << 8)
-#define AIRLOCK_VMX_DIRTY_ALL         0x01ffU
+#define AIRLOCK_VMX_DIRTY_APICV_MODE  (1U << 9)
+#define AIRLOCK_VMX_DIRTY_ALL         0x03ffU
 
 #define AIRLOCK_VMX_STALE_SEGS        (1U << 0)
 #define AIRLOCK_VMX_STALE_DT          (1U << 1)
@@ -184,6 +185,10 @@ struct airlock_vmx_state {
     u32 dirty_mask;
     u32 vmcs_stale_mask;
     u32 _pad_stale;
+    u64 vapic_page_pa;
+    u16 guest_intr_status;
+    u8  apicv_enabled;
+    u8  _pad_apicv[5];
 
     /* Outputs populated on VM-exit */
     u32 exit_reason;

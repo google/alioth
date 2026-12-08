@@ -4737,8 +4737,13 @@ poweroff -f\n";
         &format!("conformance_guest_airlock (l0={})", engine.as_str()),
         &serial,
     );
+    assert!(
+        serial.contains("CONF_PV_EOI_ACCEL_OK")
+            || serial.contains("[CONF_INFO] pv_eoi=apicv_fallback"),
+        "[conformance_guest_airlock (l0={})] missing expected PV-EOI marker ('CONF_PV_EOI_ACCEL_OK' or '[CONF_INFO] pv_eoi=apicv_fallback') in serial output:\n{serial}",
+        engine.as_str(),
+    );
     for expected in [
-        "CONF_PV_EOI_ACCEL_OK",
         "AIRLOCK_CONFORMANCE_VMM_RC=0",
         "AIRLOCK_LINMEM_COMMITTED_KIB=0",
         "AIRLOCK_L1_CONFORMANCE_ALL_OK",

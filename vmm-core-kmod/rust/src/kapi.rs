@@ -29,7 +29,8 @@ pub const AIRLOCK_VMX_DIRTY_DT: u32 = 1 << 5;
 pub const AIRLOCK_VMX_DIRTY_MSRS: u32 = 1 << 6;
 pub const AIRLOCK_VMX_DIRTY_TSC_OFFSET: u32 = 1 << 7;
 pub const AIRLOCK_VMX_DIRTY_EPTP: u32 = 1 << 8;
-pub const AIRLOCK_VMX_DIRTY_ALL: u32 = 0x01ff;
+pub const AIRLOCK_VMX_DIRTY_APICV_MODE: u32 = 1 << 9;
+pub const AIRLOCK_VMX_DIRTY_ALL: u32 = 0x03ff;
 
 pub const AIRLOCK_VMX_STALE_SEGS: u32 = 1 << 0;
 pub const AIRLOCK_VMX_STALE_DT: u32 = 1 << 1;
@@ -107,6 +108,10 @@ pub struct AirlockVmxState {
     pub dirty_mask: u32,
     pub vmcs_stale_mask: u32,
     pub _pad_stale: u32,
+    pub vapic_page_pa: u64,
+    pub guest_intr_status: u16,
+    pub apicv_enabled: u8,
+    pub _pad_apicv: [u8; 5],
 
     pub exit_reason: u32,
     pub exit_intr_info: u32,

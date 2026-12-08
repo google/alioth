@@ -21,14 +21,14 @@ use super::FastExit;
 use crate::kapi::{
     airlock_kapi_vmx_alloc_vpid, airlock_kapi_vmx_free_vpid, airlock_kapi_vmx_prepare_cpu,
     airlock_kapi_vmx_run_slice, airlock_kapi_vmx_sync_guest_state, rdtsc_now, AirlockVmxSeg,
-    AirlockVmxState, ContigPages, VmxVmcsSlot, AIRLOCK_VMX_DIRTY_ALL, AIRLOCK_VMX_DIRTY_CRS,
-    AIRLOCK_VMX_DIRTY_DT, AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_MSRS,
-    AIRLOCK_VMX_DIRTY_RIP_RFLAGS, AIRLOCK_VMX_DIRTY_RSP, AIRLOCK_VMX_DIRTY_SEGS,
-    AIRLOCK_VMX_DIRTY_TSC_OFFSET, AIRLOCK_VMX_STALE_DT, AIRLOCK_VMX_STALE_SEGS,
-    AIRLOCK_VMX_STALE_SYSENTER,
+    AirlockVmxState, ContigPages, VmxVmcsSlot, AIRLOCK_VMX_DIRTY_ALL,
+    AIRLOCK_VMX_DIRTY_APICV_MODE, AIRLOCK_VMX_DIRTY_CRS, AIRLOCK_VMX_DIRTY_DT,
+    AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_MSRS, AIRLOCK_VMX_DIRTY_RIP_RFLAGS,
+    AIRLOCK_VMX_DIRTY_RSP, AIRLOCK_VMX_DIRTY_SEGS, AIRLOCK_VMX_DIRTY_TSC_OFFSET,
+    AIRLOCK_VMX_STALE_DT, AIRLOCK_VMX_STALE_SEGS, AIRLOCK_VMX_STALE_SYSENTER,
 };
 use crate::kerr;
-use crate::lapic::VcpuLapic;
+use crate::lapic::{APIC_BASE_EN, APIC_BASE_EXTD, VcpuLapic};
 use crate::stage2::Stage2Mmu;
 
 const MSR_IA32_TSC: u32 = 0x0000_0010;
@@ -78,6 +78,7 @@ const CPU_BASED_HLT_EXITING: u32 = 1 << 7;
 const CPU_BASED_MWAIT_EXITING: u32 = 1 << 10;
 const CPU_BASED_CR8_LOAD_EXITING: u32 = 1 << 19;
 const CPU_BASED_CR8_STORE_EXITING: u32 = 1 << 20;
+const CPU_BASED_TPR_SHADOW: u32 = 1 << 21;
 const CPU_BASED_MONITOR_EXITING: u32 = 1 << 29;
 const CPU_BASED_UNCOND_IO_EXITING: u32 = 1 << 24;
 const CPU_BASED_USE_MSR_BITMAPS: u32 = 1 << 28;
@@ -86,8 +87,11 @@ const CPU_BASED_ACTIVATE_SECONDARY: u32 = 1 << 31;
 // Secondary processor-based VM-execution controls
 const SECONDARY_EXEC_ENABLE_EPT: u32 = 1 << 1;
 const SECONDARY_EXEC_RDTSCP: u32 = 1 << 3;
+const SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE: u32 = 1 << 4;
 const SECONDARY_EXEC_ENABLE_VPID: u32 = 1 << 5;
 const SECONDARY_EXEC_UNRESTRICTED_GUEST: u32 = 1 << 7;
+const SECONDARY_EXEC_APIC_REGISTER_VIRT: u32 = 1 << 8;
+const SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY: u32 = 1 << 9;
 const SECONDARY_EXEC_ENABLE_INVPCID: u32 = 1 << 12;
 
 // VM-exit controls
@@ -133,12 +137,15 @@ const EXIT_REASON_MSR_READ: u32 = 31;
 const EXIT_REASON_MSR_WRITE: u32 = 32;
 const EXIT_REASON_MWAIT_INSTRUCTION: u32 = 36;
 const EXIT_REASON_MONITOR_INSTRUCTION: u32 = 39;
+const EXIT_REASON_TPR_BELOW_THRESHOLD: u32 = 43;
+const EXIT_REASON_EOI_INDUCED: u32 = 45;
 const EXIT_REASON_EPT_VIOLATION: u32 = 48;
 const EXIT_REASON_EPT_MISCONFIG: u32 = 49;
 const EXIT_REASON_INVEPT: u32 = 50;
 const EXIT_REASON_INVVPID: u32 = 53;
 const EXIT_REASON_WBINVD: u32 = 54;
 const EXIT_REASON_XSETBV: u32 = 55;
+const EXIT_REASON_APIC_WRITE: u32 = 56;
 
 static NEXT_VMX_VCPU_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -172,6 +179,7 @@ struct VmxControlConfig {
     proc2_ctls: u32,
     exit_ctls: u32,
     entry_ctls_base: u32,
+    apicv_supported: bool,
 }
 
 fn probe_vmx_controls() -> Option<VmxControlConfig> {
@@ -216,14 +224,40 @@ fn probe_vmx_controls() -> Option<VmxControlConfig> {
         | CPU_BASED_USE_MSR_BITMAPS
         | CPU_BASED_ACTIVATE_SECONDARY;
     let proc_opt = proc_req | CPU_BASED_MWAIT_EXITING | CPU_BASED_MONITOR_EXITING;
-    let proc_ctls = adjust_ctls(proc_msr, proc_opt, proc_req)?;
+    let proc_ctls_fallback = adjust_ctls(proc_msr, proc_opt, proc_req)?;
 
     let proc2_req = SECONDARY_EXEC_ENABLE_EPT | SECONDARY_EXEC_UNRESTRICTED_GUEST;
     let proc2_opt = proc2_req
         | SECONDARY_EXEC_ENABLE_VPID
         | SECONDARY_EXEC_RDTSCP
         | SECONDARY_EXEC_ENABLE_INVPCID;
-    let proc2_ctls = adjust_ctls(MSR_IA32_VMX_PROCBASED_CTLS2, proc2_opt, proc2_req)?;
+    let proc2_ctls_fallback = adjust_ctls(MSR_IA32_VMX_PROCBASED_CTLS2, proc2_opt, proc2_req)?;
+
+    let proc_apicv_req = (proc_req & !(CPU_BASED_CR8_LOAD_EXITING | CPU_BASED_CR8_STORE_EXITING))
+        | CPU_BASED_TPR_SHADOW;
+    let proc_apicv_opt = (proc_opt & !(CPU_BASED_CR8_LOAD_EXITING | CPU_BASED_CR8_STORE_EXITING))
+        | CPU_BASED_TPR_SHADOW;
+    let proc2_apicv_req = proc2_req
+        | SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE
+        | SECONDARY_EXEC_APIC_REGISTER_VIRT
+        | SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY;
+    let proc2_apicv_opt = proc2_opt
+        | SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE
+        | SECONDARY_EXEC_APIC_REGISTER_VIRT
+        | SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY;
+
+    let (proc_ctls, proc2_ctls, apicv_supported) = match (
+        adjust_ctls(proc_msr, proc_apicv_opt, proc_apicv_req),
+        adjust_ctls(MSR_IA32_VMX_PROCBASED_CTLS2, proc2_apicv_opt, proc2_apicv_req),
+    ) {
+        (Some(p1), Some(p2))
+            if (p1 & (CPU_BASED_CR8_LOAD_EXITING | CPU_BASED_CR8_STORE_EXITING)) == 0 =>
+        {
+            // Keep VIRTUALIZE_X2APIC_MODE cleared initially; enabled dynamically on APIC_BASE_EXTD.
+            (p1, p2 & !SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE, true)
+        }
+        _ => (proc_ctls_fallback, proc2_ctls_fallback, false),
+    };
 
     let exit_req = VM_EXIT_HOST_ADDR_SPACE_SIZE
         | VM_EXIT_SAVE_IA32_PAT
@@ -248,6 +282,7 @@ fn probe_vmx_controls() -> Option<VmxControlConfig> {
         proc2_ctls,
         exit_ctls,
         entry_ctls_base,
+        apicv_supported,
     })
 }
 
@@ -255,35 +290,53 @@ pub fn is_supported() -> bool {
     probe_vmx_controls().is_some()
 }
 
-fn clear_vmx_msr_intercept(bitmap: &mut [u8], msr: u32) {
+#[inline]
+fn msr_bitmap_pos(msr: u32) -> Option<(usize, usize, usize, u8)> {
     let (base, rd_off, wr_off) = if msr <= 0x1fff {
         (0u32, 0usize, 0x800usize)
     } else if (0xc000_0000..=0xc000_1fff).contains(&msr) {
         (0xc000_0000u32, 0x400usize, 0xc00usize)
     } else {
-        return;
+        return None;
     };
     let rel = (msr - base) as usize;
-    let byte_idx = rel / 8;
-    let bit_mask = 1u8 << (rel % 8);
-    bitmap[rd_off + byte_idx] &= !bit_mask;
-    bitmap[wr_off + byte_idx] &= !bit_mask;
+    Some((rd_off, wr_off, rel / 8, 1u8 << (rel % 8)))
+}
+
+fn clear_vmx_msr_read_intercept(bitmap: &mut [u8], msr: u32) {
+    if let Some((rd_off, _, byte_idx, bit_mask)) = msr_bitmap_pos(msr) {
+        bitmap[rd_off + byte_idx] &= !bit_mask;
+    }
+}
+
+fn clear_vmx_msr_write_intercept(bitmap: &mut [u8], msr: u32) {
+    if let Some((_, wr_off, byte_idx, bit_mask)) = msr_bitmap_pos(msr) {
+        bitmap[wr_off + byte_idx] &= !bit_mask;
+    }
+}
+
+fn clear_vmx_msr_intercept(bitmap: &mut [u8], msr: u32) {
+    clear_vmx_msr_read_intercept(bitmap, msr);
+    clear_vmx_msr_write_intercept(bitmap, msr);
 }
 
 pub struct VmxSharedTables {
-    _msr_bitmap: ContigPages,
-    pub msr_bitmap_phys: u64,
+    _msr_bitmap_base: ContigPages,
+    pub msr_bitmap_base_phys: u64,
+    _msr_bitmap_x2apic: Option<ContigPages>,
+    pub msr_bitmap_x2apic_phys: u64,
     ctls: VmxControlConfig,
 }
 
 impl VmxSharedTables {
     pub fn new() -> HvResult<Self> {
         let ctls = probe_vmx_controls().ok_or(HvError::Unsupported)?;
-        let msr_bitmap = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
-        let msr_bitmap_phys = msr_bitmap.phys();
+        let msr_bitmap_base = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
+        let msr_bitmap_base_phys = msr_bitmap_base.phys();
 
-        let bm_slice =
-            unsafe { core::slice::from_raw_parts_mut(msr_bitmap.virt(), msr_bitmap.byte_len()) };
+        let bm_slice = unsafe {
+            core::slice::from_raw_parts_mut(msr_bitmap_base.virt(), msr_bitmap_base.byte_len())
+        };
         bm_slice.fill(0xff);
         for msr in [
             MSR_SYSENTER_CS,
@@ -296,11 +349,45 @@ impl VmxSharedTables {
             clear_vmx_msr_intercept(bm_slice, msr);
         }
 
+        let (msr_bitmap_x2apic, msr_bitmap_x2apic_phys) = if ctls.apicv_supported {
+            let x2_bm = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
+            let x2_phys = x2_bm.phys();
+            let x2_slice =
+                unsafe { core::slice::from_raw_parts_mut(x2_bm.virt(), x2_bm.byte_len()) };
+            x2_slice.copy_from_slice(bm_slice);
+
+            for msr in [0x802u32, 0x803, 0x808, 0x80a, 0x80d, 0x80f] {
+                clear_vmx_msr_read_intercept(x2_slice, msr);
+            }
+            for msr in 0x810u32..=0x828 {
+                clear_vmx_msr_read_intercept(x2_slice, msr);
+            }
+            clear_vmx_msr_read_intercept(x2_slice, 0x830);
+            for msr in 0x832u32..=0x838 {
+                clear_vmx_msr_read_intercept(x2_slice, msr);
+            }
+            clear_vmx_msr_read_intercept(x2_slice, 0x83e);
+
+            for msr in [0x808u32, 0x80b, 0x83f] {
+                clear_vmx_msr_write_intercept(x2_slice, msr);
+            }
+            (Some(x2_bm), x2_phys)
+        } else {
+            (None, 0)
+        };
+
         Ok(Self {
-            _msr_bitmap: msr_bitmap,
-            msr_bitmap_phys,
+            _msr_bitmap_base: msr_bitmap_base,
+            msr_bitmap_base_phys,
+            _msr_bitmap_x2apic: msr_bitmap_x2apic,
+            msr_bitmap_x2apic_phys,
             ctls,
         })
+    }
+
+    #[inline]
+    pub fn uses_vapic(&self) -> bool {
+        self.ctls.apicv_supported && self.msr_bitmap_x2apic_phys != 0
     }
 }
 
@@ -371,6 +458,10 @@ pub struct VmxVcpu {
     fpu_page: ContigPages,
     state: AirlockVmxState,
     vmcs_initialized: u8,
+    apicv_enabled: bool,
+    x2apic_virt_active: bool,
+    msr_bitmap_base_pa: u64,
+    msr_bitmap_x2apic_pa: u64,
     guest_xcr0: u64,
     host_xcr0_allow: u64,
     guest_tsc_adjust: u64,
@@ -388,7 +479,7 @@ impl Drop for VmxVcpu {
 }
 
 impl VmxVcpu {
-    pub fn new(shared: &VmxSharedTables, eptp: u64) -> HvResult<Self> {
+    pub fn new(shared: &VmxSharedTables, eptp: u64, vapic_pa: u64) -> HvResult<Self> {
         let vmcs_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let vmcs_slot = VmxVmcsSlot::alloc(vmcs_page.phys(), vmcs_page.virt() as *mut c_void)
@@ -405,16 +496,19 @@ impl VmxVcpu {
             0
         };
         let vcpu_uid = NEXT_VMX_VCPU_UID.fetch_add(1, Ordering::Relaxed);
+        let apicv_enabled = shared.uses_vapic() && vapic_pa != 0;
 
         let mut st = AirlockVmxState::default();
-        st.msr_bitmap_pa = shared.msr_bitmap_phys;
+        st.msr_bitmap_pa = shared.msr_bitmap_base_phys;
         st.vcpu_uid = vcpu_uid;
         st.pin_ctls = shared.ctls.pin_ctls;
         st.proc_ctls = shared.ctls.proc_ctls;
-        st.proc2_ctls = proc2_ctls;
+        st.proc2_ctls = proc2_ctls & !SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE;
         st.exit_ctls = shared.ctls.exit_ctls;
         st.entry_ctls_base = shared.ctls.entry_ctls_base;
         st.vpid = vpid;
+        st.vapic_page_pa = if apicv_enabled { vapic_pa } else { 0 };
+        st.apicv_enabled = u8::from(apicv_enabled);
 
         let mut vcpu = Self {
             vmcs_slot,
@@ -422,6 +516,10 @@ impl VmxVcpu {
             fpu_page,
             state: st,
             vmcs_initialized: 0,
+            apicv_enabled,
+            x2apic_virt_active: false,
+            msr_bitmap_base_pa: shared.msr_bitmap_base_phys,
+            msr_bitmap_x2apic_pa: shared.msr_bitmap_x2apic_phys,
             guest_xcr0: 1,
             host_xcr0_allow: host_xcr0_allow_mask(),
             guest_tsc_adjust: 0,
@@ -444,19 +542,21 @@ impl VmxVcpu {
         self.reset_fpu_area();
         self.guest_xcr0 = 1;
         self.last_tlb_gen = 0;
+        self.x2apic_virt_active = false;
 
-        let keep_msr_bm = self.state.msr_bitmap_pa;
         let keep_vcpu_uid = self.state.vcpu_uid;
         let keep_pin = self.state.pin_ctls;
         let keep_proc = self.state.proc_ctls;
-        let keep_proc2 = self.state.proc2_ctls;
+        let keep_proc2 = self.state.proc2_ctls & !SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE;
         let keep_exit = self.state.exit_ctls;
         let keep_entry = self.state.entry_ctls_base;
         let keep_vpid = self.state.vpid;
         let keep_tsc_off = self.state.tsc_offset;
+        let keep_vapic_pa = self.state.vapic_page_pa;
+        let keep_apicv_enabled = self.state.apicv_enabled;
 
         self.state = AirlockVmxState::default();
-        self.state.msr_bitmap_pa = keep_msr_bm;
+        self.state.msr_bitmap_pa = self.msr_bitmap_base_pa;
         self.state.vcpu_uid = keep_vcpu_uid;
         self.state.pin_ctls = keep_pin;
         self.state.proc_ctls = keep_proc;
@@ -465,6 +565,8 @@ impl VmxVcpu {
         self.state.entry_ctls_base = keep_entry;
         self.state.vpid = keep_vpid;
         self.state.tsc_offset = keep_tsc_off;
+        self.state.vapic_page_pa = keep_vapic_pa;
+        self.state.apicv_enabled = keep_apicv_enabled;
         self.state.eptp = eptp;
         self.state.flush_ept = 1;
 
@@ -1065,7 +1167,34 @@ impl VmxVcpu {
         // Activity state 0 = Active (runnable)
         self.state.activity_state = 0;
 
-        if (self.state.entry_intr_info & INTR_INFO_VALID) == 0 {
+        if self.apicv_enabled {
+            let want_x2apic_virt = (lapic.apic_base() & (APIC_BASE_EN | APIC_BASE_EXTD))
+                == (APIC_BASE_EN | APIC_BASE_EXTD);
+            if want_x2apic_virt != self.x2apic_virt_active {
+                self.x2apic_virt_active = want_x2apic_virt;
+                if want_x2apic_virt {
+                    self.state.proc2_ctls |= SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE;
+                    self.state.msr_bitmap_pa = self.msr_bitmap_x2apic_pa;
+                } else {
+                    self.state.proc2_ctls &= !SECONDARY_EXEC_VIRTUALIZE_X2APIC_MODE;
+                    self.state.msr_bitmap_pa = self.msr_bitmap_base_pa;
+                }
+                self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_APICV_MODE;
+            }
+
+            lapic.poll_timer();
+            // Drain staged `self.irr` bits into `vapic_page[VIRR]` exclusively in VMX root mode
+            // so remote CPUs/IRQs never race with non-locked hardware VID/SELF_IPI RMW updates.
+            let synced_rvi = lapic.sync_irr_to_vapic();
+            let rvi = if lapic.is_apic_enabled() {
+                synced_rvi
+            } else {
+                0
+            };
+            let svi = lapic.highest_vapic_isr();
+            self.state.guest_intr_status = ((svi as u16) << 8) | (rvi as u16);
+            self.state.irq_window_exit = 0;
+        } else if (self.state.entry_intr_info & INTR_INFO_VALID) == 0 {
             let in_shadow = (self.state.interruptibility_state & 0x3) != 0;
             let guest_if = (self.state.rflags & (1 << 9)) != 0 && !in_shadow;
             let (inject_vec, need_window) = lapic.pop_injectable_interrupt(guest_if);
@@ -1139,6 +1268,9 @@ impl VmxVcpu {
                 self.state.irq_window_exit = 0;
                 Ok(FastExit::EmulateHandled)
             }
+            EXIT_REASON_TPR_BELOW_THRESHOLD
+            | EXIT_REASON_EOI_INDUCED
+            | EXIT_REASON_APIC_WRITE => Ok(FastExit::EmulateHandled),
             EXIT_REASON_CPUID => {
                 let func = self.state.gprs[GPR_RAX] as u32;
                 let index = self.state.gprs[GPR_RCX] as u32;

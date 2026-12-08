@@ -47,12 +47,16 @@ pub struct VcpuSlot {
 impl VcpuSlot {
     #[inline(never)]
     pub fn new(vcpu_id: u32, shared: &ArchSharedTables, npt_root_pa: u64) -> HvResult<Self> {
-        let arch = KernelSpinLock::new(LockClass::VcpuArch, ArchVcpu::new(shared, npt_root_pa)?)
-            .map_err(|_| HvError::NoMemory)?;
+        let lapic = VcpuLapic::new_with_vapic(vcpu_id, shared.uses_vapic())?;
+        let arch = KernelSpinLock::new(
+            LockClass::VcpuArch,
+            ArchVcpu::new(shared, npt_root_pa, lapic.vapic_pa())?,
+        )
+        .map_err(|_| HvError::NoMemory)?;
         Ok(Self {
             vcpu_id,
             arch,
-            lapic: VcpuLapic::new(vcpu_id)?,
+            lapic,
         })
     }
 

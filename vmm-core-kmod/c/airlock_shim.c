@@ -182,6 +182,7 @@ struct airlock_vmx_vmcs_slot {
     u64 cached_host_rsp;
     u32 written_proc_ctls;
     u32 written_activity_state;
+    u32 written_guest_intr_status;
     bool initialized;
     bool launched;
 };
@@ -1602,6 +1603,7 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
 #define AIRLOCK_VMCS_GUEST_GS_SEL           0x080aUL
 #define AIRLOCK_VMCS_GUEST_LDTR_SEL         0x080cUL
 #define AIRLOCK_VMCS_GUEST_TR_SEL           0x080eUL
+#define AIRLOCK_VMCS_GUEST_INTR_STATUS      0x0810UL
 
 #define AIRLOCK_VMCS_HOST_ES_SEL            0x0c00UL
 #define AIRLOCK_VMCS_HOST_CS_SEL            0x0c02UL
@@ -1613,7 +1615,12 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
 
 #define AIRLOCK_VMCS_MSR_BITMAP             0x2004UL
 #define AIRLOCK_VMCS_TSC_OFFSET             0x2010UL
+#define AIRLOCK_VMCS_VIRTUAL_APIC_PAGE      0x2012UL
 #define AIRLOCK_VMCS_EPT_POINTER            0x201aUL
+#define AIRLOCK_VMCS_EOI_EXIT_BITMAP0       0x201cUL
+#define AIRLOCK_VMCS_EOI_EXIT_BITMAP1       0x201eUL
+#define AIRLOCK_VMCS_EOI_EXIT_BITMAP2       0x2020UL
+#define AIRLOCK_VMCS_EOI_EXIT_BITMAP3       0x2022UL
 #define AIRLOCK_VMCS_GUEST_PHYS_ADDR        0x2400UL
 #define AIRLOCK_VMCS_LINK_POINTER           0x2800UL
 #define AIRLOCK_VMCS_GUEST_IA32_PAT         0x2804UL
@@ -1635,6 +1642,7 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
 #define AIRLOCK_VMCS_ENTRY_INTR_INFO        0x4016UL
 #define AIRLOCK_VMCS_ENTRY_EXC_ERR          0x4018UL
 #define AIRLOCK_VMCS_ENTRY_INSN_LEN         0x401aUL
+#define AIRLOCK_VMCS_TPR_THRESHOLD          0x401cUL
 #define AIRLOCK_VMCS_SECONDARY_CTLS         0x401eUL
 
 #define AIRLOCK_VMCS_VM_INSN_ERR            0x4400UL
@@ -1862,6 +1870,7 @@ static void airlock_vmx_clear_slot_local(struct airlock_vmx_vmcs_slot *slot)
     slot->cached_host_rsp = 0;
     slot->written_proc_ctls = U32_MAX;
     slot->written_activity_state = U32_MAX;
+    slot->written_guest_intr_status = U32_MAX;
     WRITE_ONCE(slot->cpu, -1);
 }
 
@@ -2004,6 +2013,7 @@ struct airlock_vmx_vmcs_slot *airlock_kapi_vmx_vmcs_alloc(u64 vmcs_pa, void *vmc
     slot->host_state_cpu = -1;
     slot->written_proc_ctls = U32_MAX;
     slot->written_activity_state = U32_MAX;
+    slot->written_guest_intr_status = U32_MAX;
     return slot;
 }
 
@@ -2487,12 +2497,24 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
         AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_GUEST_PENDING_DBG, 0);
         if (st->proc2_ctls & AIRLOCK_SECONDARY_ENABLE_VPID)
             AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_VPID, st->vpid);
+        if (st->apicv_enabled) {
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_VIRTUAL_APIC_PAGE, st->vapic_page_pa);
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_TPR_THRESHOLD, 0);
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_EOI_EXIT_BITMAP0, 0);
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_EOI_EXIT_BITMAP1, 0);
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_EOI_EXIT_BITMAP2, 0);
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_EOI_EXIT_BITMAP3, 0);
+        }
     }
 
     rc = airlock_vmx_write_host_state(slot, cpu, gdt_ptr, idt_ptr);
     if (unlikely(rc != 0))
         return rc;
 
+    if ((dirty & AIRLOCK_VMX_DIRTY_APICV_MODE) && !(dirty & AIRLOCK_VMX_DIRTY_INIT)) {
+        AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_SECONDARY_CTLS, st->proc2_ctls);
+        AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_MSR_BITMAP, st->msr_bitmap_pa);
+    }
     if (dirty & AIRLOCK_VMX_DIRTY_EPTP)
         AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_EPT_POINTER, st->eptp);
     if (dirty & AIRLOCK_VMX_DIRTY_TSC_OFFSET)
@@ -2594,6 +2616,14 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
         AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_ENTRY_INSN_LEN, st->entry_insn_len);
     }
     st->entry_intr_info = 0;
+
+    if (st->apicv_enabled &&
+        (!slot || (dirty & AIRLOCK_VMX_DIRTY_INIT) ||
+         (u32)st->guest_intr_status != slot->written_guest_intr_status)) {
+        AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_GUEST_INTR_STATUS, st->guest_intr_status);
+        if (slot)
+            slot->written_guest_intr_status = st->guest_intr_status;
+    }
 
     {
         u64 *vpid_owner = &this_cpu_ptr(&airlock_vmx_vpid_owners)
@@ -2774,6 +2804,11 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
         st->cr3 = airlock_vmread(AIRLOCK_VMCS_GUEST_CR3);
         st->cr4 = (hw_cr4 & ~cr4_gh_mask) | (st->cr4 & cr4_gh_mask);
         st->cs.ar = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_CS_AR);
+        if (st->apicv_enabled) {
+            st->guest_intr_status = (u16)airlock_vmread(AIRLOCK_VMCS_GUEST_INTR_STATUS);
+            if (slot)
+                slot->written_guest_intr_status = st->guest_intr_status;
+        }
 
         if (basic_reason == AIRLOCK_EXIT_REASON_EXCEPTION_NMI) {
             st->exit_intr_info = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INTR_INFO);
