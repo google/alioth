@@ -289,10 +289,6 @@ impl VmxSharedTables {
             MSR_SYSENTER_CS,
             MSR_SYSENTER_ESP,
             MSR_SYSENTER_EIP,
-            MSR_STAR,
-            MSR_LSTAR,
-            MSR_CSTAR,
-            MSR_SFMASK,
             MSR_FS_BASE,
             MSR_GS_BASE,
             MSR_KERNEL_GS_BASE,
@@ -544,6 +540,12 @@ impl VmxVcpu {
             self.state.efer &= !EFER_LMA;
         }
         self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_CRS | AIRLOCK_VMX_DIRTY_MSRS;
+    }
+
+    #[inline]
+    fn is_canonical_addr(cr4: u64, addr: u64) -> bool {
+        let shift = if (cr4 & (1 << 12)) != 0 { 7 } else { 16 };
+        (((addr as i64) << shift) >> shift) as u64 == addr
     }
 
     #[inline]
@@ -1204,6 +1206,22 @@ impl VmxVcpu {
                         self.complete_rdmsr(self.state.tsc_aux, insn_len);
                         Ok(FastExit::EmulateHandled)
                     }
+                    MSR_STAR => {
+                        self.complete_rdmsr(self.state.star, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_LSTAR => {
+                        self.complete_rdmsr(self.state.lstar, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_CSTAR => {
+                        self.complete_rdmsr(self.state.cstar, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_SFMASK => {
+                        self.complete_rdmsr(self.state.sfmask, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
                     MSR_IA32_TSC => {
                         let tsc = rdtsc_now().wrapping_add(self.state.tsc_offset);
                         self.complete_rdmsr(tsc, insn_len);
@@ -1238,6 +1256,34 @@ impl VmxVcpu {
                         self.state.tsc_aux = val;
                         self.advance_rip(insn_len);
                         Ok(FastExit::ReloadGuestFpu)
+                    }
+                    MSR_STAR => {
+                        self.state.star = val;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_LSTAR => {
+                        if !Self::is_canonical_addr(self.state.cr4, val) {
+                            self.inject_gp0();
+                        } else {
+                            self.state.lstar = val;
+                            self.advance_rip(insn_len);
+                        }
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_CSTAR => {
+                        if !Self::is_canonical_addr(self.state.cr4, val) {
+                            self.inject_gp0();
+                        } else {
+                            self.state.cstar = val;
+                            self.advance_rip(insn_len);
+                        }
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_SFMASK => {
+                        self.state.sfmask = val;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
                     }
                     MSR_IA32_TSC => {
                         let new_off = val.wrapping_sub(rdtsc_now());

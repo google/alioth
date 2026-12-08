@@ -209,84 +209,170 @@ static const struct x86_virt_owner_ops airlock_virt_owner = {
 };
 
 #ifdef CONFIG_USER_RETURN_NOTIFIER
-struct airlock_tsc_aux_cpu {
-    struct user_return_notifier urn;
+enum airlock_uret_idx {
+    AIRLOCK_URET_TSC_AUX = 0,
+    AIRLOCK_URET_STAR,
+    AIRLOCK_URET_LSTAR,
+    AIRLOCK_URET_CSTAR,
+    AIRLOCK_URET_SYSCALL_MASK,
+    AIRLOCK_URET_NR,
+};
+
+static const u32 airlock_uret_msrs[AIRLOCK_URET_NR] = {
+    [AIRLOCK_URET_TSC_AUX]      = MSR_TSC_AUX,
+    [AIRLOCK_URET_STAR]         = MSR_STAR,
+    [AIRLOCK_URET_LSTAR]        = MSR_LSTAR,
+    [AIRLOCK_URET_CSTAR]        = MSR_CSTAR,
+    [AIRLOCK_URET_SYSCALL_MASK] = MSR_SYSCALL_MASK,
+};
+
+struct airlock_uret_slot {
     u64 host_val;
     u64 curr_val;
     bool host_valid;
+};
+
+struct airlock_uret_cpu {
+    struct user_return_notifier urn;
+    struct airlock_uret_slot slots[AIRLOCK_URET_NR];
+    u8 dirty_mask;
     bool registered;
 };
 
-static DEFINE_PER_CPU(struct airlock_tsc_aux_cpu, airlock_tsc_aux_state);
+static DEFINE_PER_CPU(struct airlock_uret_cpu, airlock_uret_state);
 
 static void airlock_on_user_return(struct user_return_notifier *urn)
 {
-    struct airlock_tsc_aux_cpu *st =
-        container_of(urn, struct airlock_tsc_aux_cpu, urn);
+    struct airlock_uret_cpu *st =
+        container_of(urn, struct airlock_uret_cpu, urn);
     unsigned long flags;
+    u8 dirty;
+    int i;
 
     local_irq_save(flags);
     if (st->registered) {
         st->registered = false;
         user_return_notifier_unregister(&st->urn);
     }
-    if (st->host_valid && st->curr_val != st->host_val) {
-        wrmsrq_safe(MSR_TSC_AUX, st->host_val);
-        st->curr_val = st->host_val;
+    dirty = st->dirty_mask;
+    st->dirty_mask = 0;
+    for (i = 0; i < AIRLOCK_URET_NR; i++) {
+        if ((dirty & (u8)(1U << i)) && st->slots[i].host_valid &&
+            st->slots[i].curr_val != st->slots[i].host_val) {
+            wrmsrq_safe(airlock_uret_msrs[i], st->slots[i].host_val);
+            st->slots[i].curr_val = st->slots[i].host_val;
+        }
+    }
+    local_irq_restore(flags);
+}
+
+static inline void airlock_uret_set_guest_irqoff(enum airlock_uret_idx idx, u64 guest_val)
+{
+    struct airlock_uret_cpu *st = this_cpu_ptr(&airlock_uret_state);
+    struct airlock_uret_slot *slot = &st->slots[idx];
+    unsigned long flags;
+
+    local_irq_save(flags);
+    if (!slot->host_valid) {
+        rdmsrq(airlock_uret_msrs[idx], slot->host_val);
+        slot->curr_val = slot->host_val;
+        slot->host_valid = true;
+    }
+    if (slot->curr_val != guest_val) {
+        wrmsrq(airlock_uret_msrs[idx], guest_val);
+        slot->curr_val = guest_val;
+    }
+    if (slot->curr_val != slot->host_val)
+        st->dirty_mask |= (u8)(1U << idx);
+    else
+        st->dirty_mask &= (u8)~(1U << idx);
+
+    if (st->dirty_mask && !st->registered) {
+        st->urn.on_user_return = airlock_on_user_return;
+        user_return_notifier_register(&st->urn);
+        st->registered = true;
+    } else if (!st->dirty_mask && st->registered) {
+        st->registered = false;
+        user_return_notifier_unregister(&st->urn);
     }
     local_irq_restore(flags);
 }
 
 static inline void airlock_tsc_aux_set_guest_irqoff(u64 guest_tsc_aux)
 {
-    struct airlock_tsc_aux_cpu *st = this_cpu_ptr(&airlock_tsc_aux_state);
-    unsigned long flags;
-
-    local_irq_save(flags);
-    if (!st->host_valid) {
-        rdmsrq(MSR_TSC_AUX, st->host_val);
-        st->curr_val = st->host_val;
-        st->host_valid = true;
-    }
-    if (st->curr_val != guest_tsc_aux) {
-        wrmsrq(MSR_TSC_AUX, guest_tsc_aux);
-        st->curr_val = guest_tsc_aux;
-    }
-    if (st->curr_val != st->host_val && !st->registered) {
-        st->urn.on_user_return = airlock_on_user_return;
-        user_return_notifier_register(&st->urn);
-        st->registered = true;
-    } else if (st->curr_val == st->host_val && st->registered) {
-        st->registered = false;
-        user_return_notifier_unregister(&st->urn);
-    }
-    local_irq_restore(flags);
+    airlock_uret_set_guest_irqoff(AIRLOCK_URET_TSC_AUX, guest_tsc_aux);
 }
 
-static void airlock_tsc_aux_drop_this_cpu(void)
+static void airlock_uret_drop_this_cpu(void)
 {
-    struct airlock_tsc_aux_cpu *st = this_cpu_ptr(&airlock_tsc_aux_state);
+    struct airlock_uret_cpu *st = this_cpu_ptr(&airlock_uret_state);
     unsigned long flags;
+    u8 dirty;
+    int i;
 
     local_irq_save(flags);
     if (st->registered) {
         st->registered = false;
         user_return_notifier_unregister(&st->urn);
     }
-    if (st->host_valid && st->curr_val != st->host_val)
-        wrmsrq_safe(MSR_TSC_AUX, st->host_val);
-    st->host_valid = false;
-    st->curr_val = 0;
+    dirty = st->dirty_mask;
+    st->dirty_mask = 0;
+    for (i = 0; i < AIRLOCK_URET_NR; i++) {
+        if ((dirty & (u8)(1U << i)) && st->slots[i].host_valid &&
+            st->slots[i].curr_val != st->slots[i].host_val)
+            wrmsrq_safe(airlock_uret_msrs[i], st->slots[i].host_val);
+        st->slots[i].host_valid = false;
+        st->slots[i].curr_val = 0;
+    }
     local_irq_restore(flags);
 }
 
-static void airlock_tsc_aux_drop_ipi(void *unused)
+static void airlock_uret_drop_ipi(void *unused)
 {
     (void)unused;
-    airlock_tsc_aux_drop_this_cpu();
+    airlock_uret_drop_this_cpu();
 }
 #endif /* CONFIG_USER_RETURN_NOTIFIER */
+
+struct airlock_vmx_hoist_cpu {
+    bool active;
+    bool dt_dirty;
+    u64 host_kgs;
+    u64 *guest_kgs_ptr;
+    struct desc_ptr host_gdt;
+    struct desc_ptr host_idt;
+};
+
+static DEFINE_PER_CPU(struct airlock_vmx_hoist_cpu, airlock_vmx_hoist_state);
+
+static void airlock_vmx_hoist_flush_this_cpu(void)
+{
+    struct airlock_vmx_hoist_cpu *h = this_cpu_ptr(&airlock_vmx_hoist_state);
+    unsigned long flags;
+
+    if (likely(!READ_ONCE(h->active)))
+        return;
+
+    local_irq_save(flags);
+    if (h->active) {
+        if (h->guest_kgs_ptr)
+            rdmsrq(MSR_KERNEL_GS_BASE, *h->guest_kgs_ptr);
+        wrmsrq(MSR_KERNEL_GS_BASE, h->host_kgs);
+        if (h->dt_dirty) {
+            native_load_gdt(&h->host_gdt);
+            native_load_idt(&h->host_idt);
+            invalidate_tss_limit();
+        }
+        h->active = false;
+        h->dt_dirty = false;
+        h->guest_kgs_ptr = NULL;
+    }
+    local_irq_restore(flags);
+}
 #else /* !X86_VIRT_ARBITER_API */
+static inline void airlock_vmx_hoist_flush_this_cpu(void)
+{
+}
 static DEFINE_PER_CPU(struct page *, airlock_hsave_page);
 static DEFINE_PER_CPU(struct page *, airlock_vmxon_page);
 static DEFINE_PER_CPU(u64, airlock_hsave_pa);
@@ -1258,6 +1344,9 @@ void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
     u32 xmask = (u32)(host_xcr0 & airlock_guest_xsave_mask);
 
+    /* Flush hoisted VMX MSR_KERNEL_GS_BASE / GDT / IDT before leaving softirq-disabled session. */
+    airlock_vmx_hoist_flush_this_cpu();
+
 #if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_USER_RETURN_NOTIFIER)
     /*
      * Host MSR_TSC_AUX is restored lazily via user_return_notifier (or eagerly
@@ -1745,8 +1834,9 @@ static __always_inline u64 airlock_vmread(unsigned long field)
 #ifdef X86_VIRT_ARBITER_API
 static void airlock_release_virt_cpu(void)
 {
+    airlock_vmx_hoist_flush_this_cpu();
 #ifdef CONFIG_USER_RETURN_NOTIFIER
-    airlock_tsc_aux_drop_this_cpu();
+    airlock_uret_drop_this_cpu();
 #endif
     this_cpu_write(airlock_current_vmcs_pa, ~0ULL);
     this_cpu_write(airlock_bp_spec_reduce_set, false);
@@ -1792,8 +1882,9 @@ static void airlock_vmx_clear_local_loaded_vmcss(void)
 static void airlock_virt_release_this_cpu(void *unused)
 {
     (void)unused;
+    airlock_vmx_hoist_flush_this_cpu();
 #ifdef CONFIG_USER_RETURN_NOTIFIER
-    airlock_tsc_aux_drop_this_cpu();
+    airlock_uret_drop_this_cpu();
 #endif
     this_cpu_write(airlock_host_vmsave_cache.task, NULL);
     if (airlock_virt_feat == X86_FEATURE_VMX)
@@ -1813,6 +1904,7 @@ static void airlock_emergency_disable_virt_cpu(void)
     struct airlock_vmx_vmcs_slot *slot;
 
     WRITE_ONCE(airlock_rebooting, true);
+    airlock_vmx_hoist_flush_this_cpu();
     if (airlock_virt_feat == X86_FEATURE_VMX) {
         this_cpu_write(airlock_current_vmcs_pa, ~0ULL);
         list_for_each_entry(slot, this_cpu_ptr(&airlock_loaded_vmcss), cpu_list)
@@ -1987,6 +2079,12 @@ void airlock_kapi_vmx_sync_guest_state(struct airlock_vmx_state *st,
 #ifdef X86_VIRT_ARBITER_API
     if (in_interrupt()) {
         local_irq_save(flags);
+        {
+            struct airlock_vmx_hoist_cpu *h = this_cpu_ptr(&airlock_vmx_hoist_state);
+
+            if (h->active && h->guest_kgs_ptr == &st->kernel_gs_base)
+                rdmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+        }
         need = st->vmcs_stale_mask & mask;
         if (need && !READ_ONCE(virt_rebooting) && !READ_ONCE(airlock_rebooting) &&
             this_cpu_read(airlock_virt_cpu_ref) &&
@@ -2345,7 +2443,15 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
                                        u64 cr4_f0, u64 cr4_f1, u64 cr4_gh_mask,
                                        u32 *out_basic_reason)
 {
-    struct desc_ptr host_gdt, host_idt;
+    struct desc_ptr local_gdt, local_idt;
+    const struct desc_ptr *gdt_ptr, *idt_ptr;
+#ifdef X86_VIRT_ARBITER_API
+    bool use_hoist = (slot != NULL && in_interrupt());
+    struct airlock_vmx_hoist_cpu *h =
+        use_hoist ? this_cpu_ptr(&airlock_vmx_hoist_state) : NULL;
+#else
+    const bool use_hoist = false;
+#endif
     u64 host_star = 0, host_lstar = 0, host_cstar = 0, host_sfmask = 0;
     u64 host_kgs = 0;
     u64 local_host_rsp = 0;
@@ -2353,8 +2459,15 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
     unsigned long host_debugctl;
     int rc, enter_rc;
 
-    native_store_gdt(&host_gdt);
-    store_idt(&host_idt);
+    if (use_hoist && h->active) {
+        gdt_ptr = &h->host_gdt;
+        idt_ptr = &h->host_idt;
+    } else {
+        native_store_gdt(&local_gdt);
+        store_idt(&local_idt);
+        gdt_ptr = &local_gdt;
+        idt_ptr = &local_idt;
+    }
 
     if (dirty & AIRLOCK_VMX_DIRTY_INIT) {
         AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_LINK_POINTER, ~0ULL);
@@ -2376,7 +2489,7 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
             AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_VPID, st->vpid);
     }
 
-    rc = airlock_vmx_write_host_state(slot, cpu, &host_gdt, &host_idt);
+    rc = airlock_vmx_write_host_state(slot, cpu, gdt_ptr, idt_ptr);
     if (unlikely(rc != 0))
         return rc;
 
@@ -2519,16 +2632,51 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
     if (unlikely(host_debugctl))
         update_debugctlmsr(0);
 
-    rdmsrq(MSR_STAR, host_star);
-    rdmsrq(MSR_LSTAR, host_lstar);
-    rdmsrq(MSR_CSTAR, host_cstar);
-    rdmsrq(MSR_SYSCALL_MASK, host_sfmask);
-    rdmsrq(MSR_KERNEL_GS_BASE, host_kgs);
-    wrmsrq(MSR_STAR, st->star);
-    wrmsrq(MSR_LSTAR, st->lstar);
-    wrmsrq(MSR_CSTAR, st->cstar);
-    wrmsrq(MSR_SYSCALL_MASK, st->sfmask);
-    wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+#ifdef X86_VIRT_ARBITER_API
+    if (use_hoist) {
+#ifdef CONFIG_USER_RETURN_NOTIFIER
+        airlock_uret_set_guest_irqoff(AIRLOCK_URET_STAR, st->star);
+        airlock_uret_set_guest_irqoff(AIRLOCK_URET_LSTAR, st->lstar);
+        airlock_uret_set_guest_irqoff(AIRLOCK_URET_CSTAR, st->cstar);
+        airlock_uret_set_guest_irqoff(AIRLOCK_URET_SYSCALL_MASK, st->sfmask);
+#else
+        rdmsrq(MSR_STAR, host_star);
+        rdmsrq(MSR_LSTAR, host_lstar);
+        rdmsrq(MSR_CSTAR, host_cstar);
+        rdmsrq(MSR_SYSCALL_MASK, host_sfmask);
+        wrmsrq(MSR_STAR, st->star);
+        wrmsrq(MSR_LSTAR, st->lstar);
+        wrmsrq(MSR_CSTAR, st->cstar);
+        wrmsrq(MSR_SYSCALL_MASK, st->sfmask);
+#endif
+        if (!h->active) {
+            rdmsrq(MSR_KERNEL_GS_BASE, h->host_kgs);
+            h->host_gdt = local_gdt;
+            h->host_idt = local_idt;
+            wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+            h->guest_kgs_ptr = &st->kernel_gs_base;
+            h->dt_dirty = false;
+            h->active = true;
+        } else if (unlikely(h->guest_kgs_ptr != &st->kernel_gs_base)) {
+            if (h->guest_kgs_ptr)
+                rdmsrq(MSR_KERNEL_GS_BASE, *h->guest_kgs_ptr);
+            wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+            h->guest_kgs_ptr = &st->kernel_gs_base;
+        }
+    } else
+#endif
+    {
+        rdmsrq(MSR_STAR, host_star);
+        rdmsrq(MSR_LSTAR, host_lstar);
+        rdmsrq(MSR_CSTAR, host_cstar);
+        rdmsrq(MSR_SYSCALL_MASK, host_sfmask);
+        rdmsrq(MSR_KERNEL_GS_BASE, host_kgs);
+        wrmsrq(MSR_STAR, st->star);
+        wrmsrq(MSR_LSTAR, st->lstar);
+        wrmsrq(MSR_CSTAR, st->cstar);
+        wrmsrq(MSR_SYSCALL_MASK, st->sfmask);
+        wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+    }
 
     enter_rc = airlock_vmx_vmenter(st->gprs, launched,
                                    slot ? &slot->cached_host_rsp : &local_host_rsp);
@@ -2536,28 +2684,40 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
     if (enter_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
         wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
 
-    native_load_gdt(&host_gdt);
-    native_load_idt(&host_idt);
 #ifdef X86_VIRT_ARBITER_API
-    invalidate_tss_limit();
-#else
-    this_cpu_write(__tss_limit_invalid, true);
+    if (use_hoist) {
+        if (likely(enter_rc == 0)) {
+            h->dt_dirty = true;
+        } else {
+            airlock_vmx_hoist_flush_this_cpu();
+        }
+#ifndef CONFIG_USER_RETURN_NOTIFIER
+        wrmsrq(MSR_STAR, host_star);
+        wrmsrq(MSR_LSTAR, host_lstar);
+        wrmsrq(MSR_CSTAR, host_cstar);
+        wrmsrq(MSR_SYSCALL_MASK, host_sfmask);
 #endif
+    } else
+#endif
+    {
+        native_load_gdt(&local_gdt);
+        native_load_idt(&local_idt);
+#ifdef X86_VIRT_ARBITER_API
+        invalidate_tss_limit();
+#else
+        this_cpu_write(__tss_limit_invalid, true);
+#endif
+        rdmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+        wrmsrq(MSR_STAR, host_star);
+        wrmsrq(MSR_LSTAR, host_lstar);
+        wrmsrq(MSR_CSTAR, host_cstar);
+        wrmsrq(MSR_SYSCALL_MASK, host_sfmask);
+        wrmsrq(MSR_KERNEL_GS_BASE, host_kgs);
+    }
 
     st->cr2 = read_cr2();
     if (st->cr2 != host_cr2)
         write_cr2(host_cr2);
-
-    rdmsrq(MSR_STAR, st->star);
-    rdmsrq(MSR_LSTAR, st->lstar);
-    rdmsrq(MSR_CSTAR, st->cstar);
-    rdmsrq(MSR_SYSCALL_MASK, st->sfmask);
-    rdmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
-    wrmsrq(MSR_STAR, host_star);
-    wrmsrq(MSR_LSTAR, host_lstar);
-    wrmsrq(MSR_CSTAR, host_cstar);
-    wrmsrq(MSR_SYSCALL_MASK, host_sfmask);
-    wrmsrq(MSR_KERNEL_GS_BASE, host_kgs);
 
     if (unlikely(host_debugctl))
         update_debugctlmsr(host_debugctl);
@@ -2581,6 +2741,8 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
     st->vmx_insn_err = 0;
     st->exit_reason = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_REASON);
     if (st->exit_reason & (1U << 31)) {
+        if (use_hoist)
+            airlock_vmx_hoist_flush_this_cpu();
         st->exit_qual = airlock_vmread(AIRLOCK_VMCS_EXIT_QUAL);
         pr_err("VMX VM-entry failure reason=0x%x qual=0x%llx rip=0x%llx cr0=0x%llx cr4=0x%llx efer=0x%llx cs_ar=0x%x ss_ar=0x%x tr_ar=0x%x\n",
                st->exit_reason, st->exit_qual, st->rip,
@@ -5648,7 +5810,7 @@ static void __exit airlock_mod_exit(void)
     x86_virt_unregister_owner(&airlock_virt_owner);
 #ifdef CONFIG_USER_RETURN_NOTIFIER
     cpus_read_lock();
-    on_each_cpu(airlock_tsc_aux_drop_ipi, NULL, 1);
+    on_each_cpu(airlock_uret_drop_ipi, NULL, 1);
     cpus_read_unlock();
 #endif
     airlock_abi_rust_exit();
