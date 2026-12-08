@@ -28,6 +28,94 @@ const NPT_NX: u64 = 1 << 63;
 
 const NPT_DIR_FLAGS: u64 = NPT_PRESENT | NPT_WRITABLE | NPT_USER | NPT_ACCESSED;
 
+// Intel EPT PTE / PDE encodings (Intel SDM Vol. 3, Section 29.3.2).
+// Note: bits 7:3 are RESERVED (must be 0) on non-leaf EPT directory entries.
+const EPT_READ: u64 = 1 << 0;
+const EPT_WRITE: u64 = 1 << 1;
+const EPT_EXEC: u64 = 1 << 2;
+const EPT_MEM_UC: u64 = 0 << 3;
+const EPT_MEM_WC: u64 = 1 << 3;
+const EPT_MEM_WB: u64 = 6 << 3;
+const EPT_IPAT: u64 = 1 << 6;
+const EPT_DIR_FLAGS: u64 = EPT_READ | EPT_WRITE | EPT_EXEC;
+const EPT_PRESENT_MASK: u64 = EPT_READ | EPT_WRITE | EPT_EXEC;
+
+const MSR_IA32_VMX_EPT_VPID_CAP: u32 = 0x0000_048c;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage2Format {
+    Npt,
+    Ept,
+}
+
+impl Stage2Format {
+    #[inline]
+    fn dir_flags(self) -> u64 {
+        match self {
+            Self::Npt => NPT_DIR_FLAGS,
+            Self::Ept => EPT_DIR_FLAGS,
+        }
+    }
+
+    #[inline]
+    fn is_present(self, entry: u64) -> bool {
+        match self {
+            Self::Npt => (entry & NPT_PRESENT) != 0,
+            Self::Ept => (entry & EPT_PRESENT_MASK) != 0,
+        }
+    }
+
+    #[inline]
+    fn is_writable(self, entry: u64) -> bool {
+        match self {
+            Self::Npt => (entry & NPT_WRITABLE) != 0,
+            Self::Ept => (entry & EPT_WRITE) != 0,
+        }
+    }
+
+    #[inline]
+    fn leaf_flags(self, flags: GpaMapFlags, is_ram: bool) -> u64 {
+        match self {
+            Self::Npt => {
+                let mut f = NPT_PRESENT | NPT_USER | NPT_ACCESSED | NPT_DIRTY;
+                if flags.contains(GpaMapFlags::WRITE) {
+                    f |= NPT_WRITABLE;
+                }
+                if !flags.contains(GpaMapFlags::EXEC) {
+                    f |= NPT_NX;
+                }
+                if !is_ram || flags.contains(GpaMapFlags::MEM_DEVICE) {
+                    f |= NPT_PCD | NPT_PWT | NPT_NX;
+                } else if flags.contains(GpaMapFlags::MEM_WC) {
+                    f |= NPT_PWT | NPT_NX;
+                }
+                f
+            }
+            Self::Ept => {
+                let mut f = EPT_READ;
+                if flags.contains(GpaMapFlags::WRITE) {
+                    f |= EPT_WRITE;
+                }
+                if is_ram
+                    && flags.contains(GpaMapFlags::EXEC)
+                    && !flags.contains(GpaMapFlags::MEM_DEVICE)
+                    && !flags.contains(GpaMapFlags::MEM_WC)
+                {
+                    f |= EPT_EXEC;
+                }
+                if !is_ram || flags.contains(GpaMapFlags::MEM_DEVICE) {
+                    f |= EPT_MEM_UC | EPT_IPAT;
+                } else if flags.contains(GpaMapFlags::MEM_WC) {
+                    f |= EPT_MEM_WC | EPT_IPAT;
+                } else {
+                    f |= EPT_MEM_WB;
+                }
+                f
+            }
+        }
+    }
+}
+
 #[inline]
 fn gpa_flags_to_iommu_prot(flags: GpaMapFlags) -> IommuProt {
     let mut p = IommuProt::CACHE;
@@ -101,6 +189,8 @@ struct Stage2Inner {
 }
 
 pub struct Stage2Mmu {
+    format: Stage2Format,
+    eptp_attrs: u64,
     shared_ram_pages: Vec<PinnedUserPage>,
     inner: SpinLock<Stage2Inner>,
     tlb_gen: AtomicU64,
@@ -108,13 +198,28 @@ pub struct Stage2Mmu {
 }
 
 impl Stage2Mmu {
-    pub fn new(shared_ram_pages: Vec<PinnedUserPage>, shm_ptr: u64) -> HvResult<Self> {
+    pub fn new(
+        shared_ram_pages: Vec<PinnedUserPage>,
+        shm_ptr: u64,
+        format: Stage2Format,
+    ) -> HvResult<Self> {
         let l4_phys = NptTable::alloc()?;
+        let eptp_attrs = match format {
+            Stage2Format::Npt => 0,
+            Stage2Format::Ept => {
+                let cap = crate::arch::rdmsr(MSR_IA32_VMX_EPT_VPID_CAP);
+                let mt = if (cap & (1 << 14)) != 0 { 6u64 } else { 0u64 };
+                let pwl_4 = 3u64 << 3;
+                mt | pwl_4
+            }
+        };
         let mut objs = Vec::with_capacity(MAX_MEM_OBJS);
         objs.resize_with(MAX_MEM_OBJS, || None);
         let mut slots = Vec::with_capacity(MAX_RAM_SLOTS);
         slots.resize_with(MAX_RAM_SLOTS, || None);
         Ok(Self {
+            format,
+            eptp_attrs,
             shared_ram_pages,
             inner: SpinLock::new(Stage2Inner {
                 l4_phys,
@@ -130,7 +235,11 @@ impl Stage2Mmu {
     }
 
     pub fn root_phys(&self) -> u64 {
-        self.inner.lock(line!()).l4_phys
+        let l4_phys = self.inner.lock(line!()).l4_phys;
+        match self.format {
+            Stage2Format::Npt => l4_phys,
+            Stage2Format::Ept => (l4_phys & ADDR_MASK) | self.eptp_attrs,
+        }
     }
 
     pub fn tlb_gen(&self) -> u64 {
@@ -505,19 +614,6 @@ impl Stage2Mmu {
             return Err(HvError::InvalidParam);
         }
 
-        let mut leaf_flags = NPT_PRESENT | NPT_USER | NPT_ACCESSED | NPT_DIRTY;
-        if flags.contains(GpaMapFlags::WRITE) {
-            leaf_flags |= NPT_WRITABLE;
-        }
-        if !flags.contains(GpaMapFlags::EXEC) {
-            leaf_flags |= NPT_NX;
-        }
-        if flags.contains(GpaMapFlags::MEM_DEVICE) {
-            leaf_flags |= NPT_PCD | NPT_PWT | NPT_NX;
-        } else if flags.contains(GpaMapFlags::MEM_WC) {
-            leaf_flags |= NPT_PWT | NPT_NX;
-        }
-
         let mut inner = self.inner.lock(line!());
         let (shm_off, is_ram) = {
             let Some(mem_obj) = inner.objs.get(obj as usize).and_then(Option::as_ref) else {
@@ -535,9 +631,8 @@ impl Stage2Mmu {
             };
             (export_shm, !is_mmio && !flags.contains(GpaMapFlags::MEM_DEVICE))
         };
-        if !is_ram {
-            leaf_flags |= NPT_PCD | NPT_PWT | NPT_NX;
-        }
+        let fmt = self.format;
+        let leaf_flags = fmt.leaf_flags(flags, is_ram);
 
         for existing in inner.slots.iter().flatten() {
             let ex_end = existing.gpa + existing.size;
@@ -558,11 +653,11 @@ impl Stage2Mmu {
         for i in 0..num_pages {
             let cur_gpa = gpa + ((i as u64) << 12);
             let Some(hpa) = self.obj_page_phys(&inner, obj, first_page_idx + i) else {
-                Self::unmap_npt_range(l4_phys, gpa, (i as u64) << 12);
+                Self::unmap_npt_range(fmt, l4_phys, gpa, (i as u64) << 12);
                 return Err(HvError::InvalidParam);
             };
-            if let Err(e) = Self::map_npt_4k(l4_phys, cur_gpa, hpa, leaf_flags) {
-                Self::unmap_npt_range(l4_phys, gpa, (i as u64) << 12);
+            if let Err(e) = Self::map_npt_4k(fmt, l4_phys, cur_gpa, hpa, leaf_flags) {
+                Self::unmap_npt_range(fmt, l4_phys, gpa, (i as u64) << 12);
                 return Err(e);
             }
         }
@@ -578,7 +673,7 @@ impl Stage2Mmu {
                         for mdom in mapped_doms {
                             let _ = iommu.unmap_dma(mdom, gpa, size);
                         }
-                        Self::unmap_npt_range(l4_phys, gpa, size);
+                        Self::unmap_npt_range(fmt, l4_phys, gpa, size);
                         return Err(e);
                     }
                     mapped_doms.push(dom);
@@ -633,7 +728,7 @@ impl Stage2Mmu {
                 }
             }
         }
-        Self::unmap_npt_range(inner.l4_phys, gpa, size);
+        Self::unmap_npt_range(self.format, inner.l4_phys, gpa, size);
         drop(inner);
 
         if mapping.in_shm_slots {
@@ -650,30 +745,31 @@ impl Stage2Mmu {
         Ok(())
     }
 
-    /// Translates `gpa` through Stage-2 NPT to a host physical address (`hpa`).
+    /// Translates `gpa` through Stage-2 (NPT or EPT) to a host physical address (`hpa`).
     pub fn gpa_to_hpa(&self, gpa: u64, require_write: bool) -> Option<u64> {
+        let fmt = self.format;
         let inner = self.inner.lock(line!());
         let l4 = unsafe { NptTable::from_phys(inner.l4_phys) };
         let e4 = l4.entries[((gpa >> 39) & 0x1ff) as usize];
-        if (e4 & NPT_PRESENT) == 0 {
+        if !fmt.is_present(e4) {
             return None;
         }
         let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
         let e3 = l3.entries[((gpa >> 30) & 0x1ff) as usize];
-        if (e3 & NPT_PRESENT) == 0 {
+        if !fmt.is_present(e3) {
             return None;
         }
         let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
         let e2 = l2.entries[((gpa >> 21) & 0x1ff) as usize];
-        if (e2 & NPT_PRESENT) == 0 {
+        if !fmt.is_present(e2) {
             return None;
         }
         let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
         let e1 = l1.entries[((gpa >> 12) & 0x1ff) as usize];
-        if (e1 & NPT_PRESENT) == 0 {
+        if !fmt.is_present(e1) {
             return None;
         }
-        if require_write && (e1 & NPT_WRITABLE) == 0 {
+        if require_write && !fmt.is_writable(e1) {
             return None;
         }
         Some((e1 & ADDR_MASK) | (gpa & (PAGE_SIZE_SMALL - 1)))
@@ -689,6 +785,7 @@ impl Stage2Mmu {
         if size == 0 || (gpa & 0xfff) != 0 || (size & 0xfff) != 0 {
             return Err(HvError::InvalidParam);
         }
+        let fmt = self.format;
         let end = gpa.checked_add(size).ok_or(HvError::InvalidParam)?;
         let inner = self.inner.lock(line!());
         let l4 = unsafe { NptTable::from_phys(inner.l4_phys) };
@@ -696,22 +793,22 @@ impl Stage2Mmu {
         let mut cur = gpa;
         while cur < end {
             let e4 = l4.entries[((cur >> 39) & 0x1ff) as usize];
-            if (e4 & NPT_PRESENT) == 0 {
+            if !fmt.is_present(e4) {
                 return Err(HvError::InvalidParam);
             }
             let l3 = unsafe { NptTable::from_phys(e4 & ADDR_MASK) };
             let e3 = l3.entries[((cur >> 30) & 0x1ff) as usize];
-            if (e3 & NPT_PRESENT) == 0 {
+            if !fmt.is_present(e3) {
                 return Err(HvError::InvalidParam);
             }
             let l2 = unsafe { NptTable::from_phys(e3 & ADDR_MASK) };
             let e2 = l2.entries[((cur >> 21) & 0x1ff) as usize];
-            if (e2 & NPT_PRESENT) == 0 {
+            if !fmt.is_present(e2) {
                 return Err(HvError::InvalidParam);
             }
             let l1 = unsafe { NptTable::from_phys(e2 & ADDR_MASK) };
             let e1 = l1.entries[((cur >> 12) & 0x1ff) as usize];
-            if (e1 & NPT_PRESENT) == 0 || (require_write && (e1 & NPT_WRITABLE) == 0) {
+            if !fmt.is_present(e1) || (require_write && !fmt.is_writable(e1)) {
                 return Err(HvError::InvalidParam);
             }
             let hpa = e1 & ADDR_MASK;
@@ -726,36 +823,43 @@ impl Stage2Mmu {
         Ok(out)
     }
 
-    fn map_npt_4k(l4_phys: u64, gpa: u64, hpa: u64, leaf_flags: u64) -> HvResult<()> {
+    fn map_npt_4k(
+        fmt: Stage2Format,
+        l4_phys: u64,
+        gpa: u64,
+        hpa: u64,
+        leaf_flags: u64,
+    ) -> HvResult<()> {
+        let dir_flags = fmt.dir_flags();
         let i4 = ((gpa >> 39) & 0x1ff) as usize;
         let i3 = ((gpa >> 30) & 0x1ff) as usize;
         let i2 = ((gpa >> 21) & 0x1ff) as usize;
         let i1 = ((gpa >> 12) & 0x1ff) as usize;
 
         let l4 = unsafe { NptTable::from_phys_mut(l4_phys) };
-        let l3_phys = if (l4.entries[i4] & NPT_PRESENT) != 0 {
+        let l3_phys = if fmt.is_present(l4.entries[i4]) {
             l4.entries[i4] & ADDR_MASK
         } else {
             let p = NptTable::alloc()?;
-            l4.entries[i4] = p | NPT_DIR_FLAGS;
+            l4.entries[i4] = p | dir_flags;
             p
         };
 
         let l3 = unsafe { NptTable::from_phys_mut(l3_phys) };
-        let l2_phys = if (l3.entries[i3] & NPT_PRESENT) != 0 {
+        let l2_phys = if fmt.is_present(l3.entries[i3]) {
             l3.entries[i3] & ADDR_MASK
         } else {
             let p = NptTable::alloc()?;
-            l3.entries[i3] = p | NPT_DIR_FLAGS;
+            l3.entries[i3] = p | dir_flags;
             p
         };
 
         let l2 = unsafe { NptTable::from_phys_mut(l2_phys) };
-        let l1_phys = if (l2.entries[i2] & NPT_PRESENT) != 0 {
+        let l1_phys = if fmt.is_present(l2.entries[i2]) {
             l2.entries[i2] & ADDR_MASK
         } else {
             let p = NptTable::alloc()?;
-            l2.entries[i2] = p | NPT_DIR_FLAGS;
+            l2.entries[i2] = p | dir_flags;
             p
         };
 
@@ -764,23 +868,23 @@ impl Stage2Mmu {
         Ok(())
     }
 
-    fn unmap_npt_range(l4_phys: u64, gpa: u64, size: u64) {
+    fn unmap_npt_range(fmt: Stage2Format, l4_phys: u64, gpa: u64, size: u64) {
         let num_pages = (size >> 12) as usize;
         let l4 = unsafe { NptTable::from_phys_mut(l4_phys) };
         for i in 0..num_pages {
             let cur = gpa + ((i as u64) << 12);
             let e4 = l4.entries[((cur >> 39) & 0x1ff) as usize];
-            if (e4 & NPT_PRESENT) == 0 {
+            if !fmt.is_present(e4) {
                 continue;
             }
             let l3 = unsafe { NptTable::from_phys_mut(e4 & ADDR_MASK) };
             let e3 = l3.entries[((cur >> 30) & 0x1ff) as usize];
-            if (e3 & NPT_PRESENT) == 0 {
+            if !fmt.is_present(e3) {
                 continue;
             }
             let l2 = unsafe { NptTable::from_phys_mut(e3 & ADDR_MASK) };
             let e2 = l2.entries[((cur >> 21) & 0x1ff) as usize];
-            if (e2 & NPT_PRESENT) == 0 {
+            if !fmt.is_present(e2) {
                 continue;
             }
             let l1 = unsafe { NptTable::from_phys_mut(e2 & ADDR_MASK) };
@@ -788,15 +892,15 @@ impl Stage2Mmu {
         }
     }
 
-    fn free_npt_tree(phys: u64, level: u8) {
+    fn free_npt_tree(fmt: Stage2Format, phys: u64, level: u8) {
         if phys == 0 {
             return;
         }
         if level > 1 {
             let table = unsafe { NptTable::from_phys(phys) };
             for &entry in &table.entries {
-                if (entry & NPT_PRESENT) != 0 {
-                    Self::free_npt_tree(entry & ADDR_MASK, level - 1);
+                if fmt.is_present(entry) {
+                    Self::free_npt_tree(fmt, entry & ADDR_MASK, level - 1);
                 }
             }
         }
@@ -821,6 +925,6 @@ impl Drop for Stage2Mmu {
         let l4_phys = inner.l4_phys;
         inner.l4_phys = 0;
         drop(inner);
-        Self::free_npt_tree(l4_phys, 4);
+        Self::free_npt_tree(self.format, l4_phys, 4);
     }
 }

@@ -62,9 +62,12 @@ impl VcpuRunner {
 
     #[inline]
     fn on_schedule_out(&self, thread: &Thread) {
-        let gx = self.slot.arch.lock(line!()).guest_xcr0();
-        if gx != HOST_XCR0 {
-            unsafe { xsetbv_raw(0, HOST_XCR0) };
+        {
+            let mut arch = self.slot.arch.lock(line!());
+            if arch.guest_xcr0() != HOST_XCR0 {
+                unsafe { xsetbv_raw(0, HOST_XCR0) };
+            }
+            arch.on_schedule_out();
         }
         thread.tcb_xsave();
         self.slot.lapic.set_on_cpu(None);

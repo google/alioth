@@ -1,15 +1,15 @@
-// Vendor-neutral Ring-0 hardware virtualization facade (AMD SVM primary, Intel VMX stub).
+// Vendor-neutral Ring-0 hardware virtualization facade (AMD SVM + Intel VMX).
 
 pub mod svm;
 pub mod vmx;
 
 use vmm_core::host::abi::VcpuCommPage;
-use vmm_core::host::{HvError, HvResult, RegEntry, VcpuConfig};
+use vmm_core::host::{HvArchFeature, HvError, HvResult, RegEntry, VcpuConfig};
 
 use crate::uspace::process::Thread;
 
 use super::lapic::VcpuLapic;
-use super::stage2::Stage2Mmu;
+use super::stage2::{Stage2Format, Stage2Mmu};
 
 /// Decoded outcome of a single guest entry (`VMRUN` / `VMLAUNCH`).
 pub enum FastExit {
@@ -51,6 +51,13 @@ impl ArchSharedTables {
             Ok(Self::Vmx(vmx::VmxSharedTables::new()?))
         } else {
             Err(HvError::Unsupported)
+        }
+    }
+
+    pub fn stage2_format(&self) -> Stage2Format {
+        match self {
+            Self::Svm(_) => Stage2Format::Npt,
+            Self::Vmx(_) => Stage2Format::Ept,
         }
     }
 }
@@ -153,6 +160,13 @@ impl ArchVcpu {
         }
     }
 
+    pub fn on_schedule_out(&mut self) {
+        match self {
+            Self::Svm(_) => {}
+            Self::Vmx(v) => v.on_schedule_out(),
+        }
+    }
+
     pub fn enter_guest(
         &mut self,
         thread: &Thread,
@@ -165,6 +179,73 @@ impl ArchVcpu {
             Self::Vmx(v) => v.enter_guest(thread, lapic, stage2, comm),
         }
     }
+}
+
+pub(crate) fn validate_xsetbv(cpl: u8, cr4: u64, index: u32, val: u64, allow_mask: u64) -> bool {
+    cpl == 0
+        && (cr4 & (1 << 18)) != 0
+        && index == 0
+        && (val & 1) != 0
+        && (val & !allow_mask) == 0
+        && (val & 0x6) != 0x4
+        && ((val & 0xe0) == 0 || (val & 0xe6) == 0xe6)
+}
+
+fn active_xsave_size(cpuids: &[HvArchFeature], guest_xcr0: u64, compacted: bool) -> u32 {
+    let mut sz = 576u32;
+    if (guest_xcr0 & !0x3) == 0 {
+        return sz;
+    }
+    for bit in 2..32u32 {
+        if (guest_xcr0 & (1u64 << bit)) == 0 {
+            continue;
+        }
+        for sub in cpuids {
+            let (sf, si, s_size, s_off, s_ecx, _) = sub.x86_cpuid();
+            if sf == 0xd && si == Some(bit) {
+                if compacted {
+                    if (s_ecx & 0x2) != 0 {
+                        sz = (sz + 63) & !63;
+                    }
+                    sz = sz.saturating_add(s_size);
+                } else {
+                    let end = s_off.saturating_add(s_size);
+                    if end > sz {
+                        sz = end;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    sz
+}
+
+pub(crate) fn lookup_cpuid(
+    cpuids: &[HvArchFeature],
+    cr4: u64,
+    guest_xcr0: u64,
+    func: u32,
+    index: u32,
+) -> (u32, u32, u32, u32) {
+    for c in cpuids {
+        let (c_func, c_idx, eax, mut ebx, mut ecx, edx) = c.x86_cpuid();
+        if c_func == func && (c_idx.is_none() || c_idx == Some(index)) {
+            if func == 0x1 && (ecx & (1 << 26)) != 0 {
+                let osxsave = ((cr4 >> 18) & 1) as u32;
+                ecx = (ecx & !(1 << 27)) | (osxsave << 27);
+            } else if func == 0x7 && index == 0 && (ecx & (1 << 3)) != 0 {
+                let ospke = ((cr4 >> 22) & 1) as u32;
+                ecx = (ecx & !(1 << 4)) | (ospke << 4);
+            } else if func == 0xd && index == 0 {
+                ebx = active_xsave_size(cpuids, guest_xcr0, false);
+            } else if func == 0xd && index == 1 && (eax & 0x2) != 0 {
+                ebx = active_xsave_size(cpuids, guest_xcr0, true);
+            }
+            return (eax, ebx, ecx, edx);
+        }
+    }
+    (0, 0, 0, 0)
 }
 
 /// # Safety
