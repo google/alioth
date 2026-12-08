@@ -14,8 +14,8 @@
 
 use std::fmt::Debug;
 use std::fs::File;
-use std::iter::FusedIterator;
-use std::mem::size_of;
+use std::iter::{FusedIterator, zip};
+use std::mem::{size_of, size_of_val};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -28,11 +28,10 @@ use crate::mem;
 use crate::sync::notifier::Notifier;
 use crate::sys::vfio::{
     DeviceFeature, VfioDeviceFeature, VfioDeviceFeatureDmaBuf, VfioDeviceFeatureFlag,
-    VfioDeviceInfo, VfioInfoCapHeader, VfioIrqInfo, VfioIrqSet, VfioIrqSetData, VfioIrqSetFlag,
-    VfioRegionDmaRange, VfioRegionInfo, VfioRegionInfoCap, VfioRegionInfoCapSparseMmap,
-    VfioRegionInfoCaps, VfioRegionInfoFlag, VfioRegionSparseMmapArea, vfio_device_feature,
-    vfio_device_get_info, vfio_device_get_irq_info, vfio_device_get_region_info, vfio_device_reset,
-    vfio_device_set_irqs,
+    VfioDeviceInfo, VfioInfoCapHeader, VfioIrqInfo, VfioIrqSet, VfioIrqSetFlag, VfioRegionDmaRange,
+    VfioRegionInfo, VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionInfoCaps,
+    VfioRegionInfoFlag, VfioRegionSparseMmapArea, vfio_device_feature, vfio_device_get_info,
+    vfio_device_get_irq_info, vfio_device_get_region_info, vfio_device_reset, vfio_device_set_irqs,
 };
 use crate::vfio::{Result, error};
 
@@ -501,30 +500,27 @@ impl Kdev {
         start: u32,
         eventfds: &[Option<BorrowedFd<'_>>],
     ) -> Result<()> {
-        let mut raw_fds = [-1; 2048];
-        for (raw_fd, eventfd) in raw_fds.iter_mut().zip(eventfds) {
+        let mut irq_set = VfioIrqSet::<[i32]>::new_box_zeroed_with_elems(eventfds.len()).unwrap();
+        irq_set.argsz = size_of_val(&*irq_set) as u32;
+        irq_set.flags = VfioIrqSetFlag::DATA_EVENTFD | VfioIrqSetFlag::ACTION_TRIGGER;
+        irq_set.index = index;
+        irq_set.start = start;
+        irq_set.count = eventfds.len() as u32;
+        for (raw_fd, eventfd) in zip(&mut irq_set.data, eventfds) {
             *raw_fd = eventfd.map(|fd| fd.as_raw_fd()).unwrap_or(-1);
         }
-        let irq_set = VfioIrqSet {
-            argsz: (size_of::<VfioIrqSet<0>>() + eventfds.len() * size_of::<i32>()) as u32,
-            flags: VfioIrqSetFlag::DATA_EVENTFD | VfioIrqSetFlag::ACTION_TRIGGER,
-            index,
-            start,
-            count: eventfds.len() as u32,
-            data: VfioIrqSetData { eventfds: raw_fds },
-        };
-        unsafe { vfio_device_set_irqs(&self.fd, &irq_set) }?;
+        unsafe { vfio_device_set_irqs(&self.fd, &*irq_set) }?;
         Ok(())
     }
 
     pub fn disable_irq(&self, index: u32) -> Result<()> {
         let irq_set = VfioIrqSet {
-            argsz: size_of::<VfioIrqSet<0>>() as u32,
+            argsz: size_of::<VfioIrqSet<[u8; 0]>>() as u32,
             flags: VfioIrqSetFlag::DATA_NONE | VfioIrqSetFlag::ACTION_TRIGGER,
             index,
             start: 0,
             count: 0,
-            data: VfioIrqSetData { eventfds: [] },
+            data: [0u8; 0],
         };
         unsafe { vfio_device_set_irqs(&self.fd, &irq_set) }?;
         Ok(())
