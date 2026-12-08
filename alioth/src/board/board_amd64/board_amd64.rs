@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use parking_lot::Mutex;
 use snafu::ResultExt;
-use zerocopy::{FromZeros, IntoBytes, transmute};
+use zerocopy::{IntoBytes, transmute};
 
 use crate::arch::cpuid::{
     Cpuid1Ecx, Cpuid7Index0Ecx, CpuidExt1Edx, CpuidExt1fEbx, CpuidExt8Eax, CpuidIn,
@@ -41,8 +41,7 @@ use crate::firmware::acpi::AcpiTable;
 use crate::firmware::acpi::bindings::{
     AcpiAccessWidth, AcpiFadtFlag, AcpiGenericAddress, AcpiMadtIoApic, AcpiMadtLocalX2apic,
     AcpiMadtType, AcpiSignature, AcpiSpaceId, AcpiSubtableHeader, AcpiTableFadt, AcpiTableHeader,
-    AcpiTableMadt, AcpiTableRsdp, AcpiTableXsdt3, FADT_MAJOR_VERSION, FADT_MINOR_VERSION,
-    MADT_REVISION, XSDT_REVISION,
+    AcpiTableMadt, AcpiTableRsdp, FADT_MAJOR_VERSION, FADT_MINOR_VERSION, MADT_REVISION,
 };
 use crate::firmware::acpi::reg::{AcpiPmTimer, FADT_RESET_VAL, FadtReset, FadtSleepControl};
 use crate::hv::{CocoSpec, Hypervisor, Vm};
@@ -352,21 +351,6 @@ where
         Ok(())
     }
 
-    // https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/05_ACPI_Software_Programming_Model/ACPI_Software_Programming_Model.html#extended-system-description-table-fields-xsdt
-    fn create_xsdt(&self, entries: [u64; 3]) -> AcpiTableXsdt3 {
-        let total_length = size_of::<AcpiTableHeader>() + size_of::<u64>() * 3;
-        let entries = entries.map(|e| transmute!(e));
-        AcpiTableXsdt3 {
-            header: AcpiTableHeader {
-                signature: AcpiSignature::XSDT,
-                length: total_length as u32,
-                revision: XSDT_REVISION,
-                ..default_acpi_header()
-            },
-            entries,
-        }
-    }
-
     // https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/05_ACPI_Software_Programming_Model/ACPI_Software_Programming_Model.html#fadt-format
     fn create_fadt(&self, dsdt_addr: u64) -> AcpiTableFadt {
         AcpiTableFadt {
@@ -471,11 +455,11 @@ where
         let mut pointers = vec![];
         let mut checksums = vec![];
 
-        let mut xsdt: AcpiTableXsdt3 = AcpiTableXsdt3::new_zeroed();
         let offset_xsdt = 0;
-        table_bytes.extend(xsdt.as_bytes());
+        let xsdt_len = size_of::<AcpiTableHeader>() + size_of::<[u32; 2]>() * 3;
+        table_bytes.resize(xsdt_len, 0);
 
-        let offset_dsdt = offset_xsdt + size_of_val(&xsdt);
+        let offset_dsdt = offset_xsdt + xsdt_len;
         let mut dsdt = DSDT_TEMPLATE;
         self.patch_dsdt(&mut dsdt)?;
         table_bytes.extend(dsdt);
@@ -504,12 +488,13 @@ where
 
         debug_assert_eq!(offset_xsdt % 4, 0);
         let xsdt_entries = [offset_fadt as u64, offset_madt as u64, offset_mcfg as u64];
-        xsdt = self.create_xsdt(xsdt_entries);
+        let xsdt = self.create_xsdt(&xsdt_entries);
+        debug_assert_eq!(size_of_val(&*xsdt), xsdt_len);
         xsdt.write_to_prefix(&mut table_bytes).unwrap();
         for index in 0..xsdt_entries.len() {
-            pointers.push(offset_xsdt + offset_of!(AcpiTableXsdt3, entries) + index * 8);
+            pointers.push(offset_xsdt + size_of::<AcpiTableHeader>() + index * 8);
         }
-        checksums.push((offset_xsdt, size_of_val(&xsdt)));
+        checksums.push((offset_xsdt, size_of_val(&*xsdt)));
 
         let rsdp = self.create_rsdp(offset_xsdt as u64);
 

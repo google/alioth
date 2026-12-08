@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::mem::size_of;
+use std::mem::{size_of, size_of_val};
+
+use zerocopy::FromZeros;
 
 use super::{
     AcpiGenericAddress, AcpiIortIdMapping, AcpiIortItsGroup1, AcpiIortMemoryAccess, AcpiIortNode,
     AcpiIortRootComplex1, AcpiMadtGenericDistributor, AcpiMadtGenericInterrupt,
     AcpiMadtGenericMsiFrame, AcpiMadtGenericRedistributor, AcpiMadtGenericTranslator,
     AcpiMadtIoApic, AcpiMadtLocalX2apic, AcpiMcfgAllocation, AcpiPpttProcessor, AcpiTableFadt,
-    AcpiTableGtdt, AcpiTableHeader, AcpiTableIort, AcpiTableMadt, AcpiTableMcfg1, AcpiTablePptt,
+    AcpiTableGtdt, AcpiTableHeader, AcpiTableIort, AcpiTableMadt, AcpiTableMcfg, AcpiTablePptt,
     AcpiTableRsdp, AcpiTableSpcr, AcpiTableXsdt,
 };
 
@@ -38,7 +40,10 @@ fn test_size() {
     assert_eq!(size_of::<AcpiMadtGenericRedistributor>(), 16);
     assert_eq!(size_of::<AcpiMadtGenericTranslator>(), 20);
     assert_eq!(size_of::<AcpiMcfgAllocation>(), 16);
-    assert_eq!(size_of::<AcpiTableMcfg1>(), 60);
+    assert_eq!(
+        size_of_val(&*AcpiTableMcfg::new_box_zeroed_with_elems(1).unwrap()),
+        60
+    );
     assert_eq!(size_of::<AcpiTableGtdt>(), 104);
     assert_eq!(size_of::<AcpiTableIort>(), 48);
     assert_eq!(size_of::<AcpiIortNode>(), 16);
@@ -49,6 +54,14 @@ fn test_size() {
     assert_eq!(size_of::<AcpiTableSpcr>(), 80);
     assert_eq!(size_of::<AcpiTablePptt>(), 36);
     assert_eq!(size_of::<AcpiPpttProcessor>(), 20);
-    assert_eq!(size_of::<AcpiTableXsdt<0>>(), 36);
-    assert_eq!(size_of::<AcpiTableXsdt<4>>(), 36 + 4 * 8);
+    assert_eq!(
+        size_of_val(&*AcpiTableXsdt::new_box_zeroed_with_elems(0).unwrap()),
+        36
+    );
+    let xsdt4 = AcpiTableXsdt::new_box_zeroed_with_elems(4).unwrap();
+    assert_eq!(size_of_val(&*xsdt4), 36 + 4 * 8);
+    assert_eq!(
+        xsdt4.entries.as_ptr() as usize - (&raw const *xsdt4 as *const u8 as usize),
+        size_of::<AcpiTableHeader>()
+    );
 }

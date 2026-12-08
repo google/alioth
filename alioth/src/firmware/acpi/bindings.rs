@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use bitfield::bitfield;
-use zerocopy::{FromBytes, Immutable, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::{bitflags, consts};
 
@@ -50,7 +50,7 @@ pub struct AcpiTableRsdp {
 }
 
 #[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Default, KnownLayout, FromBytes, Immutable, IntoBytes)]
 pub struct AcpiTableHeader {
     pub signature: AcpiSignature,
     pub length: u32,
@@ -65,32 +65,11 @@ pub struct AcpiTableHeader {
 
 pub const XSDT_REVISION: u8 = 1;
 
-#[derive(Debug, FromBytes)]
 #[repr(C, align(4))]
-pub struct AcpiTableXsdt<const N: usize> {
+#[derive(Debug, KnownLayout, FromBytes, Immutable, IntoBytes)]
+pub struct AcpiTableXsdt {
     pub header: AcpiTableHeader,
-    pub entries: [[u32; 2]; N],
-}
-
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
-pub struct AcpiTableXsdt3 {
-    pub header: AcpiTableHeader,
-    pub entries: [[u32; 2]; 3],
-}
-
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
-pub struct AcpiTableXsdt6 {
-    pub header: AcpiTableHeader,
-    pub entries: [[u32; 2]; 6],
-}
-
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
-pub struct AcpiTableXsdt7 {
-    pub header: AcpiTableHeader,
-    pub entries: [[u32; 2]; 7],
+    pub entries: [[u32; 2]],
 }
 
 consts! {
@@ -340,7 +319,7 @@ pub struct AcpiMadtGenericTranslator {
 }
 
 #[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
+#[derive(Debug, Clone, Default, KnownLayout, FromBytes, Immutable, IntoBytes)]
 pub struct AcpiMcfgAllocation {
     pub address: [u32; 2],
     pub pci_segment: u16,
@@ -352,27 +331,11 @@ pub struct AcpiMcfgAllocation {
 pub const MCFG_REVISION: u8 = 1;
 
 #[repr(C, align(4))]
-#[derive(Debug, Clone)]
-pub struct AcpiTableMcfg<const N: usize> {
+#[derive(Debug, KnownLayout, FromBytes, Immutable, IntoBytes)]
+pub struct AcpiTableMcfg {
     pub header: AcpiTableHeader,
     pub reserved: [u8; 8],
-    pub allocations: [AcpiMcfgAllocation; N],
-}
-
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
-pub struct AcpiTableMcfg1 {
-    pub header: AcpiTableHeader,
-    pub reserved: [u8; 8],
-    pub allocations: [AcpiMcfgAllocation; 1],
-}
-
-#[repr(C, align(4))]
-#[derive(Debug, Clone, Default, FromBytes, Immutable, IntoBytes)]
-pub struct AcpiTableMcfg3 {
-    pub header: AcpiTableHeader,
-    pub reserved: [u8; 8],
-    pub allocations: [AcpiMcfgAllocation; 3],
+    pub allocations: [AcpiMcfgAllocation],
 }
 
 pub const GTDT_REVISION: u8 = 3;
