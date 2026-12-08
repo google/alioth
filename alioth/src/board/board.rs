@@ -21,7 +21,8 @@ mod x86_64;
 
 use std::cmp::{max, min};
 use std::ffi::CStr;
-use std::mem::size_of;
+use std::iter::zip;
+use std::mem::{size_of, size_of_val};
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_aco::Help;
 use snafu::{ResultExt, Snafu};
-use zerocopy::{IntoBytes, transmute};
+use zerocopy::{FromZeros, IntoBytes, transmute};
 
 use crate::align_up;
 #[cfg(target_arch = "x86_64")]
@@ -46,8 +47,8 @@ use crate::device::MmioDev;
 use crate::device::fw_cfg::{FwCfg, HostBridgeFlags, HostBridgeInfo};
 use crate::errors::{DebugTrace, trace_error};
 use crate::firmware::acpi::bindings::{
-    AcpiMcfgAllocation, AcpiSignature, AcpiTableHeader, AcpiTableMcfg1, AcpiTableRsdp,
-    MCFG_REVISION, RSDP_REVISION, SIG_RSDP,
+    AcpiMcfgAllocation, AcpiSignature, AcpiTableHeader, AcpiTableMcfg, AcpiTableRsdp,
+    AcpiTableXsdt, MCFG_REVISION, RSDP_REVISION, SIG_RSDP, XSDT_REVISION,
 };
 use crate::hv::{CocoSpec, Hypervisor, MemMapOption, Vm, VmSpec};
 use crate::loader::{Executable, PayloadSpec};
@@ -520,22 +521,35 @@ where
         }
     }
 
-    fn create_mcfg(&self) -> AcpiTableMcfg1 {
-        let mut mcfg = AcpiTableMcfg1 {
-            header: AcpiTableHeader {
-                signature: AcpiSignature::MCFG,
-                length: size_of::<AcpiTableMcfg1>() as u32,
-                revision: MCFG_REVISION,
-                ..default_acpi_header()
-            },
-            reserved: [0; 8],
-            allocations: [AcpiMcfgAllocation {
-                address: transmute!(PCIE_CONFIG_START),
-                pci_segment: 0,
-                start_bus_number: 0,
-                end_bus_number: 0,
-                ..Default::default()
-            }],
+    // https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/05_ACPI_Software_Programming_Model/ACPI_Software_Programming_Model.html#extended-system-description-table-fields-xsdt
+    fn create_xsdt(&self, entries: &[u64]) -> Box<AcpiTableXsdt> {
+        let mut xsdt = AcpiTableXsdt::new_box_zeroed_with_elems(entries.len()).unwrap();
+        xsdt.header = AcpiTableHeader {
+            signature: AcpiSignature::XSDT,
+            length: size_of_val(&*xsdt) as u32,
+            revision: XSDT_REVISION,
+            ..default_acpi_header()
+        };
+        for (dst, &entry) in zip(&mut xsdt.entries, entries) {
+            *dst = transmute!(entry);
+        }
+        xsdt
+    }
+
+    fn create_mcfg(&self) -> Box<AcpiTableMcfg> {
+        let mut mcfg = AcpiTableMcfg::new_box_zeroed_with_elems(1).unwrap();
+        mcfg.header = AcpiTableHeader {
+            signature: AcpiSignature::MCFG,
+            length: size_of_val(&*mcfg) as u32,
+            revision: MCFG_REVISION,
+            ..default_acpi_header()
+        };
+        mcfg.allocations[0] = AcpiMcfgAllocation {
+            address: transmute!(PCIE_CONFIG_START),
+            pci_segment: 0,
+            start_bus_number: 0,
+            end_bus_number: 0,
+            ..Default::default()
         };
         mcfg.header.checksum = 0u8.wrapping_sub(wrapping_sum(mcfg.as_bytes()));
         mcfg

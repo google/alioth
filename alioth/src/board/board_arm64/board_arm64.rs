@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use snafu::ResultExt;
-use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, transmute};
+use zerocopy::{FromBytes, Immutable, IntoBytes, transmute};
 
 use crate::arch::layout::{
     ACPI_LIMIT, ACPI_START, DEVICE_TREE_LIMIT, DEVICE_TREE_START, FW_CFG_SIZE, FW_CFG_START,
@@ -40,9 +40,8 @@ use crate::firmware::acpi::bindings::{
     AcpiMadtGiccFlag, AcpiMadtType, AcpiPpttFlag, AcpiPpttProcessor, AcpiPpttType, AcpiSignature,
     AcpiSpaceId, AcpiSpcrInterruptType, AcpiSubtableHeader, AcpiTableFadt, AcpiTableGtdt,
     AcpiTableHeader, AcpiTableIort, AcpiTableMadt, AcpiTablePptt, AcpiTableRsdp, AcpiTableSpcr,
-    AcpiTableXsdt6, AcpiTableXsdt7, FADT_MAJOR_VERSION, FADT_MINOR_VERSION, GTDT_REVISION,
-    IORT_REVISION, MADT_REVISION, PPTT_REVISION, SPCR_INTERFACE_ARM_PL011, SPCR_REVISION,
-    XSDT_REVISION,
+    FADT_MAJOR_VERSION, FADT_MINOR_VERSION, GTDT_REVISION, IORT_REVISION, MADT_REVISION,
+    PPTT_REVISION, SPCR_INTERFACE_ARM_PL011, SPCR_REVISION,
 };
 use crate::firmware::dt::{DeviceTree, Node, PropVal};
 use crate::firmware::uefi::{
@@ -209,34 +208,6 @@ where
             None => Ok(()),
         }?;
         Ok(())
-    }
-
-    fn create_xsdt6(&self, entries: [u64; 6]) -> AcpiTableXsdt6 {
-        let total_length = size_of::<AcpiTableHeader>() + size_of::<u64>() * 6;
-        let entries = entries.map(|e| transmute!(e));
-        AcpiTableXsdt6 {
-            header: AcpiTableHeader {
-                signature: AcpiSignature::XSDT,
-                length: total_length as u32,
-                revision: XSDT_REVISION,
-                ..default_acpi_header()
-            },
-            entries,
-        }
-    }
-
-    fn create_xsdt7(&self, entries: [u64; 7]) -> AcpiTableXsdt7 {
-        let total_length = size_of::<AcpiTableHeader>() + size_of::<u64>() * 7;
-        let entries = entries.map(|e| transmute!(e));
-        AcpiTableXsdt7 {
-            header: AcpiTableHeader {
-                signature: AcpiSignature::XSDT,
-                length: total_length as u32,
-                revision: XSDT_REVISION,
-                ..default_acpi_header()
-            },
-            entries,
-        }
     }
 
     fn create_fadt(&self, dsdt_addr: u64) -> AcpiTableFadt {
@@ -593,13 +564,9 @@ where
         let has_its = matches!(self.arch.msi, Some(Msi::Its(_)));
 
         let offset_xsdt = 0;
-        if has_its {
-            let xsdt = AcpiTableXsdt7::new_zeroed();
-            table_bytes.extend(xsdt.as_bytes());
-        } else {
-            let xsdt = AcpiTableXsdt6::new_zeroed();
-            table_bytes.extend(xsdt.as_bytes());
-        }
+        let num_xsdt_entries = if has_its { 7 } else { 6 };
+        let xsdt_len = size_of::<AcpiTableHeader>() + size_of::<[u32; 2]>() * num_xsdt_entries;
+        table_bytes.resize(xsdt_len, 0);
 
         let offset_dsdt = table_bytes.len();
         let dsdt = self.create_dsdt()?;
@@ -643,6 +610,14 @@ where
             table_bytes.extend(node.as_bytes());
         }
 
+        let mut xsdt_entries = vec![
+            offset_fadt as u64,
+            offset_madt as u64,
+            offset_mcfg as u64,
+            offset_gtdt as u64,
+            offset_spcr as u64,
+            offset_pptt as u64,
+        ];
         if has_its {
             let offset_iort = table_bytes.len();
             debug_assert_eq!(offset_iort % 4, 0);
@@ -650,38 +625,15 @@ where
             table_bytes.extend(iort.as_bytes());
             table_bytes.extend(its_group.as_bytes());
             table_bytes.extend(rc.as_bytes());
-
-            let xsdt_entries = [
-                offset_fadt as u64,
-                offset_madt as u64,
-                offset_mcfg as u64,
-                offset_gtdt as u64,
-                offset_spcr as u64,
-                offset_pptt as u64,
-                offset_iort as u64,
-            ];
-            let xsdt = self.create_xsdt7(xsdt_entries);
-            xsdt.write_to_prefix(&mut table_bytes).unwrap();
-            for index in 0..xsdt_entries.len() {
-                pointers.push(offset_xsdt + offset_of!(AcpiTableXsdt7, entries) + index * 8);
-            }
-            checksums.push((offset_xsdt, size_of_val(&xsdt)));
-        } else {
-            let xsdt_entries = [
-                offset_fadt as u64,
-                offset_madt as u64,
-                offset_mcfg as u64,
-                offset_gtdt as u64,
-                offset_spcr as u64,
-                offset_pptt as u64,
-            ];
-            let xsdt = self.create_xsdt6(xsdt_entries);
-            xsdt.write_to_prefix(&mut table_bytes).unwrap();
-            for index in 0..xsdt_entries.len() {
-                pointers.push(offset_xsdt + offset_of!(AcpiTableXsdt6, entries) + index * 8);
-            }
-            checksums.push((offset_xsdt, size_of_val(&xsdt)));
+            xsdt_entries.push(offset_iort as u64);
         }
+        let xsdt = self.create_xsdt(&xsdt_entries);
+        debug_assert_eq!(size_of_val(&*xsdt), xsdt_len);
+        xsdt.write_to_prefix(&mut table_bytes).unwrap();
+        for index in 0..xsdt_entries.len() {
+            pointers.push(offset_xsdt + size_of::<AcpiTableHeader>() + index * 8);
+        }
+        checksums.push((offset_xsdt, size_of_val(&*xsdt)));
 
         let rsdp = self.create_rsdp(offset_xsdt as u64);
 
