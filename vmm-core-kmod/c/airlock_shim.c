@@ -87,7 +87,8 @@
 #include "airlock_kapi.h"
 
 extern int airlock_svm_vmrun(u64 *gprs, u64 vmcb_pa, u64 host_vmsave_pa, int do_host_vmsave);
-extern int airlock_vmx_vmenter(u64 *gprs, int launched);
+extern int airlock_vmx_vmenter(u64 *gprs, int launched, u64 *cached_host_rsp);
+extern void airlock_vmx_vmexit_entry(void);
 static u64 airlock_wasm_sleep_begin(void);
 static void airlock_wasm_sleep_end(u64 saved);
 
@@ -174,6 +175,13 @@ struct airlock_vmx_vmcs_slot {
     void *vmcs_va;
     struct list_head cpu_list;
     int cpu;
+    int host_state_cpu;
+    u64 cached_host_cr3;
+    u64 cached_host_cr4;
+    u64 cached_host_fs_base;
+    u64 cached_host_rsp;
+    u32 written_proc_ctls;
+    u32 written_activity_state;
     bool initialized;
     bool launched;
 };
@@ -1609,6 +1617,7 @@ int airlock_kapi_svm_run_slice(u64 *gprs, u64 vmcb_pa, void *vmcb_va,
 #define AIRLOCK_VMCS_HOST_IDTR_BASE         0x6c0eUL
 #define AIRLOCK_VMCS_HOST_SYSENTER_ESP      0x6c10UL
 #define AIRLOCK_VMCS_HOST_SYSENTER_EIP      0x6c12UL
+#define AIRLOCK_VMCS_HOST_RIP               0x6c16UL
 
 #define AIRLOCK_CPU_BASED_INTR_WINDOW       (1U << 2)
 #define AIRLOCK_SECONDARY_ENABLE_VPID       (1U << 5)
@@ -1759,6 +1768,10 @@ static void airlock_vmx_clear_slot_local(struct airlock_vmx_vmcs_slot *slot)
     /* Order list unlink before clearing slot->cpu; pairs with smp_rmb() on link. */
     smp_wmb();
     slot->launched = false;
+    slot->host_state_cpu = -1;
+    slot->cached_host_rsp = 0;
+    slot->written_proc_ctls = U32_MAX;
+    slot->written_activity_state = U32_MAX;
     WRITE_ONCE(slot->cpu, -1);
 }
 
@@ -1896,6 +1909,9 @@ struct airlock_vmx_vmcs_slot *airlock_kapi_vmx_vmcs_alloc(u64 vmcs_pa, void *vmc
     slot->vmcs_va = vmcs_va;
     INIT_LIST_HEAD(&slot->cpu_list);
     slot->cpu = -1;
+    slot->host_state_cpu = -1;
+    slot->written_proc_ctls = U32_MAX;
+    slot->written_activity_state = U32_MAX;
     return slot;
 }
 
@@ -2092,13 +2108,37 @@ static __always_inline u64 airlock_read_tss_base(const struct desc_ptr *gdt, u16
             return __rc;                              \
     } while (0)
 
-static int airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
+static int airlock_vmx_write_host_state(struct airlock_vmx_vmcs_slot *slot, int cpu,
+                                        const struct desc_ptr *host_gdt,
                                         const struct desc_ptr *host_idt)
 {
-    u16 tr_sel = (u16)native_store_tr();
+    u64 host_cr3 = __read_cr3();
+    u64 host_cr4 = airlock_read_cr4_raw();
+    u16 tr_sel;
     u64 sysenter_cs = 0, sysenter_esp = 0, sysenter_eip = 0;
     u64 host_pat = 0, host_efer = 0;
     u64 host_fs_base = 0, host_gs_base = 0;
+
+    if (slot && slot->host_state_cpu == cpu) {
+        if (unlikely(host_cr3 != slot->cached_host_cr3)) {
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR3, host_cr3);
+            slot->cached_host_cr3 = host_cr3;
+        }
+        if (unlikely(host_cr4 != slot->cached_host_cr4)) {
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR4, host_cr4);
+            slot->cached_host_cr4 = host_cr4;
+        }
+        if (unlikely(!(current->flags & PF_KTHREAD))) {
+            rdmsrq(MSR_FS_BASE, host_fs_base);
+            if (host_fs_base != slot->cached_host_fs_base) {
+                AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_FS_BASE, host_fs_base);
+                slot->cached_host_fs_base = host_fs_base;
+            }
+        }
+        return 0;
+    }
+
+    tr_sel = (u16)native_store_tr();
 
     rdmsrq(MSR_IA32_SYSENTER_CS, sysenter_cs);
     rdmsrq(MSR_IA32_SYSENTER_ESP, sysenter_esp);
@@ -2117,8 +2157,8 @@ static int airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_TR_SEL, tr_sel & ~7U);
 
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR0, read_cr0());
-    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR3, __read_cr3());
-    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR4, airlock_read_cr4_raw());
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR3, host_cr3);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR4, host_cr4);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_FS_BASE, host_fs_base);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GS_BASE, host_gs_base);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_TR_BASE, airlock_read_tss_base(host_gdt, tr_sel));
@@ -2129,6 +2169,15 @@ static int airlock_vmx_write_host_state(const struct desc_ptr *host_gdt,
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_EIP, sysenter_eip);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IA32_PAT, host_pat);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IA32_EFER, host_efer);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_RIP, (unsigned long)airlock_vmx_vmexit_entry);
+
+    if (slot) {
+        slot->host_state_cpu = cpu;
+        slot->cached_host_cr3 = host_cr3;
+        slot->cached_host_cr4 = host_cr4;
+        slot->cached_host_fs_base = host_fs_base;
+        slot->cached_host_rsp = 0;
+    }
     return 0;
 }
 
@@ -2145,7 +2194,8 @@ static __always_inline int airlock_vmx_write_seg(unsigned long sel_f,
     return 0;
 }
 
-static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_state *st,
+static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int cpu,
+                                       struct airlock_vmx_state *st,
                                        u32 dirty, int launched, bool force_vpid_flush,
                                        u64 cr0_f0, u64 cr0_f1, u64 cr0_gh_mask,
                                        u64 cr4_f0, u64 cr4_f1, u64 cr4_gh_mask,
@@ -2154,6 +2204,7 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_state *st,
     struct desc_ptr host_gdt, host_idt;
     u64 host_star = 0, host_lstar = 0, host_cstar = 0, host_sfmask = 0;
     u64 host_kgs = 0;
+    u64 local_host_rsp = 0;
     unsigned long host_cr2;
     unsigned long host_debugctl;
     int rc, enter_rc;
@@ -2181,8 +2232,7 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_state *st,
             AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_VPID, st->vpid);
     }
 
-    /* Always refresh per-CPU host state (kthread may migrate across CPUs). */
-    rc = airlock_vmx_write_host_state(&host_gdt, &host_idt);
+    rc = airlock_vmx_write_host_state(slot, cpu, &host_gdt, &host_idt);
     if (unlikely(rc != 0))
         return rc;
 
@@ -2263,11 +2313,21 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_state *st,
             proc_ctls |= AIRLOCK_CPU_BASED_INTR_WINDOW;
         else
             proc_ctls &= ~AIRLOCK_CPU_BASED_INTR_WINDOW;
-        AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_PROC_BASED_CTLS, proc_ctls);
+        if (!slot || (dirty & AIRLOCK_VMX_DIRTY_INIT) ||
+            proc_ctls != slot->written_proc_ctls) {
+            AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_PROC_BASED_CTLS, proc_ctls);
+            if (slot)
+                slot->written_proc_ctls = proc_ctls;
+        }
     }
 
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_GUEST_INTR_STATE, st->interruptibility_state);
-    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE, st->activity_state);
+    if (!slot || (dirty & AIRLOCK_VMX_DIRTY_INIT) ||
+        st->activity_state != slot->written_activity_state) {
+        AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE, st->activity_state);
+        if (slot)
+            slot->written_activity_state = st->activity_state;
+    }
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_ENTRY_INTR_INFO, st->entry_intr_info);
     if (st->entry_intr_info & (1U << 31)) {
         if (st->entry_intr_info & (1U << 11))
@@ -2324,7 +2384,8 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_state *st,
     wrmsrq(MSR_SYSCALL_MASK, st->sfmask);
     wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
 
-    enter_rc = airlock_vmx_vmenter(st->gprs, launched);
+    enter_rc = airlock_vmx_vmenter(st->gprs, launched,
+                                   slot ? &slot->cached_host_rsp : &local_host_rsp);
 
     if (enter_rc == 0 && cpu_feature_enabled(X86_FEATURE_IBPB_ON_VMEXIT))
         wrmsrq(MSR_IA32_PRED_CMD, PRED_CMD_IBPB);
@@ -2400,6 +2461,8 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_state *st,
         st->rflags = airlock_vmread(AIRLOCK_VMCS_GUEST_RFLAGS);
         st->interruptibility_state = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_INTR_STATE);
         st->activity_state = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_ACTIVITY_STATE);
+        if (slot)
+            slot->written_activity_state = st->activity_state;
 
         hw_cr0 = airlock_vmread(AIRLOCK_VMCS_GUEST_CR0);
         hw_cr4 = airlock_vmread(AIRLOCK_VMCS_GUEST_CR4);
@@ -2557,7 +2620,8 @@ retry_cpu:
                 WRITE_ONCE(slot->cpu, cpu);
             }
 
-            result = airlock_vmx_run_loaded_vmcs(st, dirty, slot->launched ? 1 : 0, migrated,
+            result = airlock_vmx_run_loaded_vmcs(slot, cpu, st, dirty, slot->launched ? 1 : 0,
+                                                 migrated,
                                                  cr0_f0, cr0_f1, cr0_gh_mask,
                                                  cr4_f0, cr4_f1, cr4_gh_mask,
                                                  &basic_reason);
@@ -2621,7 +2685,7 @@ out_done:
                 }
 
                 /* VMCS is always in `clear` state on slice entry, so launched == 0 (`vmlaunch`). */
-                result = airlock_vmx_run_loaded_vmcs(st, dirty, 0, !did_vmxon,
+                result = airlock_vmx_run_loaded_vmcs(NULL, (int)cpu, st, dirty, 0, !did_vmxon,
                                                      cr0_f0, cr0_f1, cr0_gh_mask,
                                                      cr4_f0, cr4_f1, cr4_gh_mask,
                                                      &basic_reason);

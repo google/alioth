@@ -12,13 +12,15 @@
 .section .noinstr.text, "ax"
 
 /*
- * int airlock_vmx_vmenter(u64 *gprs, int launched)
+ * int airlock_vmx_vmenter(u64 *gprs, int launched, u64 *cached_host_rsp)
  *   %rdi = gprs ([u64; 16] in ModRM order; RSP lives in VMCS GUEST_RSP)
  *   %esi = launched (0 -> vmlaunch, non-zero -> vmresume)
+ *   %rdx = cached_host_rsp (per-slot cached %rsp; 0 -> force HOST_RSP VMWRITE)
  *
- * Caller holds local IRQs disabled and has already `vmptrld`'d the active VMCS.
+ * Caller holds local IRQs disabled and has already `vmptrld`'d the active VMCS
+ * and programmed `HOST_RIP` (`airlock_vmx_vmexit_entry`).
  * Returns:
- *   0       = guest entered and exited via `.Lvmx_vmexit`
+ *   0       = guest entered and exited via `airlock_vmx_vmexit_entry`
  *   1       = VMfailValid (CF=0, ZF=1; VM_INSTRUCTION_ERROR 0x4400 holds reason)
  *   2       = VMfailInvalid (CF=1)
  *   -EFAULT = fault caught by _ASM_EXTABLE on VMX instruction
@@ -34,14 +36,14 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	push %rdi		/* [rsp + 8] = gprs     */
 	push %rsi		/* [rsp + 0] = launched */
 
-	/* HOST_RSP (0x6c14) = %rsp, HOST_RIP (0x6c16) = .Lvmx_vmexit */
+	/* Update HOST_RSP (0x6c14) only when stack pointer differs from cache. */
+	cmpq (%rdx), %rsp
+	je   .Lhost_rsp_ok
 	mov  $0x6c14, %eax
 1:	vmwrite %rsp, %rax
 	jna  .Lvmx_fail
-	lea  .Lvmx_vmexit(%rip), %rcx
-	mov  $0x6c16, %eax
-2:	vmwrite %rcx, %rax
-	jna  .Lvmx_fail
+	mov  %rsp, (%rdx)
+.Lhost_rsp_ok:
 
 	mov    0(%rdi), %rax
 	mov    8(%rdi), %rcx
@@ -65,10 +67,10 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 
 	cmpl $0, (%rsp)
 	jz   .Ldo_vmlaunch
-3:	vmresume
+2:	vmresume
 	jmp  .Lvmx_fail
 .Ldo_vmlaunch:
-4:	vmlaunch
+3:	vmlaunch
 .Lvmx_fail:
 	jc   .Lvmx_fail_invalid
 	mov  $1, %ebx
@@ -81,6 +83,7 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	jmp  .Lvmx_out
 
 .Lvmx_vmexit:
+SYM_INNER_LABEL(airlock_vmx_vmexit_entry, SYM_L_GLOBAL)
 	ENDBR
 	push %rdi
 	mov  16(%rsp), %rdi
@@ -144,7 +147,6 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	_ASM_EXTABLE(1b, .Lvmx_fault)
 	_ASM_EXTABLE(2b, .Lvmx_fault)
 	_ASM_EXTABLE(3b, .Lvmx_fault)
-	_ASM_EXTABLE(4b, .Lvmx_fault)
 SYM_FUNC_END(airlock_vmx_vmenter)
 STACK_FRAME_NON_STANDARD airlock_vmx_vmenter
 
