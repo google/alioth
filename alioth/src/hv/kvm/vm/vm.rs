@@ -34,6 +34,7 @@ use std::thread::JoinHandle;
 use libc::{EFD_CLOEXEC, EFD_NONBLOCK, SIGRTMIN, eventfd, write};
 use parking_lot::{Mutex, RwLock};
 use snafu::ResultExt;
+use zerocopy::FromZeros;
 
 #[cfg(target_arch = "x86_64")]
 use crate::arch::cpuid::CpuidIn;
@@ -55,8 +56,8 @@ use crate::sys::kvm::KVM_IRQCHIP_IOAPIC;
 use crate::sys::kvm::KvmMsiFlag;
 use crate::sys::kvm::{
     KVM_IRQ_ROUTING_IRQCHIP, KVM_IRQ_ROUTING_MSI, KvmCap, KvmEnableCap, KvmEncRegion, KvmIoEventFd,
-    KvmIoEventFdFlag, KvmIrqRouting, KvmIrqRoutingEntry, KvmIrqRoutingIrqchip, KvmIrqRoutingMsi,
-    KvmIrqfd, KvmIrqfdFlag, KvmMemFlag, KvmMemoryAttribute, KvmMemoryAttributes, KvmMsi,
+    KvmIoEventFdFlag, KvmIrqRouting, KvmIrqRoutingIrqchip, KvmIrqRoutingMsi, KvmIrqfd,
+    KvmIrqfdFlag, KvmMemFlag, KvmMemoryAttribute, KvmMemoryAttributes, KvmMsi,
     KvmUserspaceMemoryRegion, KvmUserspaceMemoryRegion2, kvm_create_vm, kvm_enable_cap,
     kvm_get_vcpu_mmap_size, kvm_ioeventfd, kvm_irqfd, kvm_memory_encrypt_reg_region,
     kvm_memory_encrypt_unreg_region, kvm_set_gsi_routing, kvm_set_memory_attributes,
@@ -82,34 +83,38 @@ pub struct VmInner {
 
 impl VmInner {
     fn update_routing_table(&self, table: &HashMap<u32, KvmMsiEntryData>) -> Result<(), KvmError> {
-        let mut entries = [KvmIrqRoutingEntry::default(); MAX_GSI_ROUTES];
-        let mut index = 0;
         let pin_map = self.pin_map.load(Ordering::Acquire);
         #[cfg(target_arch = "x86_64")]
         let (irqchip, max_pin) = (KVM_IRQCHIP_IOAPIC, 24);
         #[cfg(target_arch = "aarch64")]
         let (irqchip, max_pin) = (0, 32);
+        let pin_mask = u32::MAX >> (32 - max_pin);
+        let num_pins = (pin_map & pin_mask).count_ones() as usize;
+        let num_msis = table.values().filter(|e| !e.masked).count();
+        let mut irq_routing =
+            KvmIrqRouting::new_box_zeroed_with_elems(num_pins + num_msis).unwrap();
+        let mut index = 0;
         for pin in 0..max_pin {
             if pin_map & (1 << pin) == 0 {
                 continue;
             }
-            entries[index].gsi = pin;
-            entries[index].type_ = KVM_IRQ_ROUTING_IRQCHIP;
-            entries[index].routing.irqchip = KvmIrqRoutingIrqchip { irqchip, pin };
+            irq_routing.entries[index].gsi = pin;
+            irq_routing.entries[index].type_ = KVM_IRQ_ROUTING_IRQCHIP;
+            irq_routing.entries[index].routing.irqchip = KvmIrqRoutingIrqchip { irqchip, pin };
             index += 1;
         }
         for (gsi, entry) in table.iter() {
             if entry.masked {
                 continue;
             }
-            entries[index].gsi = *gsi;
-            entries[index].type_ = KVM_IRQ_ROUTING_MSI;
+            irq_routing.entries[index].gsi = *gsi;
+            irq_routing.entries[index].type_ = KVM_IRQ_ROUTING_MSI;
             #[cfg(target_arch = "aarch64")]
             {
-                entries[index].flags = KvmMsiFlag::VALID_DEVID;
+                irq_routing.entries[index].flags = KvmMsiFlag::VALID_DEVID;
             }
             let (lo, hi) = translate_msi_addr(entry.addr_lo, entry.addr_hi);
-            entries[index].routing.msi = KvmIrqRoutingMsi {
+            irq_routing.entries[index].routing.msi = KvmIrqRoutingMsi {
                 address_hi: hi,
                 address_lo: lo,
                 data: entry.data,
@@ -120,11 +125,7 @@ impl VmInner {
             };
             index += 1;
         }
-        let irq_routing = KvmIrqRouting {
-            nr: index as u32,
-            _flags: 0,
-            entries,
-        };
+        irq_routing.nr = index as u32;
         log::trace!("{self}: updating GSI routing table to {irq_routing:#x?}");
         unsafe { kvm_set_gsi_routing(&self.fd, &irq_routing) }.context(kvm_error::GsiRouting)?;
         Ok(())

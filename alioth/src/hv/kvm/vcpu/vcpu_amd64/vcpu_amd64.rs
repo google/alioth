@@ -21,7 +21,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 use libc::EINVAL;
 use snafu::ResultExt;
-use zerocopy::{transmute_mut, transmute_ref};
+use zerocopy::{FromZeros, transmute_mut, transmute_ref};
 
 use crate::arch::cpuid::CpuidIn;
 use crate::arch::msr::{Efer, Msr};
@@ -31,10 +31,9 @@ use crate::hv::kvm::vcpu::KvmVcpu;
 use crate::hv::kvm::vm::KvmVm;
 use crate::hv::{Error, Result, error};
 use crate::sys::kvm::{
-    KVM_MAX_CPUID_ENTRIES, KvmCpuid2, KvmCpuid2Flag, KvmCpuidEntry2, KvmMsrEntry, KvmMsrs, KvmRegs,
-    MSRS_PER_CALL, kvm_create_vcpu, kvm_get_lapic, kvm_get_regs, kvm_get_sregs, kvm_get_xsave,
-    kvm_kvmclock_ctrl, kvm_set_cpuid2, kvm_set_lapic, kvm_set_msrs, kvm_set_regs, kvm_set_sregs,
-    kvm_set_xsave,
+    KvmCpuid2, KvmCpuid2Flag, KvmMsrs, KvmRegs, MSRS_PER_CALL, kvm_create_vcpu, kvm_get_lapic,
+    kvm_get_regs, kvm_get_sregs, kvm_get_xsave, kvm_kvmclock_ctrl, kvm_set_cpuid2, kvm_set_lapic,
+    kvm_set_msrs, kvm_set_regs, kvm_set_sregs, kvm_set_xsave,
 };
 
 #[derive(Debug)]
@@ -285,14 +284,8 @@ impl KvmVcpu {
     }
 
     pub fn kvm_set_cpuids(&mut self, cpuids: &HashMap<CpuidIn, CpuidResult>) -> Result<(), Error> {
-        if cpuids.len() > KVM_MAX_CPUID_ENTRIES {
-            return kvm_error::CpuidTableTooLong.fail()?;
-        }
-        let mut kvm_cpuid2 = KvmCpuid2 {
-            nent: cpuids.len() as u32,
-            padding: 0,
-            entries: [KvmCpuidEntry2::default(); KVM_MAX_CPUID_ENTRIES],
-        };
+        let mut kvm_cpuid2 = KvmCpuid2::new_box_zeroed_with_elems(cpuids.len()).unwrap();
+        kvm_cpuid2.nent = cpuids.len() as u32;
         for ((in_, out), entry) in zip(cpuids, &mut kvm_cpuid2.entries) {
             entry.eax = out.eax;
             entry.ebx = out.ebx;
@@ -311,11 +304,8 @@ impl KvmVcpu {
     }
 
     pub fn kvm_set_msrs(&mut self, msrs: &[(Msr, u64)]) -> Result<()> {
-        let mut kvm_msrs = KvmMsrs {
-            nmsrs: 0,
-            _pad: 0,
-            entries: [KvmMsrEntry::default(); MSRS_PER_CALL],
-        };
+        let mut kvm_msrs =
+            KvmMsrs::new_box_zeroed_with_elems(msrs.len().min(MSRS_PER_CALL)).unwrap();
         for chunk in msrs.chunks(MSRS_PER_CALL) {
             kvm_msrs.nmsrs = chunk.len() as u32;
             for (entry, (index, data)) in zip(&mut kvm_msrs.entries, chunk) {

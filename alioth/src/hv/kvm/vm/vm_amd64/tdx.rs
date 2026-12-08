@@ -14,13 +14,15 @@
 
 use std::arch::x86_64::CpuidResult;
 use std::collections::HashMap;
-use std::mem::MaybeUninit;
+
+use libc::E2BIG;
+use zerocopy::FromZeros;
 
 use crate::arch::cpuid::CpuidIn;
 use crate::arch::tdx::TdAttr;
-use crate::hv::Result;
 use crate::hv::kvm::vm::KvmVm;
 use crate::hv::kvm::x86_64::tdx::tdx_op;
+use crate::hv::{Error, Result};
 use crate::sys::kvm::{KvmCap, KvmCpuid2Flag, KvmCpuidEntry2, KvmHypercall};
 use crate::sys::tdx::{KvmTdxCapabilities, KvmTdxCmdId, KvmTdxInitVm};
 
@@ -33,17 +35,23 @@ impl KvmVm {
     }
 
     fn tdx_get_capabilities(&self) -> Result<Box<KvmTdxCapabilities>> {
-        let mut caps: Box<KvmTdxCapabilities> =
-            Box::new(unsafe { MaybeUninit::zeroed().assume_init() });
-        caps.cpuid.nent = caps.cpuid.entries.len() as u32;
-        tdx_op(&self.vm.fd, KvmTdxCmdId::CAPABILITIES, 0, Some(&mut *caps))?;
-        Ok(caps)
+        let mut nent = 64;
+        loop {
+            let mut caps = KvmTdxCapabilities::new_box_zeroed_with_elems(nent).unwrap();
+            caps.cpuid.nent = nent as u32;
+            match tdx_op(&self.vm.fd, KvmTdxCmdId::CAPABILITIES, 0, Some(&mut *caps)) {
+                Ok(()) => return Ok(caps),
+                Err(Error::MemEncrypt { error, .. })
+                    if error.raw_os_error() == Some(E2BIG) && nent < (1 << 16) =>
+                {
+                    nent *= 2;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn tdx_init_vm(&self, attr: TdAttr, cpuids: &HashMap<CpuidIn, CpuidResult>) -> Result<()> {
-        let mut init: Box<KvmTdxInitVm> = Box::new(unsafe { MaybeUninit::zeroed().assume_init() });
-        init.attributes = attr;
-
         let caps = self.tdx_get_capabilities()?;
         let convert = |e: &KvmCpuidEntry2| {
             let (mut in_, out) = From::from(*e);
@@ -56,32 +64,37 @@ impl KvmVm {
         };
         let caps_cpuid = caps.cpuid.entries.iter().take(caps.cpuid.nent as usize);
         let caps_cpuid: HashMap<_, _> = caps_cpuid.map(convert).collect();
-        for (in_, out) in cpuids {
-            let cap_cpuid_in = CpuidIn {
-                func: in_.func,
-                // Fall back to index 0 to work around the missing SIGNIFICANT_INDEX
-                // flag in KVM_TDX_CAPABILITIES.
-                index: in_.index.or(Some(0)),
-            };
-            let Some(cap_out) = caps_cpuid.get(&cap_cpuid_in) else {
-                continue;
-            };
+        let entries: Vec<_> = cpuids
+            .iter()
+            .filter_map(|(in_, out)| {
+                let cap_cpuid_in = CpuidIn {
+                    func: in_.func,
+                    // Fall back to index 0 to work around the missing SIGNIFICANT_INDEX
+                    // flag in KVM_TDX_CAPABILITIES.
+                    index: in_.index.or(Some(0)),
+                };
+                let cap_out = caps_cpuid.get(&cap_cpuid_in)?;
+                Some(KvmCpuidEntry2 {
+                    function: in_.func,
+                    index: in_.index.unwrap_or(0),
+                    flags: if in_.index.is_some() {
+                        KvmCpuid2Flag::SIGNIFCANT_INDEX
+                    } else {
+                        KvmCpuid2Flag::empty()
+                    },
+                    eax: out.eax & cap_out.eax,
+                    ebx: out.ebx & cap_out.ebx,
+                    ecx: out.ecx & cap_out.ecx,
+                    edx: out.edx & cap_out.edx,
+                    padding: [0; 3],
+                })
+            })
+            .collect();
 
-            let entry = &mut init.cpuid.entries[init.cpuid.nent as usize];
-            entry.function = in_.func;
-            entry.index = in_.index.unwrap_or(0);
-            entry.flags = if in_.index.is_some() {
-                KvmCpuid2Flag::SIGNIFCANT_INDEX
-            } else {
-                KvmCpuid2Flag::empty()
-            };
-            entry.eax = out.eax & cap_out.eax;
-            entry.ebx = out.ebx & cap_out.ebx;
-            entry.ecx = out.ecx & cap_out.ecx;
-            entry.edx = out.edx & cap_out.edx;
-
-            init.cpuid.nent += 1;
-        }
+        let mut init = KvmTdxInitVm::new_box_zeroed_with_elems(entries.len()).unwrap();
+        init.attributes = attr;
+        init.cpuid.nent = entries.len() as u32;
+        init.cpuid.entries.copy_from_slice(&entries);
 
         tdx_op(&self.vm.fd, KvmTdxCmdId::INIT_VM, 0, Some(&mut *init))?;
         Ok(())

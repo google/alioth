@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::os::fd::OwnedFd;
+use std::ptr;
 
 use snafu::ResultExt;
 
@@ -20,11 +21,18 @@ use crate::hv::{Result, error};
 use crate::sys::kvm::{KvmCpuidFeature, kvm_memory_encrypt_op};
 use crate::sys::tdx::{KvmTdxCmd, KvmTdxCmdId};
 
-pub fn tdx_op<T>(fd: &OwnedFd, cmd: KvmTdxCmdId, flags: u32, data: Option<&mut T>) -> Result<()> {
+pub fn tdx_op<T: ?Sized>(
+    fd: &OwnedFd,
+    cmd: KvmTdxCmdId,
+    flags: u32,
+    data: Option<&mut T>,
+) -> Result<()> {
     let mut req = KvmTdxCmd {
         id: cmd,
         flags,
-        data: data.map(|d| d as *mut _ as _).unwrap_or(0),
+        data: data
+            .map(|d| ptr::from_mut(d).cast::<()>() as u64)
+            .unwrap_or(0),
         hw_error: 0,
     };
     unsafe { kvm_memory_encrypt_op(fd, &mut req) }.context(error::MemEncrypt)?;

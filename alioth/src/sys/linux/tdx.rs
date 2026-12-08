@@ -12,8 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use zerocopy::{FromBytes, Immutable, KnownLayout};
+
 use crate::arch::x86_64::tdx::TdAttr;
-use crate::sys::kvm::{KVM_MAX_CPUID_ENTRIES, KvmCpuid2};
+use crate::sys::kvm::KvmCpuid2;
 use crate::{bitflags, consts};
 
 consts! {
@@ -37,8 +39,8 @@ pub struct KvmTdxCmd {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
-pub struct KvmTdxCapabilities<const N: usize = KVM_MAX_CPUID_ENTRIES> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct KvmTdxCapabilities {
     pub supported_attrs: TdAttr,
     pub supported_xfam: u64,
     pub kernel_tdvmcallinfo_1_r11: u64,
@@ -46,19 +48,19 @@ pub struct KvmTdxCapabilities<const N: usize = KVM_MAX_CPUID_ENTRIES> {
     pub kernel_tdvmcallinfo_1_r12: u64,
     pub user_tdvmcallinfo_1_r12: u64,
     pub reserved: [u64; 250],
-    pub cpuid: KvmCpuid2<N>,
+    pub cpuid: KvmCpuid2,
 }
 
 #[repr(C)]
-#[derive(Debug, Clone)]
-pub struct KvmTdxInitVm<const N: usize = KVM_MAX_CPUID_ENTRIES> {
+#[derive(Debug, KnownLayout, Immutable, FromBytes)]
+pub struct KvmTdxInitVm {
     pub attributes: TdAttr,
     pub xfam: u64,
     pub mrconfigid: [u8; 48],
     pub mrowner: [u8; 48],
     pub mrownerconfig: [u8; 48],
     pub reserved: [u64; 12],
-    pub cpuid: KvmCpuid2<N>,
+    pub cpuid: KvmCpuid2,
 }
 
 #[repr(C)]

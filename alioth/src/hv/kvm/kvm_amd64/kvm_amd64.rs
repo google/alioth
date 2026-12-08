@@ -18,15 +18,17 @@ pub(crate) mod tdx;
 use std::arch::x86_64::CpuidResult;
 use std::collections::HashMap;
 
+use libc::E2BIG;
 use snafu::ResultExt;
+use zerocopy::FromZeros;
 
 use crate::arch::cpuid::CpuidIn;
 #[cfg(target_arch = "x86_64")]
 use crate::hv::CocoSpec;
 use crate::hv::{Kvm, Result, error};
 use crate::sys::kvm::{
-    KVM_CPUID_FEATURES, KVM_MAX_CPUID_ENTRIES, KvmCap, KvmCpuid2, KvmCpuid2Flag, KvmCpuidEntry2,
-    KvmCpuidFeature, KvmX2apicApiFlag, kvm_get_supported_cpuid,
+    KVM_CPUID_FEATURES, KvmCap, KvmCpuid2, KvmCpuid2Flag, KvmCpuidEntry2, KvmCpuidFeature,
+    KvmX2apicApiFlag, kvm_get_supported_cpuid,
 };
 
 impl From<KvmCpuidEntry2> for (CpuidIn, CpuidResult) {
@@ -54,17 +56,22 @@ impl Kvm {
         &self,
         coco: Option<&CocoSpec>,
     ) -> Result<HashMap<CpuidIn, CpuidResult>> {
-        let mut kvm_cpuid2 = KvmCpuid2 {
-            nent: KVM_MAX_CPUID_ENTRIES as u32,
-            padding: 0,
-            entries: [KvmCpuidEntry2::default(); KVM_MAX_CPUID_ENTRIES],
+        let mut nent = 64;
+        let kvm_cpuid2 = loop {
+            let mut kvm_cpuid2 = KvmCpuid2::new_box_zeroed_with_elems(nent).unwrap();
+            kvm_cpuid2.nent = nent as u32;
+            match unsafe { kvm_get_supported_cpuid(&self.fd, &mut kvm_cpuid2) } {
+                Ok(_) => break kvm_cpuid2,
+                Err(e) if e.raw_os_error() == Some(E2BIG) && nent < (1 << 16) => nent *= 2,
+                Err(e) => return Err(e).context(error::GuestCpuid),
+            }
         };
-        unsafe { kvm_get_supported_cpuid(&self.fd, &mut kvm_cpuid2) }.context(error::GuestCpuid)?;
         let mut cpuids: HashMap<_, _> = kvm_cpuid2
             .entries
-            .into_iter()
-            .filter(|e| e.eax != 0 || e.ebx != 0 || e.ecx != 0 || e.edx != 0)
+            .iter()
             .take(kvm_cpuid2.nent as usize)
+            .copied()
+            .filter(|e| e.eax != 0 || e.ebx != 0 || e.ecx != 0 || e.edx != 0)
             .map(From::from)
             .collect();
 
