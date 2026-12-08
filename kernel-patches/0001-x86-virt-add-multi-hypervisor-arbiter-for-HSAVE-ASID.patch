@@ -1,0 +1,957 @@
+From 53a55beb64c987dc635aa2e2b64839b0f956cc73 Mon Sep 17 00:00:00 2001
+From: Peter Oskolkov <posk@google.com>
+Date: Mon, 7 Dec 2026 12:56:56 -0800
+Subject: [PATCH] x86/virt: add multi-hypervisor arbiter for HSAVE, ASID/VPID,
+ and lazy CPU handoff
+
+---
+ arch/x86/entry/entry_64.S          |   2 +-
+ arch/x86/include/asm/kvm-x86-ops.h |   1 +
+ arch/x86/include/asm/kvm_host.h    |   1 +
+ arch/x86/include/asm/virt.h        |  73 ++++++
+ arch/x86/kernel/cpu/common.c       |   2 +-
+ arch/x86/kernel/fpu/core.c         |   2 +-
+ arch/x86/kvm/svm/svm.c             |  55 +++--
+ arch/x86/kvm/vmx/main.c            |   1 +
+ arch/x86/kvm/vmx/vmx.c             |  25 +-
+ arch/x86/kvm/vmx/x86_ops.h         |   1 +
+ arch/x86/kvm/x86.c                 |  19 ++
+ arch/x86/virt/hw.c                 | 357 +++++++++++++++++++++++++++--
+ 12 files changed, 470 insertions(+), 69 deletions(-)
+
+diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
+index 253f0a585927..3b1128a3af2e 100644
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -1572,5 +1572,5 @@ SYM_FUNC_START(clear_bhb_loop)
+ 	pop	%rbp
+ 	RET
+ SYM_FUNC_END(clear_bhb_loop)
+-EXPORT_SYMBOL_FOR_KVM(clear_bhb_loop)
++EXPORT_SYMBOL_GPL(clear_bhb_loop)
+ STACK_FRAME_NON_STANDARD(clear_bhb_loop)
+diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
+index 4dde4e3e608a..c9fe9a458bbe 100644
+--- a/arch/x86/include/asm/kvm-x86-ops.h
++++ b/arch/x86/include/asm/kvm-x86-ops.h
+@@ -17,6 +17,7 @@
+ KVM_X86_OP(check_processor_compatibility)
+ KVM_X86_OP(enable_virtualization_cpu)
+ KVM_X86_OP(disable_virtualization_cpu)
++KVM_X86_OP_OPTIONAL(release_virt_cpu)
+ KVM_X86_OP(hardware_unsetup)
+ KVM_X86_OP(has_emulated_msr)
+ KVM_X86_OP(vcpu_after_set_cpuid)
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 1ee4b127004d..9a31902f6f74 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1514,6 +1514,7 @@ struct kvm_x86_ops {
+ 
+ 	int (*enable_virtualization_cpu)(void);
+ 	void (*disable_virtualization_cpu)(void);
++	void (*release_virt_cpu)(void);
+ 	cpu_emergency_virt_cb *emergency_disable_virtualization_cpu;
+ 
+ 	void (*hardware_unsetup)(void);
+diff --git a/arch/x86/include/asm/virt.h b/arch/x86/include/asm/virt.h
+index 1558a0673d06..15c7e4c67afd 100644
+--- a/arch/x86/include/asm/virt.h
++++ b/arch/x86/include/asm/virt.h
+@@ -2,10 +2,30 @@
+ #ifndef _ASM_X86_VIRT_H
+ #define _ASM_X86_VIRT_H
+ 
++#include <linux/errno.h>
++#include <linux/percpu.h>
++#include <linux/preempt.h>
++#include <linux/types.h>
++
+ #include <asm/reboot.h>
+ 
+ typedef void (cpu_emergency_virt_cb)(void);
+ 
++#define X86_VIRT_ARBITER_API 1
++
++enum x86_virt_asid_slot {
++	X86_VIRT_ASID_SLOT_PRIMARY = 0,
++	X86_VIRT_ASID_SLOT_SECONDARY = 1,
++};
++
++struct x86_virt_owner_ops {
++	const char *name;
++	/* Invoked with IRQs disabled during lazy per-CPU hypervisor switch or release. */
++	void (*release_virt_cpu)(void);
++	/* True if incoming owner runs its own cross-vCPU IBPB on claim (e.g. KVM). */
++	bool handles_ibpb;
++};
++
+ #if IS_ENABLED(CONFIG_KVM_X86)
+ extern bool virt_rebooting;
+ 
+@@ -18,9 +38,62 @@ int x86_virt_emergency_disable_virtualization_cpu(void);
+ 
+ void x86_virt_register_emergency_callback(cpu_emergency_virt_cb *callback);
+ void x86_virt_unregister_emergency_callback(cpu_emergency_virt_cb *callback);
++
++void x86_virt_handle_nmi(void);
++
++DECLARE_PER_CPU(const struct x86_virt_owner_ops *, x86_virt_cpu_owner);
++void __x86_virt_switch_owner(const struct x86_virt_owner_ops *owner);
++
++static __always_inline void
++x86_virt_claim_cpu(const struct x86_virt_owner_ops *owner)
++{
++	preempt_disable();
++	if (unlikely(__this_cpu_read(x86_virt_cpu_owner) != owner))
++		__x86_virt_switch_owner(owner);
++	preempt_enable();
++}
++
++void x86_virt_release_cpu(const struct x86_virt_owner_ops *owner);
++void x86_virt_unregister_owner(const struct x86_virt_owner_ops *owner);
++
++#if IS_ENABLED(CONFIG_KVM_INTEL)
++int x86_virt_alloc_vpid(void);
++void x86_virt_free_vpid(int vpid);
++#else
++static inline int x86_virt_alloc_vpid(void) { return 0; }
++static inline void x86_virt_free_vpid(int vpid) {}
++#endif
++
++#if IS_ENABLED(CONFIG_KVM_AMD)
++phys_addr_t x86_virt_svm_hsave_pa(int cpu);
++void *x86_virt_svm_hsave_va(int cpu);
++int x86_virt_get_asid_range(enum x86_virt_asid_slot slot,
++			    u32 *min_asid, u32 *max_asid);
++#else
++static inline phys_addr_t x86_virt_svm_hsave_pa(int cpu) { return 0; }
++static inline void *x86_virt_svm_hsave_va(int cpu) { return NULL; }
++static inline int x86_virt_get_asid_range(enum x86_virt_asid_slot slot,
++					  u32 *min_asid, u32 *max_asid)
++{
++	return -EOPNOTSUPP;
++}
++#endif
+ #else
+ static __always_inline void x86_virt_init(void) {}
+ static inline int x86_virt_emergency_disable_virtualization_cpu(void) { return -ENOENT; }
++static inline void x86_virt_handle_nmi(void) {}
++static inline void x86_virt_claim_cpu(const struct x86_virt_owner_ops *owner) {}
++static inline void x86_virt_release_cpu(const struct x86_virt_owner_ops *owner) {}
++static inline void x86_virt_unregister_owner(const struct x86_virt_owner_ops *owner) {}
++static inline int x86_virt_alloc_vpid(void) { return 0; }
++static inline void x86_virt_free_vpid(int vpid) {}
++static inline phys_addr_t x86_virt_svm_hsave_pa(int cpu) { return 0; }
++static inline void *x86_virt_svm_hsave_va(int cpu) { return NULL; }
++static inline int x86_virt_get_asid_range(enum x86_virt_asid_slot slot,
++					  u32 *min_asid, u32 *max_asid)
++{
++	return -EOPNOTSUPP;
++}
+ #endif
+ 
+ #endif /* _ASM_X86_VIRT_H */
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+index 7e4eb704fe70..d9e2f58ffe10 100644
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -765,7 +765,7 @@ void load_direct_gdt(int cpu)
+ 	gdt_descr.size = GDT_SIZE - 1;
+ 	load_gdt(&gdt_descr);
+ }
+-EXPORT_SYMBOL_FOR_KVM(load_direct_gdt);
++EXPORT_SYMBOL_GPL(load_direct_gdt);
+ 
+ /* Load a fixmap remapping of the per-cpu GDT */
+ void load_fixmap_gdt(int cpu)
+diff --git a/arch/x86/kernel/fpu/core.c b/arch/x86/kernel/fpu/core.c
+index 80a7f41cf3ad..0427293b18a3 100644
+--- a/arch/x86/kernel/fpu/core.c
++++ b/arch/x86/kernel/fpu/core.c
+@@ -433,7 +433,7 @@ int fpu_swap_kvm_fpstate(struct fpu_guest *guest_fpu, bool enter_guest)
+ 	fpregs_unlock();
+ 	return 0;
+ }
+-EXPORT_SYMBOL_FOR_KVM(fpu_swap_kvm_fpstate);
++EXPORT_SYMBOL_GPL(fpu_swap_kvm_fpstate);
+ 
+ void fpu_copy_guest_fpstate_to_uabi(struct fpu_guest *gfpu, void *buf,
+ 				    unsigned int size, u64 xfeatures, u32 pkru)
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+index e30ee80624b7..318cadee4095 100644
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -556,7 +556,16 @@ static __always_inline struct sev_es_save_area *sev_es_host_save_area(struct svm
+ 
+ static void svm_emergency_disable_virtualization_cpu(void)
+ {
+-	wrmsrq(MSR_VM_HSAVE_PA, 0);
++	/*
++	 * MSR_VM_HSAVE_PA is owned and cleared by arch/x86/virt after all
++	 * emergency callbacks complete.
++	 */
++}
++
++static void svm_release_virt_cpu(void)
++{
++	if (tsc_scaling)
++		__svm_write_tsc_multiplier(SVM_TSC_RATIO_DEFAULT);
+ }
+ 
+ static void svm_disable_virtualization_cpu(void)
+@@ -566,15 +575,13 @@ static void svm_disable_virtualization_cpu(void)
+ 		__svm_write_tsc_multiplier(SVM_TSC_RATIO_DEFAULT);
+ 
+ 	x86_virt_put_ref(X86_FEATURE_SVM);
+-	wrmsrq(MSR_VM_HSAVE_PA, 0);
+-
+-	amd_pmu_disable_virt();
+ }
+ 
+ static int svm_enable_virtualization_cpu(void)
+ {
+ 
+ 	struct svm_cpu_data *sd;
++	u32 asid_min, asid_max;
+ 	int me = raw_smp_processor_id();
+ 	int r;
+ 
+@@ -589,11 +596,15 @@ static int svm_enable_virtualization_cpu(void)
+ 	 * to acquire a new ASID, preventing a latent ASID collision.
+ 	 */
+ 	sd->asid_generation++;
+-	sd->max_asid = cpuid_ebx(SVM_CPUID_FUNC) - 1;
++	if (!x86_virt_get_asid_range(X86_VIRT_ASID_SLOT_PRIMARY,
++				     &asid_min, &asid_max)) {
++		sd->min_asid = max_t(u32, asid_min, max_sev_asid + 1);
++		sd->max_asid = asid_max;
++	} else {
++		sd->max_asid = cpuid_ebx(SVM_CPUID_FUNC) - 1;
++		sd->min_asid = max_sev_asid + 1;
++	}
+ 	sd->next_asid = sd->max_asid + 1;
+-	sd->min_asid = max_sev_asid + 1;
+-
+-	wrmsrq(MSR_VM_HSAVE_PA, sd->save_area_pa);
+ 
+ 	if (cpu_feature_enabled(X86_FEATURE_TSCRATEMSR)) {
+ 		/*
+@@ -607,8 +618,6 @@ static int svm_enable_virtualization_cpu(void)
+ 
+ 	svm_init_erratum_383();
+ 
+-	amd_pmu_enable_virt();
+-
+ 	return 0;
+ }
+ 
+@@ -620,7 +629,6 @@ static void svm_cpu_uninit(int cpu)
+ 		return;
+ 
+ 	kfree(sd->sev_vmcbs);
+-	__free_page(__sme_pa_to_page(sd->save_area_pa));
+ 	sd->save_area_pa = 0;
+ 	sd->save_area = NULL;
+ }
+@@ -628,26 +636,22 @@ static void svm_cpu_uninit(int cpu)
+ static int svm_cpu_init(int cpu)
+ {
+ 	struct svm_cpu_data *sd = per_cpu_ptr(&svm_data, cpu);
+-	struct page *save_area_page;
+-	int ret = -ENOMEM;
++	int ret;
+ 
+ 	memset(sd, 0, sizeof(struct svm_cpu_data));
+-	save_area_page = snp_safe_alloc_page_node(cpu_to_node(cpu), GFP_KERNEL);
+-	if (!save_area_page)
+-		return ret;
++	sd->save_area = x86_virt_svm_hsave_va(cpu);
++	sd->save_area_pa = x86_virt_svm_hsave_pa(cpu);
++	if (WARN_ON_ONCE(!sd->save_area || !sd->save_area_pa))
++		return -ENODEV;
+ 
+ 	ret = sev_cpu_init(sd);
+-	if (ret)
+-		goto free_save_area;
++	if (ret) {
++		sd->save_area = NULL;
++		sd->save_area_pa = 0;
++		return ret;
++	}
+ 
+-	sd->save_area = page_address(save_area_page);
+-	sd->save_area_pa = __sme_page_pa(save_area_page);
+ 	return 0;
+-
+-free_save_area:
+-	__free_page(save_area_page);
+-	return ret;
+-
+ }
+ 
+ static void set_dr_intercepts(struct vcpu_svm *svm)
+@@ -5468,6 +5472,7 @@ struct kvm_x86_ops svm_x86_ops __initdata = {
+ 	.hardware_unsetup = svm_hardware_unsetup,
+ 	.enable_virtualization_cpu = svm_enable_virtualization_cpu,
+ 	.disable_virtualization_cpu = svm_disable_virtualization_cpu,
++	.release_virt_cpu = svm_release_virt_cpu,
+ 	.emergency_disable_virtualization_cpu = svm_emergency_disable_virtualization_cpu,
+ 	.has_emulated_msr = svm_has_emulated_msr,
+ 
+diff --git a/arch/x86/kvm/vmx/main.c b/arch/x86/kvm/vmx/main.c
+index d75170a6199e..d9f8e36c96a8 100644
+--- a/arch/x86/kvm/vmx/main.c
++++ b/arch/x86/kvm/vmx/main.c
+@@ -1006,6 +1006,7 @@ struct kvm_x86_ops vt_x86_ops __initdata = {
+ 
+ 	.enable_virtualization_cpu = vmx_enable_virtualization_cpu,
+ 	.disable_virtualization_cpu = vt_op(disable_virtualization_cpu),
++	.release_virt_cpu = vmx_release_virt_cpu,
+ 	.emergency_disable_virtualization_cpu = vmx_emergency_disable_virtualization_cpu,
+ 
+ 	.has_emulated_msr = vt_op(has_emulated_msr),
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index 82eb891f684c..418b60851cad 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -598,9 +598,6 @@ DEFINE_PER_CPU(struct vmcs *, current_vmcs);
+  */
+ static DEFINE_PER_CPU(struct list_head, loaded_vmcss_on_cpu);
+ 
+-static DECLARE_BITMAP(vmx_vpid_bitmap, VMX_NR_VPIDS);
+-static DEFINE_SPINLOCK(vmx_vpid_lock);
+-
+ struct vmcs_config vmcs_config __ro_after_init;
+ struct vmx_capability vmx_capability __ro_after_init;
+ 
+@@ -3049,6 +3046,11 @@ void vmx_disable_virtualization_cpu(void)
+ 	hv_reset_evmcs();
+ }
+ 
++void vmx_release_virt_cpu(void)
++{
++	this_cpu_write(current_vmcs, NULL);
++}
++
+ struct vmcs *alloc_vmcs_cpu(bool shadow, int cpu, gfp_t flags)
+ {
+ 	int node = cpu_to_node(cpu);
+@@ -4094,27 +4096,16 @@ static void seg_setup(int seg)
+ 
+ int allocate_vpid(void)
+ {
+-	int vpid;
+-
+ 	if (!enable_vpid)
+ 		return 0;
+-	spin_lock(&vmx_vpid_lock);
+-	vpid = find_first_zero_bit(vmx_vpid_bitmap, VMX_NR_VPIDS);
+-	if (vpid < VMX_NR_VPIDS)
+-		__set_bit(vpid, vmx_vpid_bitmap);
+-	else
+-		vpid = 0;
+-	spin_unlock(&vmx_vpid_lock);
+-	return vpid;
++	return x86_virt_alloc_vpid();
+ }
+ 
+ void free_vpid(int vpid)
+ {
+ 	if (!enable_vpid || vpid == 0)
+ 		return;
+-	spin_lock(&vmx_vpid_lock);
+-	__clear_bit(vpid, vmx_vpid_bitmap);
+-	spin_unlock(&vmx_vpid_lock);
++	x86_virt_free_vpid(vpid);
+ }
+ 
+ static void vmx_msr_bitmap_l01_changed(struct vcpu_vmx *vmx)
+@@ -8642,8 +8633,6 @@ __init int vmx_hardware_setup(void)
+ 	kvm_caps.has_bus_lock_exit = cpu_has_vmx_bus_lock_detection();
+ 	kvm_caps.has_notify_vmexit = cpu_has_notify_vmexit();
+ 
+-	set_bit(0, vmx_vpid_bitmap); /* 0 is reserved for host */
+-
+ 	if (enable_ept)
+ 		kvm_mmu_set_ept_masks(enable_ept_ad_bits);
+ 	else
+diff --git a/arch/x86/kvm/vmx/x86_ops.h b/arch/x86/kvm/vmx/x86_ops.h
+index cd72684d075d..6a9587659451 100644
+--- a/arch/x86/kvm/vmx/x86_ops.h
++++ b/arch/x86/kvm/vmx/x86_ops.h
+@@ -16,6 +16,7 @@ void vmx_hardware_unsetup(void);
+ int vmx_check_processor_compat(void);
+ int vmx_enable_virtualization_cpu(void);
+ void vmx_disable_virtualization_cpu(void);
++void vmx_release_virt_cpu(void);
+ void vmx_emergency_disable_virtualization_cpu(void);
+ int vmx_vm_init(struct kvm *kvm);
+ void vmx_vm_destroy(struct kvm *kvm);
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 26e7beaff8a0..92e008d25868 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -2543,10 +2543,25 @@ static bool need_emulate_wbinvd(struct kvm_vcpu *vcpu)
+ 
+ static DEFINE_PER_CPU(struct kvm_vcpu *, last_vcpu);
+ 
++static void kvm_arch_virt_release_cpu(void)
++{
++	this_cpu_write(last_vcpu, NULL);
++	if (kvm_x86_ops.release_virt_cpu)
++		kvm_x86_call(release_virt_cpu)();
++}
++
++static const struct x86_virt_owner_ops kvm_virt_owner = {
++	.name = "kvm",
++	.release_virt_cpu = kvm_arch_virt_release_cpu,
++	.handles_ibpb = true,
++};
++
+ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ {
+ 	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
+ 
++	x86_virt_claim_cpu(&kvm_virt_owner);
++
+ 	kvm_request_l1tf_flush_l1d();
+ 
+ 	if (vcpu->scheduled_out && pmu->version && pmu->event_count) {
+@@ -7238,6 +7253,7 @@ void kvm_x86_vendor_exit(void)
+ 	irq_work_sync(&pvclock_irq_work);
+ 	cancel_work_sync(&pvclock_gtod_work);
+ #endif
++	x86_virt_unregister_owner(&kvm_virt_owner);
+ 	kvm_x86_call(hardware_unsetup)();
+ 	kvm_destroy_user_return_msrs();
+ 	kvm_mmu_vendor_module_exit();
+@@ -9780,6 +9796,7 @@ void kvm_arch_enable_virtualization(void)
+ void kvm_arch_disable_virtualization(void)
+ {
+ 	x86_virt_unregister_emergency_callback(kvm_x86_ops.emergency_disable_virtualization_cpu);
++	x86_virt_unregister_owner(&kvm_virt_owner);
+ }
+ 
+ int kvm_arch_enable_virtualization_cpu(void)
+@@ -9899,6 +9916,8 @@ void kvm_arch_shutdown(void)
+ 
+ void kvm_arch_disable_virtualization_cpu(void)
+ {
++	x86_virt_release_cpu(&kvm_virt_owner);
++
+ 	kvm_x86_call(disable_virtualization_cpu)();
+ 
+ 	/*
+diff --git a/arch/x86/virt/hw.c b/arch/x86/virt/hw.c
+index a236447ac7a2..d99926d93f6c 100644
+--- a/arch/x86/virt/hw.c
++++ b/arch/x86/virt/hw.c
+@@ -1,16 +1,33 @@
+ // SPDX-License-Identifier: GPL-2.0-only
++#include <linux/bitmap.h>
++#include <linux/cc_platform.h>
+ #include <linux/cpu.h>
+ #include <linux/cpumask.h>
+ #include <linux/errno.h>
+-#include <linux/kvm_types.h>
++#include <linux/export.h>
+ #include <linux/list.h>
++#include <linux/mem_encrypt.h>
++#include <linux/mm.h>
++#include <linux/mutex.h>
+ #include <linux/percpu.h>
+-
++#include <linux/rcupdate.h>
++#include <linux/spinlock.h>
++#include <linux/user-return-notifier.h>
++
++#include <asm/cpuid/api.h>
++#include <asm/cpufeature.h>
++#include <asm/entry-common.h>
++#include <asm/irq_vectors.h>
++#include <asm/nospec-branch.h>
+ #include <asm/perf_event.h>
+ #include <asm/processor.h>
++#include <asm/svm.h>
++#include <asm/trapnr.h>
+ #include <asm/virt.h>
+ #include <asm/vmx.h>
+ 
++#define X86_VIRT_MAX_EMERGENCY_CBS 4
++
+ struct x86_virt_ops {
+ 	int feature;
+ 	int (*enable_virtualization_cpu)(void);
+@@ -20,41 +37,80 @@ struct x86_virt_ops {
+ static struct x86_virt_ops virt_ops __ro_after_init;
+ 
+ __visible bool virt_rebooting;
+-EXPORT_SYMBOL_FOR_KVM(virt_rebooting);
++EXPORT_SYMBOL_GPL(virt_rebooting);
+ 
+ static DEFINE_PER_CPU(int, virtualization_nr_users);
+ 
+-static cpu_emergency_virt_cb __rcu *kvm_emergency_callback;
++DEFINE_PER_CPU(const struct x86_virt_owner_ops *, x86_virt_cpu_owner);
++EXPORT_PER_CPU_SYMBOL_GPL(x86_virt_cpu_owner);
++
++static DEFINE_MUTEX(x86_virt_emergency_cb_lock);
++static cpu_emergency_virt_cb __rcu *x86_virt_emergency_callbacks[X86_VIRT_MAX_EMERGENCY_CBS];
+ 
+ void x86_virt_register_emergency_callback(cpu_emergency_virt_cb *callback)
+ {
+-	if (WARN_ON_ONCE(rcu_access_pointer(kvm_emergency_callback)))
++	int i, free_slot = -1;
++
++	if (WARN_ON_ONCE(!callback))
++		return;
++
++	guard(mutex)(&x86_virt_emergency_cb_lock);
++
++	for (i = 0; i < X86_VIRT_MAX_EMERGENCY_CBS; i++) {
++		cpu_emergency_virt_cb *cur =
++			rcu_access_pointer(x86_virt_emergency_callbacks[i]);
++
++		if (cur == callback) {
++			WARN_ON_ONCE(1);
++			return;
++		}
++		if (!cur && free_slot < 0)
++			free_slot = i;
++	}
++
++	if (WARN_ON_ONCE(free_slot < 0))
+ 		return;
+ 
+-	rcu_assign_pointer(kvm_emergency_callback, callback);
++	rcu_assign_pointer(x86_virt_emergency_callbacks[free_slot], callback);
+ }
+-EXPORT_SYMBOL_FOR_KVM(x86_virt_register_emergency_callback);
++EXPORT_SYMBOL_GPL(x86_virt_register_emergency_callback);
+ 
+ void x86_virt_unregister_emergency_callback(cpu_emergency_virt_cb *callback)
+ {
+-	if (WARN_ON_ONCE(rcu_access_pointer(kvm_emergency_callback) != callback))
++	bool found = false;
++	int i;
++
++	if (WARN_ON_ONCE(!callback))
++		return;
++
++	scoped_guard(mutex, &x86_virt_emergency_cb_lock) {
++		for (i = 0; i < X86_VIRT_MAX_EMERGENCY_CBS; i++) {
++			if (rcu_access_pointer(x86_virt_emergency_callbacks[i]) == callback) {
++				rcu_assign_pointer(x86_virt_emergency_callbacks[i], NULL);
++				found = true;
++				break;
++			}
++		}
++	}
++
++	if (WARN_ON_ONCE(!found))
+ 		return;
+ 
+-	rcu_assign_pointer(kvm_emergency_callback, NULL);
+ 	synchronize_rcu();
+ }
+-EXPORT_SYMBOL_FOR_KVM(x86_virt_unregister_emergency_callback);
++EXPORT_SYMBOL_GPL(x86_virt_unregister_emergency_callback);
+ 
+-static void x86_virt_invoke_kvm_emergency_callback(void)
++static void x86_virt_invoke_emergency_callbacks(void)
+ {
+-	cpu_emergency_virt_cb *kvm_callback;
++	int i;
+ 
+ 	/*
+ 	 * RCU may not be watching the crashing CPU here, so rcu_dereference()
+ 	 * triggers a suspicious-RCU-usage splat. In principle, a concurrent
+-	 * KVM module unload could race with this read; see commit 2baa33a8ddd6
+-	 * ("KVM: x86: Leave user-return notifier registered on reboot/shutdown")
+-	 * which notes that nothing prevents module unload during panic/reboot.
++	 * hypervisor module unload could race with these reads; see commit
++	 * 2baa33a8ddd6 ("KVM: x86: Leave user-return notifier registered on
++	 * reboot/shutdown") which notes that nothing prevents module unload
++	 * during panic/reboot.
+ 	 *
+ 	 * However, taking a lock here would be riskier than the current race:
+ 	 * the system is going down via NMI shootdown, and any lock could be
+@@ -62,14 +118,125 @@ static void x86_virt_invoke_kvm_emergency_callback(void)
+ 	 * the lockdep splat and accept the comically small remaining race;
+ 	 * panic context inherently cannot guarantee complete correctness.
+ 	 */
+-	kvm_callback = rcu_dereference_raw(kvm_emergency_callback);
+-	if (kvm_callback)
+-		kvm_callback();
++	for (i = 0; i < X86_VIRT_MAX_EMERGENCY_CBS; i++) {
++		cpu_emergency_virt_cb *cb =
++			rcu_dereference_raw(x86_virt_emergency_callbacks[i]);
++
++		if (cb)
++			cb();
++	}
++}
++
++void x86_virt_handle_nmi(void)
++{
++#if IS_ENABLED(CONFIG_KVM_INTEL)
++	x86_entry_from_kvm(EVENT_TYPE_NMI, NMI_VECTOR);
++#else
++	WARN_ON_ONCE(1);
++#endif
++}
++EXPORT_SYMBOL_GPL(x86_virt_handle_nmi);
++
++void __x86_virt_switch_owner(const struct x86_virt_owner_ops *owner)
++{
++	const struct x86_virt_owner_ops *prev;
++
++	guard(irqsave)();
++
++	prev = this_cpu_read(x86_virt_cpu_owner);
++	if (prev == owner)
++		return;
++
++	if (prev) {
++		if (prev->release_virt_cpu)
++			prev->release_virt_cpu();
++
++		/*
++		 * Flush lazy user-return MSRs when handing a pCPU to another
++		 * hypervisor or releasing ownership in normal task context.
++		 * On a forced reboot IPI, an interrupted task may be modifying
++		 * its MSR notifier list.
++		 */
++		if (likely(in_task() && !virt_rebooting))
++			fire_user_return_notifiers();
++
++		if (owner && !owner->handles_ibpb &&
++		    static_branch_unlikely(&switch_vcpu_ibpb))
++			indirect_branch_prediction_barrier();
++	}
++
++	this_cpu_write(x86_virt_cpu_owner, owner);
+ }
++EXPORT_SYMBOL_GPL(__x86_virt_switch_owner);
++
++void x86_virt_release_cpu(const struct x86_virt_owner_ops *owner)
++{
++	guard(irqsave)();
++
++	if (this_cpu_read(x86_virt_cpu_owner) != owner)
++		return;
++
++	__x86_virt_switch_owner(NULL);
++}
++EXPORT_SYMBOL_GPL(x86_virt_release_cpu);
++
++static void __x86_virt_unregister_owner_cpu(void *info)
++{
++	const struct x86_virt_owner_ops *owner = info;
++
++	x86_virt_release_cpu(owner);
++}
++
++void x86_virt_unregister_owner(const struct x86_virt_owner_ops *owner)
++{
++	int cpu;
++
++	if (!owner)
++		return;
++
++	cpus_read_lock();
++	on_each_cpu(__x86_virt_unregister_owner_cpu, (void *)owner, 1);
++	for_each_possible_cpu(cpu) {
++		if (!cpu_online(cpu) &&
++		    per_cpu(x86_virt_cpu_owner, cpu) == owner)
++			per_cpu(x86_virt_cpu_owner, cpu) = NULL;
++	}
++	cpus_read_unlock();
++}
++EXPORT_SYMBOL_GPL(x86_virt_unregister_owner);
+ 
+ #if IS_ENABLED(CONFIG_KVM_INTEL)
+ static DEFINE_PER_CPU(struct vmcs *, root_vmcs);
+ 
++static DECLARE_BITMAP(vmx_vpid_bitmap, VMX_NR_VPIDS);
++static DEFINE_SPINLOCK(vmx_vpid_lock);
++
++int x86_virt_alloc_vpid(void)
++{
++	int vpid;
++
++	spin_lock(&vmx_vpid_lock);
++	vpid = find_first_zero_bit(vmx_vpid_bitmap, VMX_NR_VPIDS);
++	if (vpid < VMX_NR_VPIDS)
++		__set_bit(vpid, vmx_vpid_bitmap);
++	else
++		vpid = 0;
++	spin_unlock(&vmx_vpid_lock);
++	return vpid;
++}
++EXPORT_SYMBOL_GPL(x86_virt_alloc_vpid);
++
++void x86_virt_free_vpid(int vpid)
++{
++	if (vpid <= 0 || vpid >= VMX_NR_VPIDS)
++		return;
++
++	spin_lock(&vmx_vpid_lock);
++	__clear_bit(vpid, vmx_vpid_bitmap);
++	spin_unlock(&vmx_vpid_lock);
++}
++EXPORT_SYMBOL_GPL(x86_virt_free_vpid);
++
+ static int x86_virt_cpu_vmxon(void)
+ {
+ 	u64 vmxon_pointer = __pa(per_cpu(root_vmcs, raw_smp_processor_id()));
+@@ -147,7 +314,7 @@ static void x86_vmx_emergency_disable_virtualization_cpu(void)
+ 	if (!(__read_cr4() & X86_CR4_VMXE))
+ 		return;
+ 
+-	x86_virt_invoke_kvm_emergency_callback();
++	x86_virt_invoke_emergency_callbacks();
+ 
+ 	x86_vmx_disable_virtualization_cpu();
+ }
+@@ -207,6 +374,7 @@ static __init int __x86_vmx_init(void)
+ 		per_cpu(root_vmcs, cpu) = vmcs;
+ 	}
+ 
++	set_bit(0, vmx_vpid_bitmap); /* 0 is reserved for host */
+ 	memcpy(&virt_ops, &vmx_ops, sizeof(virt_ops));
+ 	return 0;
+ }
+@@ -226,6 +394,47 @@ static __init void x86_vmx_exit(void) { }
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_KVM_AMD)
++static DEFINE_PER_CPU(void *, svm_hsave_area);
++static DEFINE_PER_CPU(phys_addr_t, svm_hsave_pa);
++
++struct x86_virt_asid_range {
++	u32 min;
++	u32 max;
++	bool valid;
++};
++static struct x86_virt_asid_range svm_asid_ranges[2] __ro_after_init;
++
++phys_addr_t x86_virt_svm_hsave_pa(int cpu)
++{
++	return per_cpu(svm_hsave_pa, cpu);
++}
++EXPORT_SYMBOL_GPL(x86_virt_svm_hsave_pa);
++
++void *x86_virt_svm_hsave_va(int cpu)
++{
++	return per_cpu(svm_hsave_area, cpu);
++}
++EXPORT_SYMBOL_GPL(x86_virt_svm_hsave_va);
++
++int x86_virt_get_asid_range(enum x86_virt_asid_slot slot,
++			    u32 *min_asid, u32 *max_asid)
++{
++	if (!min_asid || !max_asid)
++		return -EINVAL;
++	if (slot < X86_VIRT_ASID_SLOT_PRIMARY ||
++	    slot > X86_VIRT_ASID_SLOT_SECONDARY)
++		return -EINVAL;
++	if (virt_ops.feature != X86_FEATURE_SVM)
++		return -EOPNOTSUPP;
++	if (!svm_asid_ranges[slot].valid)
++		return -ENOSPC;
++
++	*min_asid = svm_asid_ranges[slot].min;
++	*max_asid = svm_asid_ranges[slot].max;
++	return 0;
++}
++EXPORT_SYMBOL_GPL(x86_virt_get_asid_range);
++
+ static int x86_svm_enable_virtualization_cpu(void)
+ {
+ 	u64 efer;
+@@ -235,6 +444,8 @@ static int x86_svm_enable_virtualization_cpu(void)
+ 		return -EBUSY;
+ 
+ 	wrmsrq(MSR_EFER, efer | EFER_SVME);
++	wrmsrq(MSR_VM_HSAVE_PA, this_cpu_read(svm_hsave_pa));
++	amd_pmu_enable_virt();
+ 	return 0;
+ }
+ 
+@@ -253,8 +464,11 @@ static int x86_svm_disable_virtualization_cpu(void)
+ 	r = 0;
+ 
+ fault:
++	wrmsrq_safe(MSR_VM_HSAVE_PA, 0);
+ 	rdmsrq(MSR_EFER, efer);
+ 	wrmsrq(MSR_EFER, efer & ~EFER_SVME);
++	if (!virt_rebooting)
++		amd_pmu_disable_virt();
+ 	return r;
+ }
+ 
+@@ -268,11 +482,48 @@ static void x86_svm_emergency_disable_virtualization_cpu(void)
+ 	if (!(efer & EFER_SVME))
+ 		return;
+ 
+-	x86_virt_invoke_kvm_emergency_callback();
++	x86_virt_invoke_emergency_callbacks();
+ 
+ 	x86_svm_disable_virtualization_cpu();
+ }
+ 
++static struct page *__init x86_svm_alloc_hsave_page(int node)
++{
++	unsigned long pfn;
++	struct page *p;
++
++	if (!cc_platform_has(CC_ATTR_HOST_SEV_SNP))
++		return alloc_pages_node(node, GFP_KERNEL | __GFP_ZERO, 0);
++
++	p = alloc_pages_node(node, GFP_KERNEL | __GFP_ZERO, 1);
++	if (!p)
++		return NULL;
++
++	split_page(p, 1);
++	pfn = page_to_pfn(p);
++	if (IS_ALIGNED(pfn, PTRS_PER_PMD))
++		__free_page(p++);
++	else
++		__free_page(p + 1);
++	return p;
++}
++
++static __init void x86_svm_exit(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		void *va = per_cpu(svm_hsave_area, cpu);
++
++		if (va) {
++			free_page((unsigned long)va);
++			per_cpu(svm_hsave_area, cpu) = NULL;
++			per_cpu(svm_hsave_pa, cpu) = 0;
++		}
++	}
++	memset(svm_asid_ranges, 0, sizeof(svm_asid_ranges));
++}
++
+ static __init int x86_svm_init(void)
+ {
+ 	const struct x86_virt_ops svm_ops = {
+@@ -281,16 +532,74 @@ static __init int x86_svm_init(void)
+ 		.disable_virtualization_cpu = x86_svm_disable_virtualization_cpu,
+ 		.emergency_disable_virtualization_cpu = x86_svm_emergency_disable_virtualization_cpu,
+ 	};
++	u32 nasid, hw_sev_max_asid = 0, total_max;
++	int cpu;
+ 
+ 	if (!cpu_feature_enabled(X86_FEATURE_SVM) ||
+ 	    cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT))
+ 		return -EOPNOTSUPP;
+ 
++	nasid = cpuid_ebx(SVM_CPUID_FUNC);
++	if (nasid < 2)
++		return -EOPNOTSUPP;
++
++	total_max = nasid - 1;
++	if (boot_cpu_has(X86_FEATURE_SEV) &&
++	    boot_cpu_data.extended_cpuid_level >= 0x8000001f) {
++		unsigned int eax, ebx, ecx, edx;
++
++		cpuid(0x8000001f, &eax, &ebx, &ecx, &edx);
++		hw_sev_max_asid = ecx;
++	}
++
++	/*
++	 * Keep ASIDs [1 .. hw_sev_max_asid] unconditionally reserved for SEV
++	 * regardless of module load order, and partition the remaining non-SEV
++	 * ASIDs between primary (KVM) and secondary (Airlock) hypervisors.
++	 */
++	if (hw_sev_max_asid < total_max) {
++		u32 non_sev_min = hw_sev_max_asid + 1;
++		u32 usable = total_max - non_sev_min + 1;
++
++		if (usable >= 2) {
++			u32 half = usable / 2;
++
++			svm_asid_ranges[X86_VIRT_ASID_SLOT_PRIMARY] = (struct x86_virt_asid_range){
++				.min = non_sev_min,
++				.max = non_sev_min + half - 1,
++				.valid = true,
++			};
++			svm_asid_ranges[X86_VIRT_ASID_SLOT_SECONDARY] = (struct x86_virt_asid_range){
++				.min = non_sev_min + half,
++				.max = total_max,
++				.valid = true,
++			};
++		} else {
++			svm_asid_ranges[X86_VIRT_ASID_SLOT_PRIMARY] = (struct x86_virt_asid_range){
++				.min = non_sev_min,
++				.max = non_sev_min,
++				.valid = true,
++			};
++		}
++	}
++
++	for_each_possible_cpu(cpu) {
++		struct page *page = x86_svm_alloc_hsave_page(cpu_to_node(cpu));
++
++		if (WARN_ON_ONCE(!page)) {
++			x86_svm_exit();
++			return -ENOMEM;
++		}
++		per_cpu(svm_hsave_area, cpu) = page_address(page);
++		per_cpu(svm_hsave_pa, cpu) = __sme_set((phys_addr_t)page_to_pfn(page) << PAGE_SHIFT);
++	}
++
+ 	memcpy(&virt_ops, &svm_ops, sizeof(virt_ops));
+ 	return 0;
+ }
+ #else
+ static __init int x86_svm_init(void) { return -EOPNOTSUPP; }
++static __init void x86_svm_exit(void) { }
+ #endif
+ 
+ int x86_virt_get_ref(int feat)
+@@ -314,7 +623,7 @@ int x86_virt_get_ref(int feat)
+ 
+ 	return r;
+ }
+-EXPORT_SYMBOL_FOR_KVM(x86_virt_get_ref);
++EXPORT_SYMBOL_GPL(x86_virt_get_ref);
+ 
+ void x86_virt_put_ref(int feat)
+ {
+@@ -324,9 +633,10 @@ void x86_virt_put_ref(int feat)
+ 	    this_cpu_dec_return(virtualization_nr_users))
+ 		return;
+ 
++	this_cpu_write(x86_virt_cpu_owner, NULL);
+ 	BUG_ON(virt_ops.disable_virtualization_cpu() && !virt_rebooting);
+ }
+-EXPORT_SYMBOL_FOR_KVM(x86_virt_put_ref);
++EXPORT_SYMBOL_GPL(x86_virt_put_ref);
+ 
+ /*
+  * Disable virtualization, i.e. VMX or SVM, to ensure INIT is recognized during
+@@ -360,7 +670,7 @@ void __init x86_virt_init(void)
+ {
+ 	/*
+ 	 * Attempt to initialize both SVM and VMX, and simply use whichever one
+-	 * is present.  Rsefuse to enable/use SVM or VMX if both are somehow
++	 * is present.  Refuse to enable/use SVM or VMX if both are somehow
+ 	 * supported.  No known CPU supports both SVM and VMX.
+ 	 */
+ 	bool has_vmx = !x86_vmx_init();
+@@ -368,6 +678,7 @@ void __init x86_virt_init(void)
+ 
+ 	if (WARN_ON_ONCE(has_vmx && has_svm)) {
+ 		x86_vmx_exit();
++		x86_svm_exit();
+ 		memset(&virt_ops, 0, sizeof(virt_ops));
+ 	}
+ }
