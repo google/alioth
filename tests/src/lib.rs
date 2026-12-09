@@ -35,6 +35,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod many_native;
 pub mod many_nested;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

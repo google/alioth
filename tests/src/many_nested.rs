@@ -145,7 +145,7 @@ pub fn parse_online_cpus_str(raw: &str) -> u64 {
     total
 }
 
-fn count_online_cpus() -> u64 {
+pub(crate) fn count_online_cpus() -> u64 {
     if let Ok(raw) = fs::read_to_string("/sys/devices/system/cpu/online") {
         let count = parse_online_cpus_str(&raw);
         if count > 0 {
@@ -195,10 +195,22 @@ pub fn parse_kb_fields_from_str(contents: &str, wanted: &[&str]) -> BTreeMap<Str
     out
 }
 
-fn parse_kb_fields(path: &str, wanted: &[&str]) -> BTreeMap<String, u64> {
+pub(crate) fn parse_kb_fields(path: &str, wanted: &[&str]) -> BTreeMap<String, u64> {
     let contents = fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read '{path}': {e}"));
     parse_kb_fields_from_str(&contents, wanted)
+}
+
+pub(crate) fn read_smaps_rollup_kb(pid: u32) -> (u64, u64, u64) {
+    let Ok(contents) = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) else {
+        return (0, 0, 0);
+    };
+    let map = parse_kb_fields_from_str(&contents, &["Pss", "Rss", "AnonHugePages"]);
+    (
+        map.get("Pss").copied().unwrap_or(0),
+        map.get("Rss").copied().unwrap_or(0),
+        map.get("AnonHugePages").copied().unwrap_or(0),
+    )
 }
 
 fn take_proc_sample(pid: u32) -> ProcSample {
@@ -293,7 +305,7 @@ fn kv_int(kv: &[(String, String)], key: &str, default: i64) -> i64 {
     }
 }
 
-fn round_n(val: f64, decimals: i32) -> f64 {
+pub(crate) fn round_n(val: f64, decimals: i32) -> f64 {
     let factor = 10f64.powi(decimals);
     let r = (val * factor).round() / factor;
     if r == 0.0 { 0.0 } else { r }
@@ -306,7 +318,7 @@ fn kv_float(kv: &[(String, String)], key: &str, default: f64) -> f64 {
     }
 }
 
-fn median_u64(vals: &[u64]) -> f64 {
+pub(crate) fn median_u64(vals: &[u64]) -> f64 {
     assert!(!vals.is_empty(), "median of empty sample list");
     let mut sorted = vals.to_vec();
     sorted.sort_unstable();
@@ -497,7 +509,7 @@ fn write_master_all(master_fd: RawFd, bytes: &[u8]) {
     }
 }
 
-fn open_noecho_pty() -> (File, RawFd) {
+pub(crate) fn open_pty_with(raw: bool, nonblock: bool) -> (File, RawFd) {
     let mut master_fd: RawFd = -1;
     let mut slave_fd: RawFd = -1;
     let rc = unsafe {
@@ -517,14 +529,28 @@ fn open_noecho_pty() -> (File, RawFd) {
     );
     unsafe {
         let _ = libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        if nonblock {
+            let flags = libc::fcntl(master_fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         let mut tio: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(slave_fd, &mut tio) == 0 {
-            tio.c_lflag &= !(libc::ECHO | libc::ICANON);
+            if raw {
+                libc::cfmakeraw(&mut tio);
+            } else {
+                tio.c_lflag &= !(libc::ECHO | libc::ICANON);
+            }
             let _ = libc::tcsetattr(slave_fd, libc::TCSANOW, &tio);
         }
     }
     let master = unsafe { File::from_raw_fd(master_fd) };
     (master, slave_fd)
+}
+
+fn open_noecho_pty() -> (File, RawFd) {
+    open_pty_with(false, false)
 }
 
 fn parse_clean_shutdown(line: &str) -> Option<(u64, u64)> {
@@ -673,7 +699,7 @@ pub fn fmt_py_float(v: f64) -> String {
     }
 }
 
-fn fmt_opt_str(s: Option<&str>) -> String {
+pub(crate) fn fmt_opt_str(s: Option<&str>) -> String {
     match s {
         Some(v) => json_escape(v),
         None => "null".to_string(),
