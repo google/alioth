@@ -14,7 +14,8 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -23,18 +24,23 @@ use std::time::Duration;
 use assert_matches::assert_matches;
 use mio::{Events, Interest, Poll, Token};
 use rstest::rstest;
+use tempfile::TempDir;
 use zerocopy::IntoBytes;
 
+use crate::mem::emulated::{Action, Mmio};
+use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
-use crate::virtio::dev::Virtio;
+use crate::virtio::dev::{DevSpec, Virtio};
 use crate::virtio::queue::packed::PackedQueue;
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::{Queue, VirtQueue};
 use crate::virtio::tests::{TestIrqSender, fixture_queues, fixture_ram_bus};
 use crate::virtio::vu::Error as VuError;
-use crate::virtio::vu::bindings::{VirtqAddr, VirtqState, VuFeature, VuFrontMsg};
-use crate::virtio::vu::conn::VuSession;
-use crate::virtio::vu::frontend::VuFrontend;
+use crate::virtio::vu::bindings::{
+    MAX_CONFIG_SIZE, MemorySingleRegion, VirtqAddr, VirtqState, VuFeature, VuFrontMsg,
+};
+use crate::virtio::vu::conn::{VuChannel, VuSession};
+use crate::virtio::vu::frontend::{VuFrontend, VuFrontendSpec};
 use crate::virtio::worker::mio::{ActiveMio, VirtioMio};
 use crate::virtio::{DeviceId, Error, Result, VirtioFeature};
 
@@ -381,4 +387,166 @@ fn test_vu_frontend_handle_queue() {
 
     // Without a kick notifier (out-of-range queue), handle_queue logs and does not panic.
     assert_matches!(frontend.handle_queue(1, &mut active_mio), Ok(()));
+}
+
+fn spawn_handshake_server(
+    dev_features: u64,
+    proto_features: u64,
+    num_queues: u64,
+) -> (TempDir, Box<Path>, thread::JoinHandle<()>) {
+    let dir = TempDir::new().unwrap();
+    let sock_path = dir.path().join("vu.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let handle = thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        let backend = VuSession::from(conn);
+        let mut config_mem = [0u8; 64];
+        let mut fds = [const { None }; 8];
+        while let Ok(msg) = backend.recv_msg(&mut fds) {
+            let req = VuFrontMsg::from(msg.request);
+            match req {
+                VuFrontMsg::GET_FEATURES => {
+                    backend.reply(req, &dev_features, &[]).unwrap();
+                }
+                VuFrontMsg::GET_PROTOCOL_FEATURES => {
+                    backend.reply(req, &proto_features, &[]).unwrap();
+                }
+                VuFrontMsg::SET_PROTOCOL_FEATURES => {
+                    let _: u64 = backend.recv_payload().unwrap();
+                    backend.reply(req, &0u64, &[]).unwrap();
+                }
+                VuFrontMsg::GET_QUEUE_NUM => {
+                    backend.reply(req, &num_queues, &[]).unwrap();
+                }
+                VuFrontMsg::SET_OWNER | VuFrontMsg::SET_BACKEND_REQ_FD => {
+                    let _ = fds[0].take();
+                    backend.reply(req, &0u64, &[]).unwrap();
+                }
+                VuFrontMsg::GET_CONFIG => {
+                    let mut buf = [0u8; MAX_CONFIG_SIZE];
+                    let cfg = backend.recv_config(&mut buf).unwrap();
+                    let start = cfg.offset as usize;
+                    let end = start + cfg.size as usize;
+                    backend.reply_config(&cfg, &config_mem[start..end]).unwrap();
+                }
+                VuFrontMsg::SET_CONFIG => {
+                    let mut buf = [0u8; MAX_CONFIG_SIZE];
+                    let cfg = backend.recv_config(&mut buf).unwrap();
+                    let start = cfg.offset as usize;
+                    let end = start + cfg.size as usize;
+                    config_mem[start..end].copy_from_slice(&buf[..cfg.size as usize]);
+                    backend.reply(req, &0u64, &[]).unwrap();
+                }
+                VuFrontMsg::ADD_MEM_REG | VuFrontMsg::REM_MEM_REG => {
+                    let _: MemorySingleRegion = backend.recv_payload().unwrap();
+                    let _ = fds[0].take();
+                    backend.reply(req, &0u64, &[]).unwrap();
+                }
+                req => panic!("unexpected request: {req:?}"),
+            }
+        }
+    });
+    (dir, sock_path.into_boxed_path(), handle)
+}
+
+#[test]
+fn test_vu_frontend_new_handshake_validation() {
+    let base_dev = (VirtioFeature::VHOST_PROTOCOL | VirtioFeature::VERSION_1).bits() as u64;
+    let base_proto = (VuFeature::MQ | VuFeature::REPLY_ACK | VuFeature::CONFIGURE_MEM_SLOTS).bits();
+
+    // Missing required device features (VHOST_PROTOCOL | VERSION_1).
+    let (_dir, sock, server) = spawn_handshake_server(0, base_proto, 2);
+    assert_matches!(
+        VuFrontend::new("vu", &sock, DeviceId::BLOCK, VuFeature::empty()),
+        Err(Error::Vu { source, .. }) if matches!(*source, VuError::DeviceFeature { .. })
+    );
+    server.join().unwrap();
+
+    // Missing required protocol feature (CONFIGURE_MEM_SLOTS).
+    let (_dir, sock, server) =
+        spawn_handshake_server(base_dev, (VuFeature::MQ | VuFeature::REPLY_ACK).bits(), 2);
+    assert_matches!(
+        VuFrontend::new("vu", &sock, DeviceId::BLOCK, VuFeature::empty()),
+        Err(Error::Vu { source, .. }) if matches!(*source, VuError::ProtocolFeature { .. })
+    );
+    server.join().unwrap();
+
+    // Handshake without optional STATUS, with BACKEND_REQ -> creates channel.
+    let (_dir, sock, server) =
+        spawn_handshake_server(base_dev, base_proto | VuFeature::BACKEND_REQ.bits(), 3);
+    let frontend = VuFrontend::new("vu", &sock, DeviceId::BLOCK, VuFeature::BACKEND_REQ).unwrap();
+    assert!(frontend.channel().is_some());
+    assert_eq!(frontend.num_queues(), 3);
+    assert_eq!(frontend.id(), DeviceId::BLOCK);
+    assert_eq!(frontend.name(), "vu");
+    assert!(frontend.shared_mem_regions().is_none());
+    drop(frontend);
+    server.join().unwrap();
+}
+
+#[test]
+fn test_vu_frontend_spec_config_mem_callback_and_disconnected_reset() {
+    let base_dev = (VirtioFeature::VHOST_PROTOCOL | VirtioFeature::VERSION_1).bits() as u64;
+    let proto = (VuFeature::MQ
+        | VuFeature::REPLY_ACK
+        | VuFeature::CONFIGURE_MEM_SLOTS
+        | VuFeature::CONFIG
+        | VuFeature::STATUS
+        | VuFeature::BACKEND_REQ)
+        .bits();
+    let (_dir, sock, server) = spawn_handshake_server(base_dev, proto, 2);
+
+    let spec = VuFrontendSpec {
+        socket: sock,
+        id: DeviceId::BLOCK,
+    };
+    assert!(spec.needs_mem_shared_fd());
+    let mut frontend = spec.build("vu-blk").unwrap();
+    assert_eq!(frontend.id(), DeviceId::BLOCK);
+    assert_eq!(frontend.name(), "vu-blk");
+    assert_eq!(frontend.num_queues(), 2);
+    assert_matches!(frontend.notifier_offloaded(0), Ok(true));
+    assert_matches!(frontend.notifier_offloaded(1), Ok(true));
+    assert_matches!(
+        frontend.notifier_offloaded(2),
+        Err(Error::InvalidQueueIndex { index: 2, .. })
+    );
+
+    // Config MMIO read/write round-trip across widths 1, 2, 4, 8.
+    let config = frontend.config();
+    assert_eq!(config.size(), 256);
+    assert_matches!(config.write(0, 8, 0x0102_0304_0506_0708), Ok(Action::None));
+    assert_eq!(config.read(0, 8).unwrap(), 0x0102_0304_0506_0708);
+    assert_eq!(config.read(0, 4).unwrap(), 0x0506_0708);
+    assert_matches!(config.write(8, 2, 0xabcd), Ok(Action::None));
+    assert_eq!(config.read(8, 2).unwrap(), 0xabcd);
+    assert_matches!(config.write(10, 1, 0x5a), Ok(Action::None));
+    assert_eq!(config.read(10, 1).unwrap(), 0x5a);
+
+    // Memory change callback ignores anonymous pages (no fd) and forwards memfd-backed pages.
+    let cb = frontend.mem_change_callback().unwrap();
+    let anon = ArcMemPages::from_anonymous(0x1000, None, None).unwrap();
+    cb.ram_added(0x0, &anon).unwrap();
+    cb.ram_removed(0x0, &anon).unwrap();
+
+    let shared = ArcMemPages::from_memfd(c"vu-test", 0x1000, None).unwrap();
+    cb.ram_added(0x1_0000, &shared).unwrap();
+    cb.ram_removed(0x1_0000, &shared).unwrap();
+    cb.dev_mem_added(0x2_0000, &shared, None).unwrap();
+    cb.dev_mem_removed(0x2_0000, &shared, None).unwrap();
+
+    // Drop the session and test reset when peer is disconnected + channel/err_fd deregister fails.
+    drop(cb);
+    drop(config);
+    let (closed_client, closed_server) = UnixStream::pair().unwrap();
+    let (chan_a, _chan_b) = UnixStream::pair().unwrap();
+    drop(closed_server);
+    frontend.session = Arc::new(VuSession::from(closed_client));
+    frontend.channel = Some(VuChannel { conn: chan_a });
+    frontend.err_fds.push((0, Notifier::new().unwrap()));
+    let poll = Poll::new().unwrap();
+    frontend.reset(poll.registry());
+
+    drop(frontend);
+    server.join().unwrap();
 }

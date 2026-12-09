@@ -14,6 +14,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -154,4 +155,97 @@ fn test_vu_session_concurrent_requests() {
     }
     drop(client);
     server_thread.join().unwrap();
+}
+
+#[test]
+fn test_vu_session_connect_nonexistent() {
+    assert_matches!(
+        VuSession::new(Path::new("/nonexistent/alioth-vu-test.sock")),
+        Err(Error::AccessSocket { .. })
+    );
+}
+
+#[test]
+fn test_vu_session_mismatched_reply_opcode() {
+    let (client_conn, mut server_conn) = UnixStream::pair().unwrap();
+    let client = VuSession::from(client_conn);
+
+    let server_thread = thread::spawn(move || {
+        let req = read_request(&server_conn);
+        assert_eq!(req.request, VuFrontMsg::GET_FEATURES.raw());
+        let reply = Message {
+            request: VuFrontMsg::SET_OWNER.raw(),
+            flag: MessageFlag::receiver(),
+            size: 8,
+        };
+        server_conn.write_all(reply.as_bytes()).unwrap();
+        server_conn.write_all(0u64.as_bytes()).unwrap();
+        server_conn
+    });
+
+    assert_matches!(
+        client.get_features(),
+        Err(Error::Response { want, got, .. })
+            if want == VuFrontMsg::GET_FEATURES.raw() && got == VuFrontMsg::SET_OWNER.raw()
+    );
+    drop(server_thread.join().unwrap());
+}
+
+#[test]
+fn test_vu_session_request_err_nonzero() {
+    let (client_conn, server_conn) = UnixStream::pair().unwrap();
+    let client = VuSession::from(client_conn);
+    let server = VuSession::from(server_conn);
+
+    let server_thread = thread::spawn(move || {
+        let mut fds = [const { None }; 8];
+        let msg = server.recv_msg(&mut fds).unwrap();
+        assert_eq!(VuFrontMsg::from(msg.request), VuFrontMsg::SET_OWNER);
+        server.reply(VuFrontMsg::SET_OWNER, &u64::MAX, &[]).unwrap();
+    });
+
+    assert_matches!(
+        client.set_owner(),
+        Err(Error::RequestErr {
+            ret: u64::MAX,
+            req,
+            ..
+        }) if req == VuFrontMsg::SET_OWNER.raw()
+    );
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn test_vu_session_truncated_msg_and_short_config() {
+    // Truncated message header returns MsgSize error.
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    writer.write_all(&[0u8; 4]).unwrap();
+    drop(writer);
+    let session = VuSession::from(reader);
+    let mut fds = [const { None }; 8];
+    assert_matches!(
+        session.recv_msg(&mut fds),
+        Err(Error::MsgSize { want, got: 4, .. }) if want == size_of::<Message>()
+    );
+
+    // DeviceConfig claiming size 8 but peer sends only 2 data bytes returns PayloadSize error.
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let cfg = DeviceConfig {
+        offset: 0,
+        size: 8,
+        flags: 0,
+    };
+    writer.write_all(cfg.as_bytes()).unwrap();
+    writer.write_all(&[0xaa, 0xbb]).unwrap();
+    drop(writer);
+    let session = VuSession::from(reader);
+    let mut buf = [0u8; MAX_CONFIG_SIZE];
+    assert_matches!(
+        session.recv_config(&mut buf),
+        Err(Error::PayloadSize {
+            want: 20,
+            got: 14,
+            ..
+        })
+    );
 }
