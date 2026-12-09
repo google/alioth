@@ -12,10 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use assert_matches::assert_matches;
-use rstest::rstest;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
 
-use crate::board::{self, CpuSpec, CpuTopology, Error, PcieMmio64};
+use assert_matches::assert_matches;
+use parking_lot::Mutex;
+use rstest::rstest;
+use tempfile::TempDir;
+use zerocopy::{IntoBytes, transmute};
+
+use crate::arch::layout::{
+    MEM_64_START, PCIE_CONFIG_END, PCIE_CONFIG_START, PCIE_MMIO_32_NON_PREFETCHABLE_END,
+    PCIE_MMIO_32_NON_PREFETCHABLE_START, PCIE_MMIO_32_PREFETCHABLE_END,
+    PCIE_MMIO_32_PREFETCHABLE_START, RAM_32_SIZE,
+};
+use crate::board::{self, Board, BoardSpec, CpuSpec, CpuTopology, Error, PcieMmio64};
+use crate::device::fw_cfg::{
+    FW_CFG_CMDLINE_SIZE, FW_CFG_INITRD_SIZE, FW_CFG_KERNEL_SIZE, FwCfg, HostBridgeFlags,
+};
+use crate::firmware::acpi::bindings::{
+    AcpiSignature, MCFG_REVISION, RSDP_REVISION, SIG_RSDP, XSDT_REVISION,
+};
+use crate::hv::tests::TestHv;
+use crate::loader::{Executable, PayloadSpec};
+use crate::mem::emulated::Mmio;
+use crate::mem::{MemBackend, MemSpec};
+use crate::pci::Bdf;
+use crate::pci::pvpanic::PvPanic;
+use crate::utils;
 
 #[rstest]
 #[case(CpuSpec {
@@ -183,4 +208,165 @@ fn test_compute_pcie_mmio_64_ranges_insufficient(
         board::compute_pcie_mmio_64_ranges(ram_end, effective_phys_bits, 0),
         Err(Error::InsufficientAddressSpace { .. })
     );
+}
+
+pub(super) fn fixture_board_spec(mem_size: u64, count: u16, smt: bool) -> BoardSpec {
+    let cores = if smt { count / 2 } else { count };
+    BoardSpec {
+        mem: MemSpec {
+            size: mem_size,
+            ..Default::default()
+        },
+        cpu: CpuSpec {
+            count,
+            topology: CpuTopology {
+                smt,
+                cores,
+                sockets: 1,
+                thread_contiguous: false,
+            },
+        },
+        ..Default::default()
+    }
+}
+
+#[rstest]
+#[case(0, MEM_64_START)]
+#[case(RAM_32_SIZE, MEM_64_START)]
+#[case(RAM_32_SIZE + (2 << 30), MEM_64_START + (2 << 30))]
+#[case(u64::MAX, u64::MAX)]
+fn test_board_spec_ram_end(#[case] mem_size: u64, #[case] expected: u64) {
+    let spec = fixture_board_spec(mem_size, 2, false);
+    assert_eq!(spec.ram_end(), expected);
+}
+
+#[test]
+fn test_board_spec_validate_and_cpu_spec_default() {
+    let spec = fixture_board_spec(4 << 20, 2, false);
+    assert_matches!(spec.validate(), Ok(()));
+
+    let bad = BoardSpec::default();
+    assert_matches!(bad.validate(), Err(Error::InvalidCpuTopology { .. }));
+    assert_matches!(
+        Board::new(&TestHv::default(), bad).err(),
+        Some(Error::InvalidCpuTopology { .. })
+    );
+
+    let parsed: CpuSpec = serde_aco::from_args("", &HashMap::new()).unwrap();
+    assert_eq!(parsed.count, 1);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_fw_cfg_u32(fw_cfg: &Mutex<FwCfg>, selector: u16) -> u32 {
+    fw_cfg.write(0, 2, selector as u64).unwrap();
+    let mut bytes = [0u8; 4];
+    for b in &mut bytes {
+        *b = fw_cfg.read(1, 1).unwrap() as u8;
+    }
+    u32::from_le_bytes(bytes)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn read_fw_cfg_u32(fw_cfg: &Mutex<FwCfg>, selector: u16) -> u32 {
+    fw_cfg.write(0x08, 2, (selector.to_be()) as u64).unwrap();
+    fw_cfg.read(0x00, 4).unwrap() as u32
+}
+
+#[test]
+fn test_board_init_devices_fw_cfg_host_bridge_and_common_acpi() {
+    let hv = TestHv::default();
+    let mut spec = fixture_board_spec(4 << 20, 2, false);
+    spec.mem.shared = true;
+    #[cfg(target_os = "linux")]
+    {
+        spec.mem.backend = MemBackend::Memfd;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        spec.mem.backend = MemBackend::Anonymous;
+    }
+    let board = Board::new(&hv, spec).unwrap();
+
+    // Attach a real PCI device so assign_resources exercises PCI BAR & ECAM setup.
+    board
+        .pci_bus
+        .segment
+        .add(Bdf::new(0, 1, 0), Arc::new(PvPanic::new()));
+    board.init_devices().unwrap();
+
+    // Host bridge info reflects the computed 64-bit PCIe MMIO ranges and 32-bit layout.
+    let info = board
+        .host_bridge_info(HostBridgeFlags::DMA_ABOVE_4G, 0, 0x1000, 0xf000)
+        .unwrap();
+    assert_eq!(info.flags, HostBridgeFlags::DMA_ABOVE_4G);
+    assert_eq!(info.io_start, 0x1000);
+    assert_eq!(info.io_size, 0xf000);
+    assert_eq!(info.mem_start, PCIE_MMIO_32_NON_PREFETCHABLE_START);
+    assert_eq!(
+        info.mem_size,
+        PCIE_MMIO_32_NON_PREFETCHABLE_END - PCIE_MMIO_32_NON_PREFETCHABLE_START
+    );
+    assert_eq!(info.pmem_start, PCIE_MMIO_32_PREFETCHABLE_START);
+    assert_eq!(
+        info.pmem_size,
+        PCIE_MMIO_32_PREFETCHABLE_END - PCIE_MMIO_32_PREFETCHABLE_START
+    );
+    assert_eq!(info.pcie_config_start, PCIE_CONFIG_START);
+    assert_eq!(info.pcie_config_size, PCIE_CONFIG_END - PCIE_CONFIG_START);
+    assert!(info.pmem_above_4g_size > 0);
+    assert!(info.mem_above_4g_size > 0);
+    assert_eq!(
+        info.pmem_above_4g_start + info.pmem_above_4g_size,
+        info.mem_above_4g_start
+    );
+
+    // setup_fw_cfg is a no-op without an attached fw_cfg, and populates kernel/cmdline/initrd when attached.
+    let dir = TempDir::new().unwrap();
+    let kernel_path = dir.path().join("vmlinuz");
+    let initrd_path = dir.path().join("initrd.img");
+    fs::write(&kernel_path, vec![0u8; 4096]).unwrap();
+    fs::write(&initrd_path, b"initramfs-payload").unwrap();
+    let payload = PayloadSpec {
+        executable: Some(Executable::Linux(kernel_path.into_boxed_path())),
+        cmdline: Some("console=ttyS0".into()),
+        initramfs: Some(initrd_path.into_boxed_path()),
+        firmware: None,
+    };
+    board.setup_fw_cfg(&payload).unwrap();
+
+    let fw_cfg = Arc::new(Mutex::new(
+        FwCfg::new(board.memory.ram_bus(), vec![]).unwrap(),
+    ));
+    board.add_fw_cfg(fw_cfg.clone());
+    board.setup_fw_cfg(&payload).unwrap();
+    assert!(read_fw_cfg_u32(&fw_cfg, FW_CFG_KERNEL_SIZE) > 0);
+    assert_eq!(
+        read_fw_cfg_u32(&fw_cfg, FW_CFG_CMDLINE_SIZE),
+        "console=ttyS0\0".len() as u32
+    );
+    assert_eq!(
+        read_fw_cfg_u32(&fw_cfg, FW_CFG_INITRD_SIZE),
+        b"initramfs-payload".len() as u32
+    );
+
+    // Verify common ACPI builders (RSDP, XSDT, MCFG).
+    let rsdp = board.create_rsdp(0x1234_5678);
+    assert_eq!(rsdp.signature, SIG_RSDP);
+    assert_eq!(rsdp.revision, RSDP_REVISION);
+    let xsdt_addr: u64 = transmute!(rsdp.xsdt_physical_address);
+    assert_eq!(xsdt_addr, 0x1234_5678);
+
+    let xsdt = board.create_xsdt(&[0x100, 0x200, 0x300]);
+    assert_eq!(xsdt.header.signature, AcpiSignature::XSDT);
+    assert_eq!(xsdt.header.revision, XSDT_REVISION);
+    assert_eq!(xsdt.entries.len(), 3);
+    let entries: Vec<u64> = xsdt.entries.iter().map(|&e| transmute!(e)).collect();
+    assert_eq!(entries, [0x100, 0x200, 0x300]);
+
+    let mcfg = board.create_mcfg();
+    assert_eq!(mcfg.header.signature, AcpiSignature::MCFG);
+    assert_eq!(mcfg.header.revision, MCFG_REVISION);
+    assert_eq!(utils::wrapping_sum(mcfg.as_bytes()), 0);
+    let ecam_addr: u64 = transmute!(mcfg.allocations[0].address);
+    assert_eq!(ecam_addr, PCIE_CONFIG_START);
 }
