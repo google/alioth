@@ -31,7 +31,8 @@ use rstest::rstest;
 use tempfile::TempDir;
 
 use crate::device::console::{
-    Console, ConsoleSpec, ConsoleThread, PTY_TAIL_SIZE, PtyConsole, PtyConsoleSpec, UartRecv,
+    Console, ConsoleSpec, ConsoleThread, LogConsole, LogConsoleSpec, PTY_TAIL_SIZE, PtyConsole,
+    PtyConsoleSpec, UartRecv,
 };
 use crate::device::{Error, Result};
 use crate::ffi;
@@ -188,4 +189,134 @@ fn test_pty_console_link() {
 fn test_pty_console_spec(#[case] arg: &str, #[case] spec: PtyConsoleSpec) {
     let parsed: ConsoleSpec = serde_aco::from_arg(arg).unwrap();
     assert_eq!(parsed, ConsoleSpec::Pty(spec));
+}
+
+#[test]
+fn test_log_console_and_specs() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("guest.log");
+
+    // Write and flush with append = false.
+    let log = Arc::new(
+        LogConsole::new(&LogConsoleSpec {
+            path: path.clone().into_boxed_path(),
+            append: false,
+        })
+        .unwrap(),
+    );
+    (&*log).write_all(b"first\n").unwrap();
+    (&*log).flush().unwrap();
+    let mut buf = [0u8; 8];
+    assert_eq!((&*log).read(&mut buf).unwrap(), 0);
+    let poll = mio::Poll::new().unwrap();
+    log.activate(poll.registry()).unwrap();
+    log.deactivate(poll.registry()).unwrap();
+    let (tx, _rx) = flume::unbounded();
+    let _thread = ConsoleThread::new("log".into(), ChannelRecv(tx), log.clone()).unwrap();
+    drop(_thread);
+    drop(log);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first\n");
+
+    // Reopen with append = true preserves prior output.
+    let log_append = LogConsole::new(&LogConsoleSpec {
+        path: path.clone().into_boxed_path(),
+        append: true,
+    })
+    .unwrap();
+    (&log_append).write_all(b"second\n").unwrap();
+    (&log_append).flush().unwrap();
+    drop(log_append);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+
+    // Opening a log inside a nonexistent directory fails with System error.
+    let bad = LogConsole::new(&LogConsoleSpec {
+        path: dir.path().join("missing/guest.log").into_boxed_path(),
+        append: false,
+    });
+    assert_matches!(bad, Err(Error::System { .. }));
+
+    // ConsoleSpec serde coverage for stdio and log.
+    assert_eq!(
+        serde_aco::from_arg::<ConsoleSpec>("stdio").unwrap(),
+        ConsoleSpec::Stdio
+    );
+    assert_eq!(
+        serde_aco::from_arg::<ConsoleSpec>("log,path=/tmp/a.log,append=true").unwrap(),
+        ConsoleSpec::Log(LogConsoleSpec {
+            path: Path::new("/tmp/a.log").into(),
+            append: true,
+        })
+    );
+}
+
+#[test]
+fn test_pty_console_flush_deactivate_and_missing_symlink_drop() {
+    let dir = TempDir::new().unwrap();
+    let link: Box<Path> = dir.path().join("console").into();
+    let pty = PtyConsole::new(&PtyConsoleSpec {
+        link: Some(link.clone()),
+    })
+    .unwrap();
+
+    (&pty).flush().unwrap();
+    let poll = mio::Poll::new().unwrap();
+    pty.activate(poll.registry()).unwrap();
+    pty.deactivate(poll.registry()).unwrap();
+
+    // Removing the symlink before drop must log and not panic.
+    fs::remove_file(&link).unwrap();
+    drop(pty);
+}
+
+#[derive(Debug)]
+struct FailingReadConsole {
+    notifier: Mutex<Notifier>,
+    read_tx: Sender<()>,
+}
+
+impl Read for &FailingReadConsole {
+    fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+        let _ = self.read_tx.send(());
+        Err(io::Error::from(ErrorKind::BrokenPipe))
+    }
+}
+
+impl Write for &FailingReadConsole {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Console for FailingReadConsole {
+    const TOKEN_INPUT: Token = Token(0);
+
+    fn activate(&self, registry: &mio::Registry) -> io::Result<()> {
+        registry.register(
+            &mut *self.notifier.lock(),
+            Self::TOKEN_INPUT,
+            mio::Interest::READABLE,
+        )
+    }
+
+    fn deactivate(&self, registry: &mio::Registry) -> io::Result<()> {
+        registry.deregister(&mut *self.notifier.lock())
+    }
+}
+
+#[test]
+fn test_console_thread_exits_cleanly_on_read_error() {
+    let (read_tx, read_rx) = flume::unbounded();
+    let console = Arc::new(FailingReadConsole {
+        notifier: Mutex::new(Notifier::new().unwrap()),
+        read_tx,
+    });
+    let (tx, _rx) = flume::unbounded();
+    let thread = ConsoleThread::new("err".into(), ChannelRecv(tx), console.clone()).unwrap();
+    console.notifier.lock().notify().unwrap();
+    read_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(thread);
 }
