@@ -14,11 +14,13 @@
 
 use std::io::IoSliceMut;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use assert_matches::assert_matches;
 use mio::Poll;
 use parking_lot::RwLock;
+use zerocopy::IntoBytes;
 
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::ArcMemPages;
@@ -432,4 +434,80 @@ fn test_balloon_spec_and_metadata() {
     } else {
         assert_matches!(build_res, Err(_));
     }
+}
+
+#[test]
+fn test_balloon_inflate_deflate_and_other_queues() {
+    let page_size = sys::host_page_size() as usize;
+    let worker = BalloonWorker::spawn(BalloonSpec {
+        free_page_reporting: false,
+    });
+    // Negotiate STATS_VQ and FREE_PAGE_HINT without PAGE_REPORTING:
+    // q0=Inflate, q1=Deflate, q2=Stats, q3=FreePage, q4=NotExist.
+    worker.start(BalloonFeature::STATS_VQ | BalloonFeature::FREE_PAGE_HINT);
+
+    let ram = worker.worker.ram_bus.load();
+    let mut guest_q0 = GuestQueue::split(&worker.worker.regs[0], &ram);
+
+    // Fill guest page at PFN 4 (GPA 0x4000, aligned to 4 KiB and 16 KiB) with non-zero bytes.
+    let target_pfn = 4u32;
+    let target_gpa = u64::from(target_pfn) << 12;
+    ram.write(target_gpa, &vec![0xab; page_size]).unwrap();
+
+    // Inflate with 1 valid PFN + 1 out-of-range PFN + 2 stray trailing bytes.
+    let pfn_buf_addr = DATA_ADDR + 0x1_0000;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(target_pfn.as_bytes());
+    payload.extend_from_slice(0x00ff_ffffu32.as_bytes());
+    payload.extend_from_slice(&[0xde, 0xad]);
+    ram.write(pfn_buf_addr, &payload).unwrap();
+
+    let id = guest_q0.add_desc(&[(pfn_buf_addr, payload.len() as u32)], &[]);
+    worker.worker.notify(0);
+    assert_eq!(worker.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+    let used = guest_q0.get_used().unwrap();
+    assert_eq!((used.id, used.len), (id, 0));
+
+    #[cfg(target_os = "linux")]
+    if page_size == 1 << 12 {
+        let mut after = vec![0xffu8; page_size];
+        ram.read(target_gpa, &mut after).unwrap();
+        assert!(after.iter().all(|&b| b == 0));
+    }
+
+    // Deflate (q1) and NotExist (q4) complete descriptors with len 0.
+    for q_idx in [1u16, 4] {
+        let mut guest_q = GuestQueue::split(&worker.worker.regs[q_idx as usize], &ram);
+        let id = guest_q.add_desc(&[(pfn_buf_addr, 4)], &[]);
+        worker.worker.notify(q_idx);
+        assert_eq!(worker.worker.irq_rx.recv_timeout(TIMEOUT), Ok(q_idx));
+        let used = guest_q.get_used().unwrap();
+        assert_eq!((used.id, used.len), (id, 0));
+    }
+
+    // Stats (q2), FreePage (q3), and out-of-range (q99) log without crashing.
+    for q_idx in [2u16, 3, 99] {
+        worker.worker.notify(q_idx);
+    }
+
+    // Unaligned free_reporting logs madvise error cleanly without panicking.
+    let mut dev = Balloon::new_inner(
+        BalloonSpec {
+            free_page_reporting: true,
+        },
+        "balloon-unaligned".into(),
+    );
+    dev.driver_feature = BalloonFeature::PAGE_REPORTING;
+    let mut unaligned = [0x33u8; 64];
+    dev.free_reporting(&mut [IoSliceMut::new(&mut unaligned[1..])]);
+
+    // Reset with queue 0 disabled and verify notification on disabled queue is ignored.
+    worker.reset();
+    worker.worker.regs[0]
+        .enabled
+        .store(false, Ordering::Relaxed);
+    worker.start(BalloonFeature::empty());
+    worker.worker.notify(0);
+    worker.reset();
+    worker.shutdown();
 }
