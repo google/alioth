@@ -12,15 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
+use std::sync::Arc;
 
 use assert_matches::assert_matches;
-use libc::{PROT_READ, PROT_WRITE};
+use libc::{MADV_DONTNEED, PROT_READ, PROT_WRITE};
+use tempfile::tempfile;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{ArcMemPages, RamBus};
 use crate::mem::Error;
+use crate::sys;
 
 #[derive(Debug, IntoBytes, FromBytes, Immutable, PartialEq, Eq)]
 #[repr(C)]
@@ -162,4 +165,119 @@ fn test_ram_get_array_ptr() {
         ram.get_ptr::<u64>(4),
         Err(Error::NotAligned { align: 8, .. })
     );
+}
+
+#[test]
+fn test_ram_get_slice_iter_and_overflow() {
+    let bus = RamBus::new();
+    let prot = PROT_READ | PROT_WRITE;
+    for gpa in [0, PAGE_SIZE] {
+        let pages = ArcMemPages::from_anonymous(PAGE_SIZE as usize, Some(prot), None).unwrap();
+        bus.update(|ram| ram.add(gpa, pages)).unwrap();
+    }
+    let ram = bus.load();
+
+    // Mutate via UnsafeCell slice and observe via read_t.
+    let slice = ram.get_slice::<u64>(0x100, 2).unwrap();
+    unsafe {
+        *slice[0].get() = 0x1122_3344_5566_7788;
+        *slice[1].get() = 0x8877_6655_4433_2211;
+    }
+    assert_eq!(ram.read_t::<u64>(0x100).unwrap(), 0x1122_3344_5566_7788);
+    assert_eq!(ram.read_t::<u64>(0x108).unwrap(), 0x8877_6655_4433_2211);
+
+    // Spanning adjacent host mappings, misaligned, unmapped, and length wrap overflow.
+    assert_matches!(
+        ram.get_slice::<u64>(PAGE_SIZE - 8, 2),
+        Err(Error::NotContinuous { .. })
+    );
+    assert_matches!(
+        ram.get_slice::<u64>(4, 2),
+        Err(Error::NotAligned { align: 8, .. })
+    );
+    assert_matches!(
+        ram.get_slice::<u64>(2 * PAGE_SIZE, 1),
+        Err(Error::NotMapped { .. })
+    );
+    assert_matches!(
+        ram.get_slice::<u8>(16, u64::MAX - 8),
+        Err(Error::ExceedsLimit { addr: 16, .. })
+    );
+
+    // Double-ended iteration over Ram slots.
+    let mut iter = ram.iter();
+    assert_eq!(iter.next().map(|(g, _)| g), Some(0));
+    assert_eq!(iter.next_back().map(|(g, _)| g), Some(PAGE_SIZE));
+    assert!(iter.next().is_none());
+}
+
+#[test]
+fn test_arc_mem_pages_file_memfd_and_madvise() {
+    let page_size = sys::host_page_size();
+
+    // File-backed mapping + sync persistence + error paths.
+    let file = tempfile().unwrap();
+    file.set_len(2 * page_size).unwrap();
+    let file = Arc::new(file);
+    let mut mapped = ArcMemPages::from_file(
+        file.clone(),
+        page_size as i64,
+        page_size as usize,
+        PROT_READ | PROT_WRITE,
+    )
+    .unwrap();
+    assert_eq!(mapped.fd().map(|(_, off)| off), Some(page_size));
+    mapped.as_slice_mut()[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    mapped.sync().unwrap();
+
+    let mut verify = [0u8; 4];
+    let mut f_ref = file.as_ref();
+    f_ref.seek(SeekFrom::Start(page_size)).unwrap();
+    f_ref.read_exact(&mut verify).unwrap();
+    assert_eq!(verify, [0xde, 0xad, 0xbe, 0xef]);
+
+    assert_matches!(
+        ArcMemPages::from_file(file.clone(), 0, 0, PROT_READ),
+        Err(Error::System { .. })
+    );
+    assert_matches!(
+        ArcMemPages::from_file(file, 1, page_size as usize, PROT_READ),
+        Err(Error::System { .. })
+    );
+    assert_matches!(
+        ArcMemPages::from_anonymous(0, None, None),
+        Err(Error::System { .. })
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        let memfd = ArcMemPages::from_memfd(c"alioth-test", page_size as usize, None).unwrap();
+        assert_eq!(memfd.fd().map(|(_, off)| off), Some(0));
+        assert_matches!(
+            ArcMemPages::from_memfd(c"alioth-zero", 0, None),
+            Err(Error::System { .. })
+        );
+        let anon = ArcMemPages::from_anonymous(page_size as usize, None, None).unwrap();
+        anon.madvise_hugepage().unwrap();
+    }
+
+    // Ram::madvise across two adjacent anonymous slots.
+    let bus = RamBus::new();
+    for gpa in [0, page_size] {
+        let mut pages = ArcMemPages::from_anonymous(page_size as usize, None, None).unwrap();
+        pages.as_slice_mut().fill(0xaa);
+        bus.update(|ram| ram.add(gpa, pages)).unwrap();
+    }
+    let ram = bus.load();
+    ram.madvise(0, 2 * page_size, MADV_DONTNEED).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(ram.read_t::<u64>(0).unwrap(), 0);
+        assert_eq!(ram.read_t::<u64>(page_size).unwrap(), 0);
+    }
+    assert_matches!(
+        ram.madvise(2 * page_size, page_size, MADV_DONTNEED),
+        Err(Error::NotMapped { .. })
+    );
+    assert_matches!(ram.madvise(0, page_size, -1), Err(Error::System { .. }));
 }
