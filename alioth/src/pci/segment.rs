@@ -189,12 +189,10 @@ impl PciSegment {
 
     pub fn add(&self, bdf: Bdf, dev: Arc<dyn Pci>) -> Option<Arc<dyn Pci>> {
         let mut configs = self.devices.write();
-        if let Some(exist_dev) = configs.insert(bdf, dev) {
-            if Arc::ptr_eq(&exist_dev, &self.placeholder) {
-                None
-            } else {
-                configs.insert(bdf, exist_dev)
-            }
+        if let Some(exist_dev) = configs.insert(bdf, dev)
+            && !Arc::ptr_eq(&exist_dev, &self.placeholder)
+        {
+            configs.insert(bdf, exist_dev)
         } else {
             None
         }
