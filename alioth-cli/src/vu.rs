@@ -149,3 +149,7 @@ pub fn start(args: VuArgs) -> Result<(), Error> {
         index = index.wrapping_add(1);
     }
 }
+
+#[cfg(test)]
+#[path = "vu_test.rs"]
+mod tests;

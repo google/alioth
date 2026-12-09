@@ -15,9 +15,16 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+#[cfg(target_arch = "x86_64")]
+use alioth::arch::sev::{SevPolicy, SnpPolicy};
+#[cfg(target_arch = "x86_64")]
+use alioth::arch::tdx::TdAttr;
 use alioth::board::{BoardSpec, CpuSpec, CpuTopology, PlatformSpec};
+use alioth::device::console::{ConsoleSpec, LogConsoleSpec};
 use alioth::device::fw_cfg::{FwCfgContentSpec, FwCfgItemSpec};
 use alioth::device::net::MacAddr;
+#[cfg(target_arch = "x86_64")]
+use alioth::hv::CocoSpec;
 use alioth::loader::{Executable, PayloadSpec};
 use alioth::mem::{MemBackend, MemSpec};
 #[cfg(target_os = "linux")]
@@ -34,13 +41,16 @@ use alioth::virtio::dev::net::tap::TapNetSpec;
 use alioth::virtio::dev::net::vmnet::VmnetSpec;
 use alioth::virtio::dev::vsock::UdsVsockSpec;
 use alioth::virtio::worker::WorkerApi;
+use assert_matches::assert_matches;
+use clap::{CommandFactory, Parser};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
 use crate::boot::{
-    BootArgs, parse_args, parse_blk_arg, parse_cpu_arg, parse_mem_arg, parse_net_arg,
+    BootArgs, Error, parse_args, parse_blk_arg, parse_cpu_arg, parse_mem_arg, parse_net_arg,
     parse_payload_arg,
 };
+use crate::{Cli, Command};
 
 use super::{BlkSpec, FsSpec, NetSpec, VmSpec, VsockSpec};
 
@@ -380,4 +390,91 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
 fn test_parse_blk_arg(#[case] arg: &str, #[case] want: BlkSpec) {
     let objects = HashMap::new();
     assert_eq!(parse_blk_arg(arg, &objects), want);
+}
+
+#[test]
+fn test_parse_args_defaults_and_console() {
+    let args = BootArgs {
+        mem_size: "1G".to_owned(),
+        num_cpu: 2,
+        console: Some("log,path=/tmp/vm.log,append=true".into()),
+        #[cfg(target_arch = "x86_64")]
+        coco: Some("sev,policy=0x1".into()),
+        ..Default::default()
+    };
+    let spec = parse_args(args, HashMap::new()).unwrap();
+    assert_eq!(
+        spec.console,
+        ConsoleSpec::Log(LogConsoleSpec {
+            path: Path::new("/tmp/vm.log").into(),
+            append: true,
+        })
+    );
+    assert!(spec.entropy.is_none());
+    assert!(spec.vsock.is_none());
+    assert!(spec.balloon.is_none());
+    assert_eq!(spec.board.cpu.count, 2);
+    assert_eq!(spec.board.cpu.topology.cores, 2);
+    assert_eq!(spec.board.cpu.topology.sockets, 1);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        spec.board.coco,
+        Some(CocoSpec::AmdSev {
+            policy: SevPolicy(0x1),
+        })
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[rstest]
+#[case("snp,policy=0x30000", CocoSpec::AmdSnp { policy: SnpPolicy(0x30000) })]
+#[case("tdx,attr=0", CocoSpec::IntelTdx { attr: TdAttr::from_bits_retain(0) })]
+fn test_parse_args_coco(#[case] coco_arg: &str, #[case] want: CocoSpec) {
+    let args = BootArgs {
+        mem_size: "1G".to_owned(),
+        num_cpu: 1,
+        coco: Some(coco_arg.into()),
+        ..Default::default()
+    };
+    let spec = parse_args(args, HashMap::new()).unwrap();
+    assert_eq!(spec.board.coco, Some(want));
+}
+
+#[test]
+fn test_parse_cpu_arg_auto_topology_and_error() {
+    let objects = HashMap::from([("id_topo", "smt=true,sockets=2")]);
+    let spec = parse_cpu_arg(Some("count=8,topology=id_topo".into()), 1, &objects).unwrap();
+    assert_eq!(
+        spec,
+        CpuSpec {
+            count: 8,
+            topology: CpuTopology {
+                smt: true,
+                cores: 2,
+                sockets: 2,
+                thread_contiguous: false,
+            },
+        }
+    );
+
+    assert_matches!(
+        parse_cpu_arg(Some("invalid=1".into()), 1, &HashMap::new()),
+        Err(Error::ParseArg { .. })
+    );
+}
+
+#[test]
+fn test_cli_command_contract() {
+    Cli::command().debug_assert();
+
+    let cli = Cli::try_parse_from([
+        "alioth",
+        "run",
+        "--kernel",
+        "vmlinuz",
+        "--cmd-line",
+        "console=ttyS0",
+    ])
+    .unwrap();
+    assert_matches!(cli.cmd, Command::Boot(args) if args.cmdline.as_deref() == Some("console=ttyS0"));
 }
