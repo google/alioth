@@ -12,14 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::CpuidResult;
+#[cfg(target_arch = "x86_64")]
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use snafu::ResultExt;
 
-use crate::hv::{IrqFd, IrqSender, MsiSender, Result, error};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::cpuid::CpuidIn;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::msr::Msr;
+#[cfg(target_arch = "x86_64")]
+use crate::arch::reg::{DtReg, DtRegVal, SegReg, SegRegVal};
+use crate::arch::reg::{Reg, SReg};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::sev::{SevPolicy, SnpPageType, SnpPolicy};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::tdx::TdAttr;
+#[cfg(target_arch = "aarch64")]
+use crate::hv::{GicV2, GicV2m, GicV3, Its};
+use crate::hv::{
+    IrqFd, IrqSender, MemMapOption, MsiSender, Result, Vcpu, Vm, VmEntry, VmExit, error,
+};
 use crate::sync::notifier::Notifier;
 
 #[derive(Debug)]
@@ -168,5 +188,300 @@ impl super::NotifierRegistry for TestNotifierRegistry {
             .lock()
             .push(RegisteredAddr { gpa, len, data });
         Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TestVcpu;
+
+impl Vcpu for TestVcpu {
+    #[cfg(target_arch = "aarch64")]
+    fn reset(&mut self, _is_bsp: bool) -> Result<()> {
+        Ok(())
+    }
+
+    fn get_reg(&self, _reg: Reg) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn set_regs(&mut self, _vals: &[(Reg, u64)]) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn get_seg_reg(&self, _reg: SegReg) -> Result<SegRegVal> {
+        Ok(SegRegVal::default())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn get_dt_reg(&self, _reg: DtReg) -> Result<DtRegVal> {
+        Ok(DtRegVal::default())
+    }
+
+    fn get_sreg(&self, _reg: SReg) -> Result<u64> {
+        Ok(0)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn set_sregs(
+        &mut self,
+        _sregs: &[(SReg, u64)],
+        _seg_regs: &[(SegReg, SegRegVal)],
+        _dt_regs: &[(DtReg, DtRegVal)],
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn set_sregs(&mut self, _sregs: &[(SReg, u64)]) -> Result<()> {
+        Ok(())
+    }
+
+    fn run(&mut self, _entry: VmEntry) -> Result<VmExit> {
+        Ok(VmExit::Shutdown)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn set_cpuids(&mut self, _cpuids: HashMap<CpuidIn, CpuidResult>) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn set_msrs(&mut self, _msrs: &[(Msr, u64)]) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn get_xsave(&self, _xsave: &mut [u32; 1024]) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn set_xsave(&mut self, _xsave: &[u32; 1024]) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn get_lapic(&self, _lapic: &mut [u32; 256]) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn set_lapic(&mut self, _lapic: &[u32; 256]) -> Result<()> {
+        Ok(())
+    }
+
+    fn dump(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tdx_init_vcpu(&self, _hob: u64) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tdx_init_mem_region(&self, _data: &[u8], _gpa: u64, _measure: bool) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Debug, Default)]
+pub struct TestGic;
+
+#[cfg(target_arch = "aarch64")]
+impl GicV2 for TestGic {
+    fn init(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn get_dist_reg(&self, _cpu_index: u32, _offset: u16) -> Result<u32> {
+        Ok(0)
+    }
+
+    fn set_dist_reg(&self, _cpu_index: u32, _offset: u16, _val: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn get_cpu_reg(&self, _cpu_index: u32, _offset: u16) -> Result<u32> {
+        Ok(0)
+    }
+
+    fn set_cpu_reg(&self, _cpu_index: u32, _offset: u16, _val: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn get_num_irqs(&self) -> Result<u32> {
+        Ok(0)
+    }
+
+    fn set_num_irqs(&self, _val: u32) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl GicV2m for TestGic {
+    fn init(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl GicV3 for TestGic {
+    fn init(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Its for TestGic {
+    fn init(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TestVm {
+    pub private_marks: Mutex<Vec<(u64, u64, bool)>>,
+}
+
+impl Vm for TestVm {
+    #[cfg(target_arch = "aarch64")]
+    type GicV2 = TestGic;
+    #[cfg(target_arch = "aarch64")]
+    type GicV2m = TestGic;
+    #[cfg(target_arch = "aarch64")]
+    type GicV3 = TestGic;
+    type IrqSender = TestIrqSender;
+    #[cfg(target_arch = "aarch64")]
+    type Its = TestGic;
+    type MsiSender = TestMsiSender;
+    type NotifierRegistry = TestNotifierRegistry;
+    type Vcpu = TestVcpu;
+
+    fn create_vcpu(&self, _index: u16, _identity: u64) -> Result<Self::Vcpu> {
+        Ok(TestVcpu)
+    }
+
+    fn create_irq_sender(&self, _pin: u8) -> Result<Self::IrqSender> {
+        Ok(TestIrqSender::new())
+    }
+
+    fn create_msi_sender(
+        &self,
+        #[cfg(target_arch = "aarch64")] _devid: u32,
+    ) -> Result<Self::MsiSender> {
+        Ok(TestMsiSender::default())
+    }
+
+    fn create_notifier_registry(&self) -> Result<Self::NotifierRegistry> {
+        Ok(TestNotifierRegistry::default())
+    }
+
+    fn stop_vcpu<T>(&self, _identity: u64, _handle: &JoinHandle<T>) -> Result<()> {
+        Ok(())
+    }
+
+    fn map(&self, _gpa: u64, _size: u64, _hva: usize, _option: MemMapOption) -> Result<()> {
+        Ok(())
+    }
+
+    fn unmap(&self, _gpa: u64, _size: u64) -> Result<()> {
+        Ok(())
+    }
+
+    fn register_encrypted_range(&self, _range: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn deregister_encrypted_range(&self, _range: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn mark_private_memory(&self, gpa: u64, size: u64, private: bool) -> Result<()> {
+        self.private_marks.lock().push((gpa, size, private));
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sev_launch_start(&self, _policy: SevPolicy) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sev_launch_update_vmsa(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sev_launch_update_data(&self, _range: &mut [u8]) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sev_launch_measure(&self) -> Result<Vec<u8>> {
+        Ok(vec![])
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sev_launch_finish(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn snp_launch_start(&self, _policy: SnpPolicy) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn snp_launch_update(&self, _range: &mut [u8], _gpa: u64, _type: SnpPageType) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn snp_launch_finish(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tdx_init_vm(&self, _attr: TdAttr, _cpuids: &HashMap<CpuidIn, CpuidResult>) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn tdx_finalize_vm(&self) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn ipa_bits(&self) -> u8 {
+        40
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn create_gic_v2(&self, _distributor_base: u64, _cpu_interface_base: u64) -> Result<TestGic> {
+        Ok(TestGic)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn create_gic_v3(
+        &self,
+        _distributor_base: u64,
+        _redistributor_base: u64,
+        _redistributor_count: u16,
+    ) -> Result<TestGic> {
+        Ok(TestGic)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn create_gic_v2m(&self, _base: u64) -> Result<TestGic> {
+        Ok(TestGic)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn create_its(&self, _base: u64) -> Result<TestGic> {
+        Ok(TestGic)
     }
 }
