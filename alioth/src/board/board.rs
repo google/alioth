@@ -170,14 +170,6 @@ const PCIE_MMIO_64_NON_PREFETCHABLE_DEFAULT_SIZE: u64 = 1 << 30;
 const PCIE_MMIO_64_NON_PREFETCHABLE_MIN_SIZE: u64 = 1 << 20;
 const PCIE_MMIO_64_START_ALIGN_SHIFT: u32 = 30;
 
-fn prev_pow2(x: u64) -> u64 {
-    if x == 0 {
-        0
-    } else {
-        1u64 << (u64::BITS - 1 - x.leading_zeros())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PcieMmio64 {
     pub non_pref: (u64, u64),
@@ -203,11 +195,11 @@ pub(crate) fn compute_pcie_mmio_64_ranges(
         .fail();
     };
 
-    let max_non_pref = prev_pow2(avail - 1);
-    let half_avail = prev_pow2(avail / 2);
+    let max_non_pref = (avail - 1).isolate_highest_one();
+    let half_avail = (avail / 2).isolate_highest_one();
     let min_non_pref = min(
         PCIE_MMIO_64_NON_PREFETCHABLE_DEFAULT_SIZE,
-        prev_pow2(avail / 8),
+        (avail / 8).isolate_highest_one(),
     )
     .max(PCIE_MMIO_64_NON_PREFETCHABLE_MIN_SIZE);
 

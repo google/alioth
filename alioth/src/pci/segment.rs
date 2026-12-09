@@ -101,7 +101,7 @@ fn collect_bars(devices: &HashMap<Bdf, Arc<dyn Pci>>) -> [Vec<BarAlloc<'_>>; 5] 
                 dev,
                 index: bar_index,
                 is_mem64,
-                size: 1 << mask.trailing_zeros(),
+                size: mask.isolate_lowest_one(),
             });
         }
     }

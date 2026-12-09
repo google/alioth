@@ -62,7 +62,7 @@ where
 fn add_topology(cpuids: &mut HashMap<CpuidIn, CpuidResult>, func: u32, levels: &[(u8, u16)]) {
     let edx = 0; // patched later in init_vcpu()
     for (index, (level, count)) in levels.iter().chain(&[(0, 0)]).enumerate() {
-        let eax = count.next_power_of_two().trailing_zeros();
+        let eax = count.saturating_sub(1).bit_width();
         let ebx = *count as u32;
         let ecx = ((*level as u32) << 8) | (index as u32);
         cpuids.insert(
@@ -250,7 +250,7 @@ fn encode_x2apic_id(topology: &CpuTopology, index: u16) -> u32 {
 
     let thread_width = topology.smt as u32;
     let cores_per_socket = topology.cores as u32;
-    let core_width = cores_per_socket.next_power_of_two().trailing_zeros();
+    let core_width = cores_per_socket.saturating_sub(1).bit_width();
 
     (socket_id as u32) << (core_width + thread_width)
         | (core_id as u32) << thread_width
