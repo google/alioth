@@ -15,22 +15,28 @@
 use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
-use std::io::IoSliceMut;
+use std::io::{IoSlice, IoSliceMut, Read};
 use std::os::unix;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::slice;
 
 use alioth::fuse::bindings::{
-    FUSE_ROOT_ID, FuseCreateIn, FuseDirent, FuseDirentType, FuseInHeader, FuseOpcode, FuseOpenIn,
-    FuseReadIn, FuseReleaseIn, FuseRenameIn,
+    FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseCreateIn, FuseDirent,
+    FuseDirentType, FuseFlushIn, FuseForgetIn, FuseGetattrFlag, FuseGetattrIn, FuseInHeader,
+    FuseInitIn, FuseIoctlIn, FuseOpcode, FuseOpenIn, FusePollIn, FuseReadIn, FuseReleaseIn,
+    FuseRemovemappingIn, FuseRemovemappingOne, FuseRename2In, FuseRenameIn, FuseSetupmappingFlag,
+    FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn, RenameFlag,
 };
 use alioth::fuse::passthrough::Passthrough;
 use alioth::fuse::{Error, Fuse};
+use alioth::mem::mapped::ArcMemPages;
 use assert_matches::assert_matches;
+use libc::{_SC_PAGESIZE, PROT_NONE, sysconf};
 use rstest::rstest;
 use tempfile::TempDir;
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 const NUM_FILES: usize = 6;
 // 24-byte FuseDirent + "file<N>" (5 bytes) padded to 8
@@ -430,4 +436,522 @@ fn read_dir_types_eof_and_release_test() {
         ),
         Err(Error::DirNotOpened { .. })
     );
+}
+
+#[test]
+fn init_and_default_unimplemented_ops_test() {
+    let dirs = Dirs::new();
+    let mut fuse = dirs.passthrough();
+
+    let out = fuse
+        .init(
+            &hdr(FuseOpcode::INIT),
+            &FuseInitIn {
+                major: FUSE_KERNEL_VERSION,
+                minor: FUSE_KERNEL_MINOR_VERSION,
+                max_readahead: 128 * 1024,
+                flags: 0,
+                flags2: 0,
+                unused: [0; 11],
+            },
+        )
+        .unwrap();
+    assert_eq!(out.major, FUSE_KERNEL_VERSION);
+    assert_eq!(out.minor, FUSE_KERNEL_MINOR_VERSION);
+    assert_eq!(out.max_readahead, 128 * 1024);
+    assert_eq!(out.max_write, 1 << 20);
+    assert_eq!(out.max_pages, 256);
+
+    // Default Fuse trait methods report ENOSYS.
+    let err = fuse
+        .poll(&hdr(FuseOpcode::POLL), &FusePollIn::default())
+        .unwrap_err();
+    assert_eq!(err.error_code(), libc::ENOSYS);
+    let err = fuse
+        .ioctl(&hdr(FuseOpcode::IOCTL), &FuseIoctlIn::default())
+        .unwrap_err();
+    assert_eq!(err.error_code(), libc::ENOSYS);
+    let mut xbuf = [0u8; 16];
+    let err = fuse
+        .get_xattr(
+            &hdr(FuseOpcode::GETXATTR),
+            b"user.test\0",
+            &mut [IoSliceMut::new(&mut xbuf)],
+        )
+        .unwrap_err();
+    assert_eq!(err.error_code(), libc::ENOSYS);
+    let err = fuse
+        .set_xattr(&hdr(FuseOpcode::SETXATTR), b"user.test\0val")
+        .unwrap_err();
+    assert_eq!(err.error_code(), libc::ENOSYS);
+}
+
+#[test]
+fn lookup_refcount_forget_and_getattr_test() {
+    let dirs = Dirs::new();
+    let file = dirs.share.join("hello.txt");
+    fs::write(&file, "12345").unwrap();
+    let mut fuse = dirs.passthrough();
+
+    // Missing NUL terminator fails with InvalidCString (EINVAL).
+    let err = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), b"hello.txt")
+        .unwrap_err();
+    assert_matches!(err, Error::InvalidCString { .. });
+    assert_eq!(err.error_code(), libc::EINVAL);
+
+    // Repeated lookup returns the same nodeid and increments refcount.
+    let e1 = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("hello.txt"))
+        .unwrap();
+    let e2 = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("hello.txt"))
+        .unwrap();
+    assert_eq!(e1.nodeid, e2.nodeid);
+    assert_eq!(e1.attr.size, 5);
+
+    let node_hdr = |op| FuseInHeader {
+        nodeid: e1.nodeid,
+        ..hdr(op)
+    };
+
+    // get_attr without FH succeeds.
+    let attr = fuse
+        .get_attr(&node_hdr(FuseOpcode::GETATTR), &FuseGetattrIn::default())
+        .unwrap();
+    assert_eq!(attr.attr.size, 5);
+
+    // get_attr with FH before open fails with InvalidFileHandle (EBADF).
+    let err = fuse
+        .get_attr(
+            &node_hdr(FuseOpcode::GETATTR),
+            &FuseGetattrIn {
+                getattr_flags: FuseGetattrFlag::FH.bits(),
+                fh: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_matches!(err, Error::InvalidFileHandle { .. });
+    assert_eq!(err.error_code(), libc::EBADF);
+
+    // Open file, check mismatched FH fails and matching FH succeeds.
+    let opened = fuse
+        .open(
+            &node_hdr(FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: libc::O_RDONLY as u32,
+                open_flags: 0,
+            },
+        )
+        .unwrap();
+    assert_matches!(
+        fuse.get_attr(
+            &node_hdr(FuseOpcode::GETATTR),
+            &FuseGetattrIn {
+                getattr_flags: FuseGetattrFlag::FH.bits(),
+                fh: opened.fh.wrapping_add(1),
+                ..Default::default()
+            },
+        ),
+        Err(Error::InvalidFileHandle { .. })
+    );
+    let attr = fuse
+        .get_attr(
+            &node_hdr(FuseOpcode::GETATTR),
+            &FuseGetattrIn {
+                getattr_flags: FuseGetattrFlag::FH.bits(),
+                fh: opened.fh,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(attr.attr.size, 5);
+
+    // Partial forget(1) keeps node alive; second forget(1) removes it (ENOENT).
+    fuse.forget(&node_hdr(FuseOpcode::FORGET), &FuseForgetIn { nlookup: 1 })
+        .unwrap();
+    assert!(
+        fuse.get_attr(&node_hdr(FuseOpcode::GETATTR), &FuseGetattrIn::default())
+            .is_ok()
+    );
+    fuse.forget(&node_hdr(FuseOpcode::FORGET), &FuseForgetIn { nlookup: 1 })
+        .unwrap();
+    let err = fuse
+        .get_attr(&node_hdr(FuseOpcode::GETATTR), &FuseGetattrIn::default())
+        .unwrap_err();
+    assert_matches!(err, Error::NodeId { .. });
+    assert_eq!(err.error_code(), libc::ENOENT);
+
+    // Symlink swap after lookup is blocked by O_NOFOLLOW (ELOOP).
+    let target = dirs.outside.join("secret");
+    fs::write(&target, "secret").unwrap();
+    let entry = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("hello.txt"))
+        .unwrap();
+    fs::remove_file(&file).unwrap();
+    unix::fs::symlink(&target, &file).unwrap();
+    let err = fuse
+        .get_attr(
+            &FuseInHeader {
+                nodeid: entry.nodeid,
+                ..hdr(FuseOpcode::GETATTR)
+            },
+            &FuseGetattrIn::default(),
+        )
+        .unwrap_err();
+    assert_eq!(err.error_code(), libc::ELOOP);
+}
+
+#[test]
+fn file_io_lifecycle_test() {
+    let dirs = Dirs::new();
+    let file_path = dirs.share.join("data.bin");
+    File::create(&file_path).unwrap();
+    let mut fuse = dirs.passthrough();
+
+    let entry = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("data.bin"))
+        .unwrap();
+    let node_hdr = |op| FuseInHeader {
+        nodeid: entry.nodeid,
+        ..hdr(op)
+    };
+
+    // Read/write before open returns FileNotOpened (EBADF).
+    let mut rbuf = [0u8; 8];
+    let err = fuse
+        .read(
+            &node_hdr(FuseOpcode::READ),
+            &FuseReadIn::default(),
+            &mut [IoSliceMut::new(&mut rbuf)],
+        )
+        .unwrap_err();
+    assert_matches!(err, Error::FileNotOpened { .. });
+    assert_eq!(err.error_code(), libc::EBADF);
+    assert_matches!(
+        fuse.write(
+            &node_hdr(FuseOpcode::WRITE),
+            &FuseWriteIn::default(),
+            &[IoSlice::new(b"x")],
+        ),
+        Err(Error::FileNotOpened { .. })
+    );
+
+    // Invalid O_ACCMODE (3) fails with InvalidAccMode (EINVAL).
+    let err = fuse
+        .open(
+            &node_hdr(FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: 3,
+                open_flags: 0,
+            },
+        )
+        .unwrap_err();
+    assert_matches!(err, Error::InvalidAccMode { mode: 3, .. });
+    assert_eq!(err.error_code(), libc::EINVAL);
+
+    // Open O_WRONLY, perform vectored write at offset 0 and offset 5, flush, syncfs, release.
+    let w_open = fuse
+        .open(
+            &node_hdr(FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: libc::O_WRONLY as u32,
+                open_flags: 0,
+            },
+        )
+        .unwrap();
+    let w1 = fuse
+        .write(
+            &node_hdr(FuseOpcode::WRITE),
+            &FuseWriteIn {
+                fh: w_open.fh,
+                offset: 0,
+                size: 5,
+                ..Default::default()
+            },
+            &[IoSlice::new(b"he"), IoSlice::new(b"llo")],
+        )
+        .unwrap();
+    assert_eq!(w1.size, 5);
+    let w2 = fuse
+        .write(
+            &node_hdr(FuseOpcode::WRITE),
+            &FuseWriteIn {
+                fh: w_open.fh,
+                offset: 5,
+                size: 6,
+                ..Default::default()
+            },
+            &[IoSlice::new(b" "), IoSlice::new(b"world")],
+        )
+        .unwrap();
+    assert_eq!(w2.size, 6);
+    fuse.flush(&node_hdr(FuseOpcode::FLUSH), &FuseFlushIn::default())
+        .unwrap();
+    fuse.syncfs(&node_hdr(FuseOpcode::SYNCFS), &FuseSyncfsIn::default())
+        .unwrap();
+    fuse.release(&node_hdr(FuseOpcode::RELEASE), &FuseReleaseIn::default())
+        .unwrap();
+
+    // Open O_RDONLY and perform vectored read at non-zero offset.
+    let r_open = fuse
+        .open(
+            &node_hdr(FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: libc::O_RDONLY as u32,
+                open_flags: 0,
+            },
+        )
+        .unwrap();
+    let mut p1 = [0u8; 3];
+    let mut p2 = [0u8; 5];
+    let n = fuse
+        .read(
+            &node_hdr(FuseOpcode::READ),
+            &FuseReadIn {
+                fh: r_open.fh,
+                offset: 3,
+                size: 8,
+                ..Default::default()
+            },
+            &mut [IoSliceMut::new(&mut p1), IoSliceMut::new(&mut p2)],
+        )
+        .unwrap();
+    assert_eq!(n, 8);
+    assert_eq!(&p1, b"lo ");
+    assert_eq!(&p2, b"world");
+
+    fuse.release(&node_hdr(FuseOpcode::RELEASE), &FuseReleaseIn::default())
+        .unwrap();
+    assert_matches!(
+        fuse.read(
+            &node_hdr(FuseOpcode::READ),
+            &FuseReadIn::default(),
+            &mut [IoSliceMut::new(&mut p1)],
+        ),
+        Err(Error::FileNotOpened { .. })
+    );
+}
+
+#[test]
+fn unlink_rmdir_and_rename_test() {
+    let dirs = Dirs::new();
+    fs::create_dir(dirs.share.join("sub")).unwrap();
+    fs::write(dirs.share.join("a.txt"), "payload").unwrap();
+    let mut fuse = dirs.passthrough();
+
+    let sub = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("sub"))
+        .unwrap();
+
+    // Rename a.txt into sub/b.txt.
+    let names = [c_name("a.txt"), c_name("b.txt")].concat();
+    fuse.rename(
+        &hdr(FuseOpcode::RENAME),
+        &FuseRenameIn { newdir: sub.nodeid },
+        &names,
+    )
+    .unwrap();
+    assert!(!dirs.share.join("a.txt").exists());
+    assert_eq!(
+        fs::read_to_string(dirs.share.join("sub/b.txt")).unwrap(),
+        "payload"
+    );
+
+    // rename2 with NOREPLACE returns Unsupported (EOPNOTSUPP).
+    let err = fuse
+        .rename2(
+            &FuseInHeader {
+                nodeid: sub.nodeid,
+                ..hdr(FuseOpcode::RENAME2)
+            },
+            &FuseRename2In {
+                newdir: sub.nodeid,
+                flags: RenameFlag::NOREPLACE.bits(),
+                padding: 0,
+            },
+            &[c_name("b.txt"), c_name("c.txt")].concat(),
+        )
+        .unwrap_err();
+    assert_matches!(err, Error::Unsupported { .. });
+    assert_eq!(err.error_code(), libc::EOPNOTSUPP);
+
+    // Malformed rename2 buffers (empty / missing second name) fail with EINVAL.
+    assert_eq!(
+        fuse.rename2(&hdr(FuseOpcode::RENAME2), &FuseRename2In::default(), &[])
+            .unwrap_err()
+            .error_code(),
+        libc::EINVAL
+    );
+    assert_eq!(
+        fuse.rename2(
+            &hdr(FuseOpcode::RENAME2),
+            &FuseRename2In::default(),
+            &c_name("only_one"),
+        )
+        .unwrap_err()
+        .error_code(),
+        libc::EINVAL
+    );
+
+    // Non-empty rmdir fails, unlink succeeds, then empty rmdir succeeds.
+    assert!(fuse.rmdir(&hdr(FuseOpcode::RMDIR), &c_name("sub")).is_err());
+    fuse.unlink(
+        &FuseInHeader {
+            nodeid: sub.nodeid,
+            ..hdr(FuseOpcode::UNLINK)
+        },
+        &c_name("b.txt"),
+    )
+    .unwrap();
+    fuse.rmdir(&hdr(FuseOpcode::RMDIR), &c_name("sub")).unwrap();
+    assert!(!dirs.share.join("sub").exists());
+}
+
+#[test]
+fn dax_mapping_lifecycle_test() {
+    let page = unsafe { sysconf(_SC_PAGESIZE) as u64 };
+    let dirs = Dirs::new();
+    let file_path = dirs.share.join("dax.bin");
+    let f = File::create(&file_path).unwrap();
+    f.set_len(2 * page).unwrap();
+    fs::write(&file_path, b"hello-dax").unwrap();
+    File::options()
+        .write(true)
+        .open(&file_path)
+        .unwrap()
+        .set_len(2 * page)
+        .unwrap();
+
+    let mut fuse = dirs.passthrough();
+    let entry = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("dax.bin"))
+        .unwrap();
+    let node_hdr = |op| FuseInHeader {
+        nodeid: entry.nodeid,
+        ..hdr(op)
+    };
+
+    // Without DAX region attached, setup_mapping and remove_mapping return ENOSYS.
+    assert_eq!(
+        fuse.setup_mapping(
+            &node_hdr(FuseOpcode::SETUPMAPPING),
+            &FuseSetupmappingIn::default(),
+        )
+        .unwrap_err()
+        .error_code(),
+        libc::ENOSYS
+    );
+    assert_eq!(
+        fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), &[])
+            .unwrap_err()
+            .error_code(),
+        libc::ENOSYS
+    );
+
+    // Attach a real 2-page DAX window.
+    let window = ArcMemPages::from_anonymous(2 * page as usize, Some(PROT_NONE), None).unwrap();
+    fuse.set_dax_region(Box::new(window.clone()));
+
+    // Unopened file returns FileNotOpened.
+    assert_matches!(
+        fuse.setup_mapping(
+            &node_hdr(FuseOpcode::SETUPMAPPING),
+            &FuseSetupmappingIn {
+                foffset: 0,
+                len: page,
+                flags: FuseSetupmappingFlag::READ.bits(),
+                moffset: 0,
+                ..Default::default()
+            },
+        ),
+        Err(Error::FileNotOpened { .. })
+    );
+
+    // Open file O_RDWR and map both pages with READ | WRITE.
+    let opened = fuse
+        .open(
+            &node_hdr(FuseOpcode::OPEN),
+            &FuseOpenIn {
+                flags: libc::O_RDWR as u32,
+                open_flags: 0,
+            },
+        )
+        .unwrap();
+    fuse.setup_mapping(
+        &node_hdr(FuseOpcode::SETUPMAPPING),
+        &FuseSetupmappingIn {
+            fh: opened.fh,
+            foffset: 0,
+            len: 2 * page,
+            flags: (FuseSetupmappingFlag::READ | FuseSetupmappingFlag::WRITE).bits(),
+            moffset: 0,
+        },
+    )
+    .unwrap();
+
+    // Read existing bytes and write through the DAX mapping back to the file.
+    let ptr = window.addr() as *mut u8;
+    unsafe {
+        assert_eq!(slice::from_raw_parts(ptr, 9), b"hello-dax");
+        slice::from_raw_parts_mut(ptr, 9).copy_from_slice(b"world-dax");
+    }
+    let mut check = [0u8; 9];
+    File::open(&file_path)
+        .unwrap()
+        .read_exact(&mut check)
+        .unwrap();
+    assert_eq!(&check, b"world-dax");
+
+    // Out-of-bounds DAX offset fails with InvalidDaxRange (EINVAL).
+    let err = fuse
+        .setup_mapping(
+            &node_hdr(FuseOpcode::SETUPMAPPING),
+            &FuseSetupmappingIn {
+                fh: opened.fh,
+                foffset: 0,
+                len: page,
+                flags: FuseSetupmappingFlag::READ.bits(),
+                moffset: 2 * page,
+            },
+        )
+        .unwrap_err();
+    assert_matches!(err, Error::InvalidDaxRange { .. });
+    assert_eq!(err.error_code(), libc::EINVAL);
+
+    // Truncated remove_mapping header or entry payload returns EINVAL.
+    assert_eq!(
+        fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), &[0u8; 2])
+            .unwrap_err()
+            .error_code(),
+        libc::EINVAL
+    );
+    let trunc_entry = FuseRemovemappingIn { count: 1 };
+    assert_eq!(
+        fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), trunc_entry.as_bytes(),)
+            .unwrap_err()
+            .error_code(),
+        libc::EINVAL
+    );
+
+    // Remove both pages in a single multi-entry REMOVEMAPPING request.
+    let mut rm_buf = Vec::new();
+    rm_buf.extend_from_slice(FuseRemovemappingIn { count: 2 }.as_bytes());
+    rm_buf.extend_from_slice(
+        FuseRemovemappingOne {
+            moffset: 0,
+            len: page,
+        }
+        .as_bytes(),
+    );
+    rm_buf.extend_from_slice(
+        FuseRemovemappingOne {
+            moffset: page,
+            len: page,
+        }
+        .as_bytes(),
+    );
+    fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), &rm_buf)
+        .unwrap();
 }
