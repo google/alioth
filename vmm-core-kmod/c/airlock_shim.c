@@ -51,6 +51,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/stat.h>
+#include <linux/version.h>
 #include <linux/sched/task.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
@@ -162,6 +163,30 @@ static bool airlock_rebooting;
 static u64 airlock_guest_xsave_mask = 0x1ULL;
 
 #define AIRLOCK_XFEATURE_MASK_PKRU (1ULL << 9)
+
+#ifndef MSR_ZEN4_BP_CFG
+#ifdef MSR_AMD64_BP_CFG
+#define MSR_ZEN4_BP_CFG MSR_AMD64_BP_CFG
+#else
+#define MSR_ZEN4_BP_CFG 0xc001102e
+#endif
+#endif
+
+#ifndef MSR_ZEN4_BP_CFG_BP_SPEC_REDUCE_BIT
+#ifdef MSR_AMD64_BP_CFG_BP_SPEC_REDUCE_BIT
+#define MSR_ZEN4_BP_CFG_BP_SPEC_REDUCE_BIT MSR_AMD64_BP_CFG_BP_SPEC_REDUCE_BIT
+#else
+#define MSR_ZEN4_BP_CFG_BP_SPEC_REDUCE_BIT 4
+#endif
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+#define AIRLOCK_SYSCORE_ARGS void *data
+#define AIRLOCK_SYSCORE_UNUSED() ((void)data)
+#else
+#define AIRLOCK_SYSCORE_ARGS void
+#define AIRLOCK_SYSCORE_UNUSED() ((void)0)
+#endif
 
 static u64 airlock_vmx_basic_msr;
 static u64 airlock_vmx_ept_vpid_cap;
@@ -771,17 +796,17 @@ static void airlock_virt_vm_put(void)
     cpus_read_unlock();
 }
 
-static int airlock_syscore_suspend(void *data)
+static int airlock_syscore_suspend(AIRLOCK_SYSCORE_ARGS)
 {
-    (void)data;
+    AIRLOCK_SYSCORE_UNUSED();
     if (airlock_virt_feat)
         airlock_virt_release_this_cpu(NULL);
     return 0;
 }
 
-static void airlock_syscore_resume(void *data)
+static void airlock_syscore_resume(AIRLOCK_SYSCORE_ARGS)
 {
-    (void)data;
+    AIRLOCK_SYSCORE_UNUSED();
     if (!airlock_virt_feat)
         return;
 
@@ -792,9 +817,9 @@ static void airlock_syscore_resume(void *data)
         airlock_virt_claim_this_cpu(NULL);
 }
 
-static void airlock_syscore_shutdown(void *data)
+static void airlock_syscore_shutdown(AIRLOCK_SYSCORE_ARGS)
 {
-    (void)data;
+    AIRLOCK_SYSCORE_UNUSED();
     WRITE_ONCE(airlock_rebooting, true);
     if (airlock_virt_feat)
         on_each_cpu(airlock_virt_release_this_cpu, NULL, 1);
@@ -972,17 +997,17 @@ static void airlock_virt_vm_put(void)
  * Release host EFER.SVME / VM_HSAVE_PA before suspend/shutdown and reclaim on
  * resume using lockless READ_ONCE state if VMs remain active without kvm_amd.
  */
-static int airlock_syscore_suspend(void *data)
+static int airlock_syscore_suspend(AIRLOCK_SYSCORE_ARGS)
 {
-    (void)data;
+    AIRLOCK_SYSCORE_UNUSED();
     if (boot_cpu_has(X86_FEATURE_SVM) && this_cpu_read(airlock_svm_owned))
         airlock_svm_release_this_cpu(NULL);
     return 0;
 }
 
-static void airlock_syscore_resume(void *data)
+static void airlock_syscore_resume(AIRLOCK_SYSCORE_ARGS)
 {
-    (void)data;
+    AIRLOCK_SYSCORE_UNUSED();
     if (!boot_cpu_has(X86_FEATURE_SVM))
         return;
 
@@ -994,15 +1019,16 @@ static void airlock_syscore_resume(void *data)
         airlock_svm_claim_this_cpu(NULL);
 }
 
-static void airlock_syscore_shutdown(void *data)
+static void airlock_syscore_shutdown(AIRLOCK_SYSCORE_ARGS)
 {
-    (void)data;
+    AIRLOCK_SYSCORE_UNUSED();
     WRITE_ONCE(airlock_rebooting, true);
     if (boot_cpu_has(X86_FEATURE_SVM) && this_cpu_read(airlock_svm_owned))
         airlock_svm_release_this_cpu(NULL);
 }
 #endif /* X86_VIRT_ARBITER_API */
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
 static const struct syscore_ops airlock_syscore_ops = {
     .suspend  = airlock_syscore_suspend,
     .resume   = airlock_syscore_resume,
@@ -1012,6 +1038,17 @@ static const struct syscore_ops airlock_syscore_ops = {
 static struct syscore airlock_syscore = {
     .ops = &airlock_syscore_ops,
 };
+#define airlock_register_syscore()   register_syscore(&airlock_syscore)
+#define airlock_unregister_syscore() unregister_syscore(&airlock_syscore)
+#else
+static struct syscore_ops airlock_syscore_ops = {
+    .suspend  = airlock_syscore_suspend,
+    .resume   = airlock_syscore_resume,
+    .shutdown = airlock_syscore_shutdown,
+};
+#define airlock_register_syscore()   register_syscore_ops(&airlock_syscore_ops)
+#define airlock_unregister_syscore() unregister_syscore_ops(&airlock_syscore_ops)
+#endif
 
 /* =========================================================================
  * Waitqueues (`airlock_wq`) & Kernel Threads (`airlock_kthread`)
@@ -6031,7 +6068,7 @@ static int __init airlock_mod_init(void)
 
     x86_virt_register_emergency_callback(airlock_emergency_disable_virt_cpu);
 
-    register_syscore(&airlock_syscore);
+    airlock_register_syscore();
 
     ret = pci_register_driver(&airlock_pci_driver);
     if (ret)
@@ -6065,7 +6102,7 @@ static int __init airlock_mod_init(void)
 err_unreg_pci:
     pci_unregister_driver(&airlock_pci_driver);
 err_unreg_syscore:
-    unregister_syscore(&airlock_syscore);
+    airlock_unregister_syscore();
     x86_virt_unregister_emergency_callback(airlock_emergency_disable_virt_cpu);
     x86_virt_unregister_owner(&airlock_virt_owner);
     unregister_reboot_notifier(&airlock_reboot_nb);
@@ -6084,7 +6121,7 @@ static void __exit airlock_mod_exit(void)
 {
     misc_deregister(&airlock_miscdev);
     pci_unregister_driver(&airlock_pci_driver);
-    unregister_syscore(&airlock_syscore);
+    airlock_unregister_syscore();
     unregister_reboot_notifier(&airlock_reboot_nb);
     if (airlock_virt_cpuhp_state >= 0) {
         cpuhp_remove_state(airlock_virt_cpuhp_state);
@@ -6193,7 +6230,7 @@ static int __init airlock_mod_init(void)
     if (ret)
         goto err_unreg_reboot;
 
-    register_syscore(&airlock_syscore);
+    airlock_register_syscore();
 
     ret = pci_register_driver(&airlock_pci_driver);
     if (ret)
@@ -6209,7 +6246,7 @@ static int __init airlock_mod_init(void)
 err_unreg_pci:
     pci_unregister_driver(&airlock_pci_driver);
 err_unreg_syscore:
-    unregister_syscore(&airlock_syscore);
+    airlock_unregister_syscore();
     unregister_module_notifier(&airlock_module_nb);
 err_unreg_reboot:
     unregister_reboot_notifier(&airlock_reboot_nb);
@@ -6228,7 +6265,7 @@ static void __exit airlock_mod_exit(void)
 {
     misc_deregister(&airlock_miscdev);
     pci_unregister_driver(&airlock_pci_driver);
-    unregister_syscore(&airlock_syscore);
+    airlock_unregister_syscore();
     unregister_module_notifier(&airlock_module_nb);
     unregister_reboot_notifier(&airlock_reboot_nb);
     airlock_abi_rust_exit();

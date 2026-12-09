@@ -61,9 +61,13 @@ SYM_FUNC_START(airlock_vmx_vmenter)
 	mov  120(%rdi), %r15
 	mov   56(%rdi), %rdi
 
+#ifdef X86_FEATURE_CLEAR_CPU_BUF_VM_MMIO
 	ALTERNATIVE_2 "", \
 		"verw .Lairlock_vmx_verw_sel(%rip)", X86_FEATURE_CLEAR_CPU_BUF_VM_MMIO, \
 		"verw .Lairlock_vmx_verw_sel(%rip)", X86_FEATURE_CLEAR_CPU_BUF_VM
+#else
+	ALTERNATIVE "", "verw .Lairlock_vmx_verw_sel(%rip)", X86_FEATURE_CLEAR_CPU_BUF_VM
+#endif
 
 	cmpl $0, (%rsp)
 	jz   .Ldo_vmlaunch
