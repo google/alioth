@@ -175,7 +175,7 @@ pub fn load<P: AsRef<Path>>(
         };
         region_index += 1;
     }
-    boot_params.e820_entries = mem_regions.len() as u8;
+    boot_params.e820_entries = region_index as u8;
 
     boot_params.acpi_rsdp_addr = EBDA_START;
 
@@ -275,3 +275,7 @@ pub fn load<P: AsRef<Path>>(
         initramfs: initramfs_range,
     })
 }
+
+#[cfg(test)]
+#[path = "linux_amd64_test.rs"]
+mod tests;
