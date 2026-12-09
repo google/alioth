@@ -61,3 +61,7 @@ pub fn parse_objects(objects: &[String]) -> Result<HashMap<&str, &str>, Error> {
     }
     Ok(map)
 }
+
+#[cfg(test)]
+#[path = "objects_test.rs"]
+mod tests;
