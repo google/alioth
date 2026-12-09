@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use assert_matches::assert_matches;
 use parking_lot::Mutex;
 
+use crate::device::Pause;
 use crate::device::console::UartRecv;
 use crate::device::console::tests::TestConsole;
 use crate::device::ioapic::IoApic;
@@ -30,7 +32,7 @@ use crate::device::serial::{
     RX_BUFFER_REGISTER, SCRATCH_REGISTER, Serial, SerialRecv, TX_HOLDING_REGISTER,
 };
 use crate::hv::tests::TestMsiSender;
-use crate::mem::emulated::Mmio;
+use crate::mem::emulated::{Action, Mmio};
 
 #[allow(clippy::type_complexity)]
 fn fixture_serial() -> (
@@ -229,7 +231,6 @@ fn test_serial_loopback() {
 
 #[test]
 fn test_serial_pause_resume() {
-    use crate::device::Pause;
     let (serial, _, _) = fixture_serial();
     assert_matches!(serial.pause(), Ok(()));
     assert_matches!(serial.resume(), Ok(()));
@@ -346,4 +347,72 @@ fn test_serial_rx_fifo_overflow() {
     let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
     assert!(!lsr.contains(LineStatus::DATA_READY));
     assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), 0xff);
+}
+
+#[test]
+fn test_serial_fifo_drain_no_irq_and_irq_failure_resilience() {
+    let (serial, ioapic, messages) = fixture_serial();
+    enable_pin(&ioapic, 4, 0x24, 2);
+
+    // Writing read-only LSR is a no-op; TX empty bits stay set.
+    assert_matches!(serial.write(LINE_STATUS_REGISTER, 1, 0), Ok(Action::None));
+    assert_eq!(serial.read(LINE_STATUS_REGISTER, 1).unwrap() & 0x60, 0x60);
+
+    // Normal TX with interrupts disabled sends bytes without raising an IRQ.
+    serial.write(INTERRUPT_ENABLE_REGISTER, 1, 0).unwrap();
+    serial.write(TX_HOLDING_REGISTER, 1, b'Q' as u64).unwrap();
+    assert_eq!(serial.console.outbound.lock().pop_front(), Some(b'Q'));
+    assert!(messages.lock().is_empty());
+    assert_eq!(
+        serial.read(INTERRUPT_IDENTIFICATION_REGISTER, 1).unwrap(),
+        0x01
+    );
+
+    // Loopback multi-byte FIFO drain with interrupts disabled keeps DATA_READY until empty.
+    serial.write(MODEM_CONTROL_REGISTER, 1, 0x10).unwrap();
+    for &b in b"XYZ" {
+        serial.write(TX_HOLDING_REGISTER, 1, b as u64).unwrap();
+    }
+    assert!(messages.lock().is_empty());
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), b'X' as u64);
+    assert_eq!(serial.read(LINE_STATUS_REGISTER, 1).unwrap() & 1, 1);
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), b'Y' as u64);
+    assert_eq!(serial.read(LINE_STATUS_REGISTER, 1).unwrap() & 1, 1);
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), b'Z' as u64);
+    assert_eq!(serial.read(LINE_STATUS_REGISTER, 1).unwrap() & 1, 0);
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), 0xff);
+
+    // Failing MSI sender on TX and RX must not panic and still transfers data.
+    let failing_ioapic = Arc::new(IoApic::new(TestMsiSender {
+        fail_mode: Some(ErrorKind::BrokenPipe),
+        ..Default::default()
+    }));
+    enable_pin(&failing_ioapic, 4, 0x24, 2);
+    let console = TestConsole::new().unwrap();
+    let failing_serial = Serial::new(0x3f8, failing_ioapic, 4, console).unwrap();
+    failing_serial
+        .write(INTERRUPT_ENABLE_REGISTER, 1, 0x03)
+        .unwrap();
+    failing_serial
+        .write(TX_HOLDING_REGISTER, 1, b'!' as u64)
+        .unwrap();
+    assert_eq!(
+        failing_serial.console.outbound.lock().pop_front(),
+        Some(b'!')
+    );
+
+    {
+        failing_serial.console.inbound.lock().push_back(b'R');
+        failing_serial.console.notifier.lock().notify().unwrap();
+    }
+    let start = Instant::now();
+    while (failing_serial.read(LINE_STATUS_REGISTER, 1).unwrap() & 1) == 0
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        failing_serial.read(RX_BUFFER_REGISTER, 1).unwrap(),
+        b'R' as u64
+    );
 }
