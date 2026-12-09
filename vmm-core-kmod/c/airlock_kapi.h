@@ -50,6 +50,7 @@ void airlock_kapi_guest_fpu_put(void *fpu_buf, struct airlock_guest_fpu_ctx *fpu
                                 u64 host_xcr0, u64 host_tsc_aux, u64 guest_tsc_aux,
                                 u32 host_pkru, bool keep_vmx_hoist);
 u64 airlock_kapi_host_xcr0_allow_mask(void);
+u64 airlock_kapi_host_arch_caps(void);
 
 struct airlock_vcpu_preempt_storage {
     u64 raw[8];

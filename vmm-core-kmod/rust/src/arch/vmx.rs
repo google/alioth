@@ -40,9 +40,14 @@ use crate::stage2::Stage2Mmu;
 const MSR_IA32_TSC: u32 = 0x0000_0010;
 const MSR_IA32_FEATURE_CONTROL: u32 = 0x0000_003a;
 const MSR_IA32_TSC_ADJUST: u32 = 0x0000_003b;
+const MSR_IA32_SPEC_CTRL: u32 = 0x0000_0048;
+const MSR_IA32_PRED_CMD: u32 = 0x0000_0049;
+const MSR_MTRRCAP: u32 = 0x0000_00fe;
+const MSR_IA32_ARCH_CAPABILITIES: u32 = 0x0000_010a;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
 const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
+const MSR_IA32_MISC_ENABLE: u32 = 0x0000_01a0;
 const MSR_PAT: u32 = 0x0000_0277;
 
 const MSR_IA32_VMX_BASIC: u32 = 0x0000_0480;
@@ -485,6 +490,9 @@ pub struct VmxVcpu {
     msr_bitmap_x2apic_pa: u64,
     guest_xcr0: u64,
     host_xcr0_allow: u64,
+    host_arch_caps: u64,
+    guest_misc_enable: u64,
+    guest_spec_ctrl: u64,
     guest_tsc_adjust: u64,
     last_tlb_gen: u64,
     cpuids: Vec<HvArchFeature>,
@@ -548,6 +556,9 @@ impl VmxVcpu {
             msr_bitmap_x2apic_pa: shared.msr_bitmap_x2apic_phys,
             guest_xcr0: 1,
             host_xcr0_allow: host_xcr0_allow_mask(),
+            host_arch_caps: super::host_arch_caps(),
+            guest_misc_enable: 1,
+            guest_spec_ctrl: 0,
             guest_tsc_adjust: 0,
             last_tlb_gen: 0,
             cpuids: Vec::new(),
@@ -569,6 +580,8 @@ impl VmxVcpu {
         unsafe { airlock_kapi_vmx_hoist_flush() };
         self.reset_fpu_area();
         self.guest_xcr0 = 1;
+        self.guest_misc_enable = 1;
+        self.guest_spec_ctrl = 0;
         self.last_tlb_gen = 0;
         self.x2apic_virt_active = false;
 
@@ -1419,6 +1432,22 @@ impl VmxVcpu {
                         self.complete_rdmsr(self.guest_tsc_adjust, insn_len);
                         Ok(FastExit::EmulateHandled)
                     }
+                    MSR_IA32_ARCH_CAPABILITIES => {
+                        self.complete_rdmsr(self.host_arch_caps, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_IA32_MISC_ENABLE => {
+                        self.complete_rdmsr(self.guest_misc_enable, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_MTRRCAP | MSR_IA32_PRED_CMD => {
+                        self.complete_rdmsr(0, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_IA32_SPEC_CTRL => {
+                        self.complete_rdmsr(self.guest_spec_ctrl, insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
                     _ => Ok(FastExit::MsrRead { msr, insn_len }),
                 }
             }
@@ -1489,6 +1518,24 @@ impl VmxVcpu {
                         self.guest_tsc_adjust = val;
                         self.state.tsc_offset = self.state.tsc_offset.wrapping_add(delta);
                         self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_TSC_OFFSET;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_IA32_ARCH_CAPABILITIES | MSR_MTRRCAP => {
+                        self.inject_gp0();
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_IA32_MISC_ENABLE => {
+                        self.guest_misc_enable = val;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_IA32_SPEC_CTRL => {
+                        self.guest_spec_ctrl = val;
+                        self.advance_rip(insn_len);
+                        Ok(FastExit::EmulateHandled)
+                    }
+                    MSR_IA32_PRED_CMD => {
                         self.advance_rip(insn_len);
                         Ok(FastExit::EmulateHandled)
                     }

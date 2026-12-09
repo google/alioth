@@ -284,8 +284,7 @@ impl VmmHostCore for LinuxHvCore {
         );
 
         let l1 = core::arch::x86_64::__cpuid(0x1);
-        let ecx1_keep = (l1.ecx
-            & !((1 << 3) | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 17) | (1 << 18)))
+        let ecx1_keep = (l1.ecx & !((1 << 3) | (1 << 5) | (1 << 6) | (1 << 15) | (1 << 18)))
             | (1 << 21)
             | (1 << 24)
             | (1 << 31);
@@ -318,6 +317,7 @@ impl VmmHostCore for LinuxHvCore {
                 | (1 << 7)
                 | (1 << 8)
                 | (1 << 9)
+                | (1 << 10)
                 | (1 << 18)
                 | (1 << 19)
                 | (1 << 20)
@@ -333,6 +333,15 @@ impl VmmHostCore for LinuxHvCore {
                 // Bit 3 = PKU; bit 4 = OSPKE is tracked dynamically from guest CR4.PKE.
                 ecx7_allow |= 1 << 3;
             }
+            let mut edx7_allow: u32 =
+                (1 << 4)  | // FSRM (Fast Short REP MOV)
+                (1 << 10) | // MD_CLEAR (VERW)
+                (1 << 26) | // SPEC_CTRL (IBRS/IBPB -> needed with IBRS_ALL for eIBRS)
+                (1 << 27) | // STIBP
+                (1 << 31);  // SSBD
+            if unsafe { crate::kapi::airlock_kapi_host_arch_caps() } != 0 {
+                edx7_allow |= 1 << 29; // ARCH_CAPABILITIES
+            }
             push_cpuid(
                 &mut leaves,
                 0x7,
@@ -340,11 +349,11 @@ impl VmmHostCore for LinuxHvCore {
                 0,
                 l7.ebx & ebx7_allow,
                 l7.ecx & ecx7_allow,
-                0,
+                l7.edx & edx7_allow,
             );
         }
 
-        push_cpuid(&mut leaves, 0xb, Some(0), 1, 1, 0x0100, 0);
+        push_cpuid(&mut leaves, 0xb, Some(0), 0, 1, 0x0100, 0);
         push_cpuid(&mut leaves, 0xb, Some(1), 4, 2, 0x0201, 0);
 
         if l0.eax >= 0xd {

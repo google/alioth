@@ -314,6 +314,7 @@ unsafe extern "C" {
         keep_vmx_hoist: bool,
     );
     pub fn airlock_kapi_host_xcr0_allow_mask() -> u64;
+    pub fn airlock_kapi_host_arch_caps() -> u64;
     pub fn airlock_kapi_vcpu_preempt_register(storage: *mut c_void) -> bool;
     pub fn airlock_kapi_vcpu_preempt_unregister(storage: *mut c_void);
     pub fn airlock_kapi_vmx_hoist_flush();

@@ -1461,6 +1461,32 @@ u64 airlock_kapi_host_xcr0_allow_mask(void)
     return airlock_guest_xsave_mask;
 }
 
+u64 airlock_kapi_host_arch_caps(void)
+{
+    const u64 safe_mask =
+        (1ULL << 0)  | /* RDCL_NO (no Meltdown -> disables KPTI) */
+        (1ULL << 1)  | /* IBRS_ALL (eIBRS -> disables software Retpolines) */
+        (1ULL << 2)  | /* RSBA */
+        (1ULL << 3)  | /* SKIP_L1DFL_VMENTRY */
+        (1ULL << 4)  | /* SSB_NO */
+        (1ULL << 5)  | /* MDS_NO */
+        (1ULL << 6)  | /* PSCHANGE_MC_NO */
+        (1ULL << 8)  | /* TAA_NO */
+        (1ULL << 13) | /* SBDR_SSDP_NO */
+        (1ULL << 14) | /* FBSDP_NO */
+        (1ULL << 15) | /* PSDP_NO */
+        (1ULL << 24) | /* PBRSB_NO */
+        (1ULL << 26) | /* GDS_NO */
+        (1ULL << 29);  /* BHI_NO */
+    u64 val = 0;
+
+    if (!boot_cpu_has(X86_FEATURE_ARCH_CAPABILITIES))
+        return 0;
+    if (rdmsrq_safe(0x10a, &val) != 0)
+        return 0;
+    return val & safe_mask;
+}
+
 /* VMCB `control.guest_asid` (0x058) and `control.tlb_ctl` (0x05c) (verified in svm.rs). */
 #define AIRLOCK_VMCB_GUEST_ASID_OFFSET 0x058
 #define AIRLOCK_VMCB_TLB_CTL_OFFSET    0x05c

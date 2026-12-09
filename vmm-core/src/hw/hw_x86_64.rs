@@ -305,7 +305,8 @@ enum EmulatedMsrKind {
 
 fn classify_emulated_msr(msr_idx: u32) -> Option<EmulatedMsrKind> {
     match msr_idx {
-        0x17 | 0x10a => Some(EmulatedMsrKind::ReadOnlyZero),
+        0x17 | 0xfe | 0x10a => Some(EmulatedMsrKind::ReadOnlyZero),
+        0x1a0 => Some(EmulatedMsrKind::TrackedRw(1)),
         0x10
         | 0x3a
         | 0x3b
@@ -313,7 +314,6 @@ fn classify_emulated_msr(msr_idx: u32) -> Option<EmulatedMsrKind> {
         | 0xc1..=0xc8
         | 0x174..=0x176
         | 0x186..=0x18d
-        | 0x1a0
         | 0x1b0
         | 0x1d9
         | 0x1fc

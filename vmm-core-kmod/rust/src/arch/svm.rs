@@ -33,9 +33,14 @@ use crate::stage2::Stage2Mmu;
 const MSR_IA32_TSC: u32 = 0x0000_0010;
 const MSR_IA32_TSC_ADJUST: u32 = 0x0000_003b;
 const MSR_PAT: u32 = 0x0000_0277;
+const MSR_IA32_SPEC_CTRL: u32 = 0x0000_0048;
+const MSR_IA32_PRED_CMD: u32 = 0x0000_0049;
+const MSR_MTRRCAP: u32 = 0x0000_00fe;
+const MSR_IA32_ARCH_CAPABILITIES: u32 = 0x0000_010a;
 const MSR_SYSENTER_CS: u32 = 0x0000_0174;
 const MSR_SYSENTER_ESP: u32 = 0x0000_0175;
 const MSR_SYSENTER_EIP: u32 = 0x0000_0176;
+const MSR_IA32_MISC_ENABLE: u32 = 0x0000_01a0;
 const MSR_IA32_EFER: u32 = 0xc000_0080;
 const MSR_STAR: u32 = 0xc000_0081;
 const MSR_LSTAR: u32 = 0xc000_0082;
@@ -397,6 +402,9 @@ pub struct SvmVcpu {
     guest_efer: u64,
     guest_xcr0: u64,
     host_xcr0_allow: u64,
+    host_arch_caps: u64,
+    guest_misc_enable: u64,
+    guest_spec_ctrl: u64,
     guest_tsc_aux: u64,
     guest_tsc_adjust: u64,
     guest_tsc_offset: u64,
@@ -436,6 +444,9 @@ impl SvmVcpu {
             guest_efer: 0,
             guest_xcr0: 1,
             host_xcr0_allow: host_xcr0_allow_mask(),
+            host_arch_caps: super::host_arch_caps(),
+            guest_misc_enable: 1,
+            guest_spec_ctrl: 0,
             guest_tsc_aux: 0,
             guest_tsc_adjust: 0,
             guest_tsc_offset: 0,
@@ -475,6 +486,8 @@ impl SvmVcpu {
         self.gprs = [0; 16];
         self.guest_efer = 0;
         self.guest_xcr0 = 1;
+        self.guest_misc_enable = 1;
+        self.guest_spec_ctrl = 0;
         self.guest_tsc_aux = 0;
         self.last_tlb_gen = 0;
         self.last_pcpu = u32::MAX;
@@ -1163,6 +1176,24 @@ impl SvmVcpu {
                             self.advance_rip(insn_len);
                             Ok(FastExit::EmulateHandled)
                         }
+                        MSR_IA32_ARCH_CAPABILITIES | MSR_MTRRCAP => {
+                            self.inject_gp0();
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_IA32_MISC_ENABLE => {
+                            self.guest_misc_enable = val;
+                            self.advance_rip(insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_IA32_SPEC_CTRL => {
+                            self.guest_spec_ctrl = val;
+                            self.advance_rip(insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_IA32_PRED_CMD => {
+                            self.advance_rip(insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
                         _ => Ok(FastExit::MsrWrite { msr, val, insn_len }),
                     }
                 } else {
@@ -1187,6 +1218,22 @@ impl SvmVcpu {
                         }
                         MSR_IA32_TSC_ADJUST => {
                             self.complete_rdmsr(self.guest_tsc_adjust, insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_IA32_ARCH_CAPABILITIES => {
+                            self.complete_rdmsr(self.host_arch_caps, insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_IA32_MISC_ENABLE => {
+                            self.complete_rdmsr(self.guest_misc_enable, insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_MTRRCAP | MSR_IA32_PRED_CMD => {
+                            self.complete_rdmsr(0, insn_len);
+                            Ok(FastExit::EmulateHandled)
+                        }
+                        MSR_IA32_SPEC_CTRL => {
+                            self.complete_rdmsr(self.guest_spec_ctrl, insn_len);
                             Ok(FastExit::EmulateHandled)
                         }
                         _ => Ok(FastExit::MsrRead { msr, insn_len }),

@@ -231,6 +231,10 @@ pub(crate) fn host_xcr0_allow_mask() -> u64 {
     unsafe { crate::kapi::airlock_kapi_host_xcr0_allow_mask().max(1) }
 }
 
+pub(crate) fn host_arch_caps() -> u64 {
+    unsafe { crate::kapi::airlock_kapi_host_arch_caps() }
+}
+
 pub(crate) fn validate_xsetbv(cpl: u8, cr4: u64, index: u32, val: u64, allow_mask: u64) -> bool {
     cpl == 0
         && (cr4 & (1 << 18)) != 0
