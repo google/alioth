@@ -67,3 +67,22 @@ jobs:
         with:
           name: kernel-${{ matrix.arch }}
           path: target/bootloader-${{ matrix.arch }}/kernel-${{ matrix.arch }}
+
+  bootloader_check:
+    needs: [changes, build_bootloader]
+    # Run on pull_request/merge_group even when an upstream job fails or is
+    # cancelled so this gate check fails instead of being skipped (which GitHub
+    # treats as passing). Only skip when no bootloader files changed.
+    if: ${{ always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && !(needs.changes.result == 'success' && needs.changes.outputs.bootloader == 'false' && needs.build_bootloader.result == 'skipped') }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check upstream jobs
+        if: ${{ always() }}
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_RESULT: ${{ needs.build_bootloader.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT, build_bootloader=$BUILD_RESULT"
+          if [[ "$CHANGES_RESULT" != "success" || "$BUILD_RESULT" != "success" ]]; then
+            exit 1
+          fi

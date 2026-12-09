@@ -43,7 +43,7 @@ jobs:
               - flake.lock
               - .github/workflows/nix.yml
 
-  build_test:
+  nix_build_test:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result == 'skipped' || needs.changes.outputs.nix == 'true') }}
     strategy:
@@ -93,3 +93,22 @@ jobs:
           # The console of Alioth requires a terminal
           timeout 120 script --quiet --return --command "nix run .#vm" /dev/null | tee vm.log
           grep -q '^alioth-smoke-test:' vm.log
+
+  nix_check:
+    needs: [changes, nix_build_test]
+    # Run when an upstream job fails or is cancelled so this gate check fails
+    # instead of being skipped (which GitHub treats as passing). Only skip when
+    # no Nix-related files changed.
+    if: ${{ always() && !(needs.changes.result == 'success' && needs.changes.outputs.nix == 'false' && needs.nix_build_test.result == 'skipped') }}
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check upstream jobs
+        if: ${{ always() }}
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_RESULT: ${{ needs.nix_build_test.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT, nix_build_test=$BUILD_RESULT"
+          if [[ "$CHANGES_RESULT" != "success" && "$CHANGES_RESULT" != "skipped" ]] || [[ "$BUILD_RESULT" != "success" ]]; then
+            exit 1
+          fi
