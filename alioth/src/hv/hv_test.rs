@@ -25,7 +25,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use snafu::ResultExt;
 
 #[cfg(target_arch = "x86_64")]
-use crate::arch::cpuid::CpuidIn;
+use crate::arch::cpuid::{Cpuid7Index0Ecx, CpuidExt1Edx, CpuidExt8Eax, CpuidIn};
 #[cfg(target_arch = "x86_64")]
 use crate::arch::msr::Msr;
 #[cfg(target_arch = "x86_64")]
@@ -35,10 +35,13 @@ use crate::arch::reg::{Reg, SReg};
 use crate::arch::sev::{SevPolicy, SnpPageType, SnpPolicy};
 #[cfg(target_arch = "x86_64")]
 use crate::arch::tdx::TdAttr;
+#[cfg(target_arch = "x86_64")]
+use crate::hv::CocoSpec;
 #[cfg(target_arch = "aarch64")]
 use crate::hv::{GicV2, GicV2m, GicV3, Its};
 use crate::hv::{
-    IrqFd, IrqSender, MemMapOption, MsiSender, Result, Vcpu, Vm, VmEntry, VmExit, error,
+    Hypervisor, IrqFd, IrqSender, MemMapOption, MsiSender, Result, Vcpu, Vm, VmEntry, VmExit,
+    VmSpec, error,
 };
 use crate::sync::notifier::Notifier;
 
@@ -342,9 +345,155 @@ impl Its for TestGic {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TestVm {
     pub private_marks: Mutex<Vec<(u64, u64, bool)>>,
+    #[cfg(target_arch = "aarch64")]
+    pub gic_v3: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub its: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub v2m: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub ipa_bits: u8,
+}
+
+impl Default for TestVm {
+    fn default() -> Self {
+        Self {
+            private_marks: Mutex::new(Vec::new()),
+            #[cfg(target_arch = "aarch64")]
+            gic_v3: true,
+            #[cfg(target_arch = "aarch64")]
+            its: true,
+            #[cfg(target_arch = "aarch64")]
+            v2m: true,
+            #[cfg(target_arch = "aarch64")]
+            ipa_bits: 40,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct TestHv {
+    #[cfg(target_arch = "x86_64")]
+    pub cpuids: HashMap<CpuidIn, CpuidResult>,
+    #[cfg(target_arch = "aarch64")]
+    pub gic_v3: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub its: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub v2m: bool,
+    #[cfg(target_arch = "aarch64")]
+    pub ipa_bits: u8,
+}
+
+impl Default for TestHv {
+    fn default() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let cpuids = {
+            let mut m = HashMap::new();
+            m.insert(
+                CpuidIn {
+                    func: 0,
+                    index: None,
+                },
+                CpuidResult {
+                    eax: 0x1f,
+                    ebx: u32::from_le_bytes(*b"Genu"),
+                    ecx: u32::from_le_bytes(*b"ntel"),
+                    edx: u32::from_le_bytes(*b"ineI"),
+                },
+            );
+            m.insert(
+                CpuidIn {
+                    func: 1,
+                    index: None,
+                },
+                CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+            );
+            m.insert(
+                CpuidIn {
+                    func: 0x7,
+                    index: Some(0),
+                },
+                CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: Cpuid7Index0Ecx::LA57.bits(),
+                    edx: 0,
+                },
+            );
+            m.insert(
+                CpuidIn {
+                    func: 0x8000_0001,
+                    index: None,
+                },
+                CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: CpuidExt1Edx::PDPE1GB.bits(),
+                },
+            );
+            m.insert(
+                CpuidIn {
+                    func: 0x8000_0008,
+                    index: None,
+                },
+                CpuidResult {
+                    eax: CpuidExt8Eax::new(48, 48, 0).0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+            );
+            m
+        };
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            cpuids,
+            #[cfg(target_arch = "aarch64")]
+            gic_v3: true,
+            #[cfg(target_arch = "aarch64")]
+            its: true,
+            #[cfg(target_arch = "aarch64")]
+            v2m: true,
+            #[cfg(target_arch = "aarch64")]
+            ipa_bits: 40,
+        }
+    }
+}
+
+impl Hypervisor for TestHv {
+    type Vm = TestVm;
+
+    fn create_vm(&self, _spec: &VmSpec) -> Result<Self::Vm> {
+        Ok(TestVm {
+            private_marks: Mutex::new(Vec::new()),
+            #[cfg(target_arch = "aarch64")]
+            gic_v3: self.gic_v3,
+            #[cfg(target_arch = "aarch64")]
+            its: self.its,
+            #[cfg(target_arch = "aarch64")]
+            v2m: self.v2m,
+            #[cfg(target_arch = "aarch64")]
+            ipa_bits: self.ipa_bits,
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn get_supported_cpuids(
+        &self,
+        _coco: Option<&CocoSpec>,
+    ) -> Result<HashMap<CpuidIn, CpuidResult>> {
+        Ok(self.cpuids.clone())
+    }
 }
 
 impl Vm for TestVm {
@@ -457,7 +606,7 @@ impl Vm for TestVm {
 
     #[cfg(target_arch = "aarch64")]
     fn ipa_bits(&self) -> u8 {
-        40
+        self.ipa_bits
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -472,16 +621,28 @@ impl Vm for TestVm {
         _redistributor_base: u64,
         _redistributor_count: u16,
     ) -> Result<TestGic> {
-        Ok(TestGic)
+        if self.gic_v3 {
+            Ok(TestGic)
+        } else {
+            error::Capability { cap: "gic_v3" }.fail()
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
     fn create_gic_v2m(&self, _base: u64) -> Result<TestGic> {
-        Ok(TestGic)
+        if self.v2m {
+            Ok(TestGic)
+        } else {
+            error::Capability { cap: "gic_v2m" }.fail()
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
     fn create_its(&self, _base: u64) -> Result<TestGic> {
-        Ok(TestGic)
+        if self.its {
+            Ok(TestGic)
+        } else {
+            error::Capability { cap: "its" }.fail()
+        }
     }
 }
