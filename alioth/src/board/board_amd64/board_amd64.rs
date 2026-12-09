@@ -181,20 +181,20 @@ pub(crate) fn effective_phys_bits(
     };
 
     match coco {
-        Some(CocoSpec::AmdSev { .. } | CocoSpec::AmdSnp { .. }) => {
+        Some(CocoSpec::AmdSev { .. } | CocoSpec::AmdSnp { .. })
             if let Some(out) = cpuids.get(&CpuidIn {
                 func: 0x8000_001f,
                 index: None,
-            }) {
-                let ebx = CpuidExt1fEbx(out.ebx);
-                let reduced = phys_bits.saturating_sub(ebx.phys_addr_reduction());
-                let cbit_pos = ebx.cbit_pos();
-                phys_bits = if cbit_pos > 0 {
-                    min(reduced, cbit_pos)
-                } else {
-                    reduced
-                };
-            }
+            }) =>
+        {
+            let ebx = CpuidExt1fEbx(out.ebx);
+            let reduced = phys_bits.saturating_sub(ebx.phys_addr_reduction());
+            let cbit_pos = ebx.cbit_pos();
+            phys_bits = if cbit_pos > 0 {
+                min(reduced, cbit_pos)
+            } else {
+                reduced
+            };
         }
         Some(CocoSpec::IntelTdx { .. }) => {
             let gpaw = if guest_phys_bits != 0 {
@@ -204,7 +204,7 @@ pub(crate) fn effective_phys_bits(
             };
             phys_bits = min(phys_bits, gpaw.saturating_sub(1));
         }
-        None => {}
+        _ => {}
     }
 
     let has_1g_page = cpuids

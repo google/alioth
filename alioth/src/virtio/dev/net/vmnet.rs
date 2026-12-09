@@ -215,11 +215,10 @@ impl Drop for Net {
             return;
         }
         match receiver.recv_timeout(Duration::from_secs(1)) {
-            Ok(ret) => {
-                if let Err(e) = check_ret(ret) {
-                    log::error!("{}: failed to stop interface: {e:?}", self.name);
-                }
+            Ok(ret) if let Err(e) = check_ret(ret) => {
+                log::error!("{}: failed to stop interface: {e:?}", self.name);
             }
+            Ok(_) => {}
             Err(e) => log::error!(
                 "{}: failed to receive stop interface response: {e:?}",
                 self.name
