@@ -667,6 +667,33 @@ impl VcpuLapic {
         }
     }
 
+    /// Returns the host TSC deadline for the active APIC timer, or `0` if none is armed.
+    #[inline]
+    pub fn next_timer_host_tsc(&self) -> u64 {
+        let lvt = self.lvt_timer.load(Ordering::Acquire);
+        if (lvt & LVT_MASKED) != 0 {
+            return 0;
+        }
+        match lvt & LVT_TIMER_MODE_MASK {
+            LVT_TIMER_MODE_TSC_DEADLINE => {
+                let dl = self.tsc_deadline.load(Ordering::Acquire);
+                if dl == 0 {
+                    return 0;
+                }
+                let guest_now = self.guest_tsc_now();
+                if guest_now >= dl {
+                    1
+                } else {
+                    rdtsc_now().saturating_add(dl - guest_now).max(1)
+                }
+            }
+            LVT_TIMER_MODE_ONESHOT | LVT_TIMER_MODE_PERIODIC => {
+                self.count_deadline_tsc.load(Ordering::Acquire)
+            }
+            _ => 0,
+        }
+    }
+
     fn highest_bit(words: &[AtomicU64; 4]) -> Option<u8> {
         for w in (0..4).rev() {
             let v = words[w].load(Ordering::Acquire);
@@ -893,6 +920,9 @@ impl VcpuLapic {
 
     #[inline]
     pub fn sync_pv_eoi_from_guest(&self, _stage2: &Stage2Mmu) {
+        if self.pv_eoi_pending_hpa.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let hpa = self.pv_eoi_pending_hpa.swap(0, Ordering::AcqRel);
         if hpa == 0 {
             return;

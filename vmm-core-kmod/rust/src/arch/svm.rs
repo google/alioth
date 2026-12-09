@@ -9,14 +9,14 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
-    SegRegAbi, VcpuCommPage, VmEntryAbi, VmExitAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14,
-    GPR_R15, GPR_R8, GPR_R9, GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI,
-    GPR_RSP, SEG_BASE_DS, SEG_BASE_ES, SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SYNC_GPRS,
-    SYNC_PC_PSTATE, SYNC_SYSREGS,
+    SegRegAbi, VcpuCommPage, VmEntryAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14, GPR_R15,
+    GPR_R8, GPR_R9, GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI, GPR_RSP,
+    SEG_BASE_DS, SEG_BASE_ES, SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SYNC_GPRS, SYNC_PC_PSTATE,
+    SYNC_SYSREGS,
 };
 use vmm_core::host::{
     DtReg, DtRegVal, HvArchFeature, HvError, HvResult, Reg, RegEntry, RegId, RegVal, SReg, SegReg,
-    SegRegVal, VmEntry, VmExit,
+    SegRegVal, VmEntry,
 };
 use vmm_core::hw::reg::SegAccess;
 
@@ -898,7 +898,7 @@ impl SvmVcpu {
         comm.dirty_regs = 0;
     }
 
-    fn flush_from_comm(&mut self, comm: &mut VcpuCommPage) {
+    pub fn flush_from_comm(&mut self, comm: &mut VcpuCommPage) {
         self.flush_comm_regs(comm);
         let entry = comm.entry.to_entry();
         comm.entry = VmEntryAbi::default();
@@ -938,13 +938,14 @@ impl SvmVcpu {
         }
     }
 
-    pub fn enter_guest(
-        &mut self,
-        lapic: &VcpuLapic,
-        stage2: &Stage2Mmu,
-        comm: &mut VcpuCommPage,
-    ) -> HvResult<FastExit> {
-        self.flush_from_comm(comm);
+    pub fn mmio_insn_hint(&self) -> (u8, [u8; 16]) {
+        let vmcb = self.vmcb();
+        let mut insn = [0u8; 16];
+        insn[..15].copy_from_slice(&vmcb.control.insn_bytes);
+        (vmcb.control.insn_len, insn)
+    }
+
+    pub fn enter_guest(&mut self, lapic: &VcpuLapic, stage2: &Stage2Mmu) -> HvResult<FastExit> {
         lapic.set_tsc_offset(self.guest_tsc_offset);
         lapic.clear_kick_flag();
 
@@ -1106,8 +1107,6 @@ impl SvmVcpu {
                     };
                     Some((self.gprs[GPR_RAX] & mask) as u32)
                 };
-                self.sync_to_comm(comm);
-                comm.exit = VmExitAbi::from_exit(VmExit::Io { port, write, size });
                 Ok(FastExit::Pio {
                     port,
                     write,
@@ -1233,22 +1232,11 @@ impl SvmVcpu {
             VMEXIT_NPF => {
                 let is_write = (info1 & 0x2) != 0;
                 let gpa = info2;
-                let (insn_len, insn_bytes) = {
-                    let vmcb = self.vmcb();
-                    (vmcb.control.insn_len, vmcb.control.insn_bytes)
-                };
-                let mut insn = [0u8; 16];
-                insn[..15].copy_from_slice(&insn_bytes);
-                self.sync_to_comm(comm);
-                comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {
+                Ok(FastExit::MmioFault {
                     gpa,
                     gva: None,
                     is_write,
-                    insn_len,
-                    insn,
-                    syndrome: 0,
-                });
-                Ok(FastExit::MmioFault { gpa, is_write })
+                })
             }
             VMEXIT_SHUTDOWN => {
                 let vmcb = self.vmcb();

@@ -22,15 +22,19 @@ pub enum FastExit {
     Hlt,
     /// Guest executed `CPUID` (already answered in-place from per-vCPU `cpuids`).
     Cpuid,
-    /// Guest executed scalar `IN` or `OUT` (`comm` already populated with `VmExit::Io`).
+    /// Guest executed scalar `IN` or `OUT`.
     Pio {
         port: u16,
         write: Option<u32>,
         size: u8,
         insn_len: u8,
     },
-    /// Guest triggered a Stage-2 Nested Page Fault (`comm` populated with `VmExit::MmioFault`).
-    MmioFault { gpa: u64, is_write: bool },
+    /// Guest triggered a Stage-2 EPT/NPT fault.
+    MmioFault {
+        gpa: u64,
+        gva: Option<u64>,
+        is_write: bool,
+    },
     /// Guest executed `RDMSR` on a non-EFER/PAT MSR (`RIP` not yet advanced).
     MsrRead { msr: u32, insn_len: u8 },
     /// Guest executed `WRMSR` on a non-EFER/PAT MSR (`RIP` not yet advanced).
@@ -180,10 +184,24 @@ impl ArchVcpu {
         }
     }
 
+    pub fn mmio_insn_hint(&self) -> (u8, [u8; 16]) {
+        match self {
+            Self::Svm(v) => v.mmio_insn_hint(),
+            Self::Vmx(_) => (0, [0u8; 16]),
+        }
+    }
+
     pub fn sync_to_comm(&mut self, comm: &mut VcpuCommPage) {
         match self {
             Self::Svm(v) => v.sync_to_comm(comm),
             Self::Vmx(v) => v.sync_to_comm(comm),
+        }
+    }
+
+    pub fn sync_pio_to_comm(&mut self, comm: &mut VcpuCommPage) {
+        match self {
+            Self::Svm(v) => v.sync_to_comm(comm),
+            Self::Vmx(v) => v.sync_pio_to_comm(comm),
         }
     }
 
@@ -194,15 +212,17 @@ impl ArchVcpu {
         }
     }
 
-    pub fn enter_guest(
-        &mut self,
-        lapic: &VcpuLapic,
-        stage2: &Stage2Mmu,
-        comm: &mut VcpuCommPage,
-    ) -> HvResult<FastExit> {
+    pub fn flush_from_comm(&mut self, comm: &mut VcpuCommPage) {
         match self {
-            Self::Svm(v) => v.enter_guest(lapic, stage2, comm),
-            Self::Vmx(v) => v.enter_guest(lapic, stage2, comm),
+            Self::Svm(v) => v.flush_from_comm(comm),
+            Self::Vmx(v) => v.flush_from_comm(comm),
+        }
+    }
+
+    pub fn enter_guest(&mut self, lapic: &VcpuLapic, stage2: &Stage2Mmu) -> HvResult<FastExit> {
+        match self {
+            Self::Svm(v) => v.enter_guest(lapic, stage2),
+            Self::Vmx(v) => v.enter_guest(lapic, stage2),
         }
     }
 }

@@ -8,14 +8,14 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
-    SegRegAbi, VcpuCommPage, VmEntryAbi, VmExitAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14,
-    GPR_R15, GPR_R8, GPR_R9, GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI,
-    GPR_RSP, SEG_BASE_DS, SEG_BASE_ES, SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SYNC_GPRS,
-    SYNC_PC_PSTATE, SYNC_SYSREGS,
+    SegRegAbi, VcpuCommPage, VmEntryAbi, GPR_R10, GPR_R11, GPR_R12, GPR_R13, GPR_R14, GPR_R15,
+    GPR_R8, GPR_R9, GPR_RAX, GPR_RBP, GPR_RBX, GPR_RCX, GPR_RDI, GPR_RDX, GPR_RSI, GPR_RSP,
+    SEG_BASE_DS, SEG_BASE_ES, SEG_BASE_FS, SEG_BASE_GS, SEG_BASE_SS, SYNC_GPRS, SYNC_PC_PSTATE,
+    SYNC_SYSREGS,
 };
 use vmm_core::host::{
     DtReg, DtRegVal, HvArchFeature, HvError, HvResult, Reg, RegEntry, RegId, RegVal, SReg, SegReg,
-    SegRegVal, VmEntry, VmExit,
+    SegRegVal, VmEntry,
 };
 use vmm_core::hw::reg::SegAccess;
 
@@ -26,10 +26,12 @@ use crate::kapi::{
     airlock_kapi_vmx_prepare_cpu, airlock_kapi_vmx_run_slice, airlock_kapi_vmx_sync_guest_state,
     rdtsc_now, try_box, AirlockGuestFpuCtx, AirlockVmxSeg, AirlockVmxState, ContigPages,
     VmxVmcsSlot, AIRLOCK_VMX_DIRTY_ALL, AIRLOCK_VMX_DIRTY_APICV_MODE, AIRLOCK_VMX_DIRTY_CRS,
-    AIRLOCK_VMX_DIRTY_DT, AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_MSRS,
-    AIRLOCK_VMX_DIRTY_RIP_RFLAGS, AIRLOCK_VMX_DIRTY_RSP, AIRLOCK_VMX_DIRTY_SEGS,
-    AIRLOCK_VMX_DIRTY_TSC_OFFSET, AIRLOCK_VMX_STALE_DT, AIRLOCK_VMX_STALE_SEGS,
-    AIRLOCK_VMX_STALE_SYSENTER,
+    AIRLOCK_VMX_DIRTY_DT, AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_INTR_STATE,
+    AIRLOCK_VMX_DIRTY_MSRS, AIRLOCK_VMX_DIRTY_RFLAGS, AIRLOCK_VMX_DIRTY_RIP, AIRLOCK_VMX_DIRTY_RSP,
+    AIRLOCK_VMX_DIRTY_SEGS, AIRLOCK_VMX_DIRTY_TSC_OFFSET, AIRLOCK_VMX_STALE_ALL,
+    AIRLOCK_VMX_STALE_CRS, AIRLOCK_VMX_STALE_CS_AR, AIRLOCK_VMX_STALE_DT,
+    AIRLOCK_VMX_STALE_INTR_STATE, AIRLOCK_VMX_STALE_RFLAGS, AIRLOCK_VMX_STALE_RIP,
+    AIRLOCK_VMX_STALE_RSP, AIRLOCK_VMX_STALE_SEGS, AIRLOCK_VMX_STALE_SYSENTER,
 };
 use crate::kerr;
 use crate::lapic::{APIC_BASE_EN, APIC_BASE_EXTD, VcpuLapic};
@@ -352,6 +354,20 @@ impl VmxSharedTables {
         ] {
             clear_vmx_msr_intercept(bm_slice, msr);
         }
+        for msr in [
+            MSR_IA32_TSC,
+            MSR_PAT,
+            MSR_IA32_EFER,
+            MSR_STAR,
+            MSR_LSTAR,
+            MSR_CSTAR,
+            MSR_SFMASK,
+        ] {
+            clear_vmx_msr_read_intercept(bm_slice, msr);
+        }
+        if (ctls.proc2_ctls & SECONDARY_EXEC_RDTSCP) != 0 {
+            clear_vmx_msr_read_intercept(bm_slice, MSR_TSC_AUX);
+        }
 
         let (msr_bitmap_x2apic, msr_bitmap_x2apic_phys) = if ctls.apicv_supported {
             let x2_bm = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
@@ -642,8 +658,10 @@ impl VmxVcpu {
 
     #[inline]
     fn sync_lma(&mut self) {
-        // Sync stale SEGS/SYSENTER before potentially setting DIRTY_SEGS | DIRTY_MSRS.
-        self.sync_guest_state(AIRLOCK_VMX_STALE_SEGS | AIRLOCK_VMX_STALE_SYSENTER);
+        // Sync stale CRS/SEGS/SYSENTER before reading `cr0` or setting DIRTY_CRS/SEGS/MSRS.
+        self.sync_guest_state(
+            AIRLOCK_VMX_STALE_CRS | AIRLOCK_VMX_STALE_SEGS | AIRLOCK_VMX_STALE_SYSENTER,
+        );
         if (self.state.cr0 & CR0_PG) != 0 && (self.state.efer & EFER_LME) != 0 {
             self.state.efer |= EFER_LMA;
             if (self.state.tr.ar & 0xf) != 0xb || (self.state.tr.ar & 0x1_0000) != 0 {
@@ -663,7 +681,8 @@ impl VmxVcpu {
     }
 
     #[inline]
-    fn cpl(&self) -> u8 {
+    fn cpl(&mut self) -> u8 {
+        self.sync_guest_state(AIRLOCK_VMX_STALE_CS_AR);
         ((self.state.cs.ar >> 5) & 0x3) as u8
     }
 
@@ -701,10 +720,14 @@ impl VmxVcpu {
     }
 
     pub fn advance_rip(&mut self, bytes: u8) {
+        self.sync_guest_state(AIRLOCK_VMX_STALE_RIP | AIRLOCK_VMX_STALE_INTR_STATE);
         self.state.rip = self.state.rip.wrapping_add(bytes as u64);
         // Clear STI / MOV-SS interruptibility shadow after completing an instruction.
-        self.state.interruptibility_state &= !0x3;
-        self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP_RFLAGS;
+        if (self.state.interruptibility_state & 0x3) != 0 {
+            self.state.interruptibility_state &= !0x3;
+            self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_INTR_STATE;
+        }
+        self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP;
     }
 
     pub fn complete_pio(&mut self, is_in: bool, size: u8, data: u32, insn_len: u8) {
@@ -765,24 +788,16 @@ impl VmxVcpu {
     }
 
     pub fn get_regs(&mut self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
-        let mut need_mask = 0u32;
         let mut flush_hoist = false;
         for entry in regs.iter() {
-            match entry.to_id()? {
-                RegId::SegReg(_) => need_mask |= AIRLOCK_VMX_STALE_SEGS,
-                RegId::DtReg(_) => need_mask |= AIRLOCK_VMX_STALE_DT,
-                RegId::SysReg(MSR_FS_BASE | MSR_GS_BASE) => need_mask |= AIRLOCK_VMX_STALE_SEGS,
-                RegId::SysReg(MSR_KERNEL_GS_BASE) => flush_hoist = true,
-                RegId::SysReg(MSR_SYSENTER_CS | MSR_SYSENTER_ESP | MSR_SYSENTER_EIP) => {
-                    need_mask |= AIRLOCK_VMX_STALE_SYSENTER;
-                }
-                _ => {}
+            if matches!(entry.to_id()?, RegId::SysReg(MSR_KERNEL_GS_BASE)) {
+                flush_hoist = true;
             }
         }
         if flush_hoist {
             unsafe { airlock_kapi_vmx_hoist_flush() };
         }
-        self.sync_guest_state(need_mask);
+        self.sync_guest_state(AIRLOCK_VMX_STALE_ALL);
 
         let st = &self.state;
         for entry in regs.iter_mut() {
@@ -852,11 +867,11 @@ impl VmxVcpu {
             match (id, val) {
                 (RegId::Gpr(Reg::Rip), RegVal::Scalar(v)) => {
                     self.state.rip = v;
-                    self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP_RFLAGS;
+                    self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP;
                 }
                 (RegId::Gpr(Reg::Rflags), RegVal::Scalar(v)) => {
                     self.state.rflags = v | 0x2;
-                    self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP_RFLAGS;
+                    self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RFLAGS;
                 }
                 (RegId::Gpr(r), RegVal::Scalar(v)) => {
                     let idx = Self::gpr_idx(r).unwrap();
@@ -866,15 +881,18 @@ impl VmxVcpu {
                     }
                 }
                 (RegId::SReg(SReg::Cr0), RegVal::Scalar(v)) => {
+                    self.sync_guest_state(AIRLOCK_VMX_STALE_CRS);
                     self.state.cr0 = v;
                     self.sync_lma();
                 }
                 (RegId::SReg(SReg::Cr2), RegVal::Scalar(v)) => self.state.cr2 = v,
                 (RegId::SReg(SReg::Cr3), RegVal::Scalar(v)) => {
+                    self.sync_guest_state(AIRLOCK_VMX_STALE_CRS);
                     self.state.cr3 = v;
                     self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_CRS;
                 }
                 (RegId::SReg(SReg::Cr4), RegVal::Scalar(v)) => {
+                    self.sync_guest_state(AIRLOCK_VMX_STALE_CRS);
                     self.state.cr4 = v;
                     self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_CRS;
                 }
@@ -1022,7 +1040,7 @@ impl VmxVcpu {
     }
 
     pub fn sync_to_comm(&mut self, comm: &mut VcpuCommPage) {
-        self.sync_guest_state(AIRLOCK_VMX_STALE_SEGS);
+        self.sync_guest_state(AIRLOCK_VMX_STALE_ALL);
         self.write_comm_core(comm);
         let st = &self.state;
         let x86 = comm.x86_mut();
@@ -1035,7 +1053,13 @@ impl VmxVcpu {
     }
 
     #[inline]
-    fn sync_pio_to_comm(&self, comm: &mut VcpuCommPage) {
+    pub fn sync_pio_to_comm(&mut self, comm: &mut VcpuCommPage) {
+        self.sync_guest_state(
+            AIRLOCK_VMX_STALE_RIP
+                | AIRLOCK_VMX_STALE_RFLAGS
+                | AIRLOCK_VMX_STALE_RSP
+                | AIRLOCK_VMX_STALE_CRS,
+        );
         self.write_comm_core(comm);
     }
 
@@ -1050,10 +1074,14 @@ impl VmxVcpu {
             self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RSP;
         }
         if (dirty & SYNC_PC_PSTATE) != 0 {
+            self.sync_guest_state(AIRLOCK_VMX_STALE_INTR_STATE);
             self.state.rip = x86.rip;
             self.state.rflags = x86.rflags | 0x2;
-            self.state.interruptibility_state &= !0x3;
-            self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP_RFLAGS;
+            self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_RIP | AIRLOCK_VMX_DIRTY_RFLAGS;
+            if (self.state.interruptibility_state & 0x3) != 0 {
+                self.state.interruptibility_state &= !0x3;
+                self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_INTR_STATE;
+            }
         }
         if (dirty & SYNC_SYSREGS) != 0 {
             self.sync_guest_state(AIRLOCK_VMX_STALE_SEGS);
@@ -1069,7 +1097,7 @@ impl VmxVcpu {
         comm.dirty_regs = 0;
     }
 
-    fn flush_from_comm(&mut self, comm: &mut VcpuCommPage) {
+    pub fn flush_from_comm(&mut self, comm: &mut VcpuCommPage) {
         self.flush_comm_regs(comm);
         let entry = comm.entry.to_entry();
         comm.entry = VmEntryAbi::default();
@@ -1090,7 +1118,10 @@ impl VmxVcpu {
         }
     }
 
-    fn lookup_cpuid(&self, func: u32, index: u32) -> (u32, u32, u32, u32) {
+    fn lookup_cpuid(&mut self, func: u32, index: u32) -> (u32, u32, u32, u32) {
+        if func == 1 || func == 0xd {
+            self.sync_guest_state(AIRLOCK_VMX_STALE_CRS);
+        }
         super::lookup_cpuid(&self.cpuids, self.state.cr4, self.guest_xcr0, func, index)
     }
 
@@ -1098,6 +1129,12 @@ impl VmxVcpu {
         let cr_num = (qual & 0xf) as u8;
         let access_type = ((qual >> 4) & 0x3) as u8;
         let reg = ((qual >> 8) & 0xf) as usize;
+        let sync_mask = if reg == GPR_RSP {
+            AIRLOCK_VMX_STALE_CRS | AIRLOCK_VMX_STALE_RSP
+        } else {
+            AIRLOCK_VMX_STALE_CRS
+        };
+        self.sync_guest_state(sync_mask);
 
         match access_type {
             0 => {
@@ -1167,13 +1204,7 @@ impl VmxVcpu {
         }
     }
 
-    pub fn enter_guest(
-        &mut self,
-        lapic: &VcpuLapic,
-        stage2: &Stage2Mmu,
-        comm: &mut VcpuCommPage,
-    ) -> HvResult<FastExit> {
-        self.flush_from_comm(comm);
+    pub fn enter_guest(&mut self, lapic: &VcpuLapic, stage2: &Stage2Mmu) -> HvResult<FastExit> {
         lapic.set_tsc_offset(self.state.tsc_offset);
         lapic.clear_kick_flag();
 
@@ -1220,6 +1251,7 @@ impl VmxVcpu {
             self.state.guest_intr_status = ((svi as u16) << 8) | (rvi as u16);
             self.state.irq_window_exit = 0;
         } else if (self.state.entry_intr_info & INTR_INFO_VALID) == 0 {
+            self.sync_guest_state(AIRLOCK_VMX_STALE_RFLAGS | AIRLOCK_VMX_STALE_INTR_STATE);
             let in_shadow = (self.state.interruptibility_state & 0x3) != 0;
             let guest_if = (self.state.rflags & (1 << 9)) != 0 && !in_shadow;
             let (inject_vec, need_window) = lapic.pop_injectable_interrupt(guest_if);
@@ -1243,6 +1275,7 @@ impl VmxVcpu {
                 lapic.on_cpu_mut_ptr(),
                 &mut self.vmcs_initialized,
                 self.vmcs_slot.as_ptr(),
+                lapic.next_timer_host_tsc(),
             )
         };
         lapic.sync_pv_eoi_from_guest(stage2);
@@ -1339,8 +1372,6 @@ impl VmxVcpu {
                     };
                     Some((self.state.gprs[GPR_RAX] & mask) as u32)
                 };
-                self.sync_pio_to_comm(comm);
-                comm.exit = VmExitAbi::from_exit(VmExit::Io { port, write, size });
                 Ok(FastExit::Pio {
                     port,
                     write,
@@ -1420,6 +1451,7 @@ impl VmxVcpu {
                         Ok(FastExit::EmulateHandled)
                     }
                     MSR_LSTAR => {
+                        self.sync_guest_state(AIRLOCK_VMX_STALE_CRS);
                         if !Self::is_canonical_addr(self.state.cr4, val) {
                             self.inject_gp0();
                         } else {
@@ -1429,6 +1461,7 @@ impl VmxVcpu {
                         Ok(FastExit::EmulateHandled)
                     }
                     MSR_CSTAR => {
+                        self.sync_guest_state(AIRLOCK_VMX_STALE_CRS);
                         if !Self::is_canonical_addr(self.state.cr4, val) {
                             self.inject_gp0();
                         } else {
@@ -1463,11 +1496,13 @@ impl VmxVcpu {
                 }
             }
             EXIT_REASON_XSETBV => {
+                self.sync_guest_state(AIRLOCK_VMX_STALE_CRS | AIRLOCK_VMX_STALE_CS_AR);
                 let index = self.state.gprs[GPR_RCX] as u32;
                 let val = ((self.state.gprs[GPR_RDX] & 0xffff_ffff) << 32)
                     | (self.state.gprs[GPR_RAX] & 0xffff_ffff);
+                let cpl = self.cpl();
                 let valid = super::validate_xsetbv(
-                    self.cpl(),
+                    cpl,
                     self.state.cr4,
                     index,
                     val,
@@ -1512,18 +1547,14 @@ impl VmxVcpu {
                 let is_write = (qual & (1 << 1)) != 0;
                 let gpa = self.state.guest_phys_addr;
                 let gva = ((qual & (1 << 7)) != 0).then_some(self.state.guest_linear_addr);
-                self.sync_to_comm(comm);
-                comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {
+                Ok(FastExit::MmioFault {
                     gpa,
                     gva,
                     is_write,
-                    insn_len: 0,
-                    insn: [0u8; 16],
-                    syndrome: 0,
-                });
-                Ok(FastExit::MmioFault { gpa, is_write })
+                })
             }
             EXIT_REASON_TRIPLE_FAULT => {
+                self.sync_guest_state(AIRLOCK_VMX_STALE_ALL);
                 kerr!(
                     "VMX TRIPLE_FAULT: rip={:#x} rsp={:#x} cr0={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x}",
                     self.state.rip,
@@ -1537,6 +1568,7 @@ impl VmxVcpu {
                 Ok(FastExit::Shutdown)
             }
             other => {
+                self.sync_guest_state(AIRLOCK_VMX_STALE_ALL);
                 kerr!(
                     "Unhandled VMX exit {other:#x} qual={qual:#x} rip={:#x}",
                     self.state.rip

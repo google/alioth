@@ -346,6 +346,7 @@ impl VcpuRunner {
         let mut sched_hint = AirlockVcpuSchedHint::default();
         let mut halt_poll_ns = 0u64;
         let mut halt_start_ns: Option<u64> = None;
+        let mut comm_dirty = true;
 
         loop {
             if self.hv.shutting_down.load(Ordering::Acquire)
@@ -438,7 +439,27 @@ impl VcpuRunner {
 
             let fast_exit = {
                 let mut arch = self.slot.arch.lock();
-                arch.enter_guest(&self.slot.lapic, &self.hv.stage2, comm)
+                if comm_dirty {
+                    arch.flush_from_comm(comm);
+                    comm_dirty = false;
+                }
+                let mut iter = 0u32;
+                loop {
+                    let res = arch.enter_guest(&self.slot.lapic, &self.hv.stage2);
+                    match res {
+                        Ok(FastExit::Cpuid | FastExit::EmulateHandled | FastExit::HostIntr)
+                            if iter + 1 < 64
+                                && !self.hv.shutting_down.load(Ordering::Acquire)
+                                && unsafe { !airlock_kapi_kthread_should_stop() }
+                                && unsafe { !airlock_kapi_need_resched() }
+                                && self.slot.lapic.mp_state() == MpState::Runnable
+                                && !self.slot.lapic.needs_pv_eoi_refresh(&self.hv.stage2) =>
+                        {
+                            iter += 1;
+                        }
+                        other => break other,
+                    }
+                }
             };
 
             let fast_exit = match fast_exit {
@@ -540,6 +561,7 @@ impl VcpuRunner {
                             }
                             _ => arch.complete_rdmsr(0, insn_len),
                         }
+                        comm_dirty = true;
                     }
                 }
                 FastExit::MsrWrite { msr, val, insn_len } => {
@@ -587,6 +609,7 @@ impl VcpuRunner {
                                 }
                                 _ => arch.advance_rip(insn_len),
                             }
+                            comm_dirty = true;
                         }
                     }
                 }
@@ -599,7 +622,6 @@ impl VcpuRunner {
                     let matched_doorbell =
                         write.and_then(|val| self.hv.doorbells.match_pio(port, size, val as u64));
                     if let Some((dev_id, queue_idx)) = matched_doorbell {
-                        comm.exit = VmExitAbi::default();
                         self.slot.arch.lock().advance_rip(insn_len);
                         let notify = CoreToIoEntry {
                             msg_type: CORE_MSG_VIRTIO_NOTIFY,
@@ -615,6 +637,11 @@ impl VcpuRunner {
                         }
                     } else {
                         fpu.put();
+                        {
+                            let mut arch = self.slot.arch.lock();
+                            arch.sync_pio_to_comm(comm);
+                            comm.exit = VmExitAbi::from_exit(VmExit::Io { port, write, size });
+                        }
                         if !self.call_wasm_exit(comm_offset) {
                             return;
                         }
@@ -633,14 +660,17 @@ impl VcpuRunner {
                                 arch.complete_pio(write.is_none(), size, 0, insn_len);
                             }
                         }
+                        comm_dirty = true;
                     }
                 }
-                FastExit::MmioFault { gpa, is_write } => {
+                FastExit::MmioFault {
+                    gpa,
+                    gva,
+                    is_write,
+                } => {
                     fpu.put();
                     match self.hv.stage2.handle_page_fault(gpa, is_write) {
-                        Ok(true) => {
-                            comm.exit = VmExitAbi::default();
-                        }
+                        Ok(true) => {}
                         Err(err) => {
                             kerr!(
                                 "vcpu {} Stage-2 demand fault failed at gpa={gpa:#x}: {err:?}",
@@ -650,6 +680,19 @@ impl VcpuRunner {
                             return;
                         }
                         Ok(false) => {
+                            {
+                                let mut arch = self.slot.arch.lock();
+                                arch.sync_to_comm(comm);
+                                let (insn_len, insn) = arch.mmio_insn_hint();
+                                comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {
+                                    gpa,
+                                    gva,
+                                    is_write,
+                                    insn_len,
+                                    insn,
+                                    syndrome: 0,
+                                });
+                            }
                             if self.slot.lapic.in_xapic_mmio_range(gpa) {
                                 match self
                                     .slot
@@ -671,6 +714,7 @@ impl VcpuRunner {
                             } else if !self.call_wasm_exit(comm_offset) {
                                 return;
                             }
+                            comm_dirty = true;
                         }
                     }
                 }

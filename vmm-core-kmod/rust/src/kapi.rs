@@ -21,21 +21,31 @@ pub const AIRLOCK_CAP_VMX: u32 = 1 << 3;
 pub const AIRLOCK_CAP_EPT: u32 = 1 << 4;
 
 pub const AIRLOCK_VMX_DIRTY_INIT: u32 = 1 << 0;
-pub const AIRLOCK_VMX_DIRTY_RIP_RFLAGS: u32 = 1 << 1;
-pub const AIRLOCK_VMX_DIRTY_RSP: u32 = 1 << 2;
-pub const AIRLOCK_VMX_DIRTY_CRS: u32 = 1 << 3;
-pub const AIRLOCK_VMX_DIRTY_SEGS: u32 = 1 << 4;
-pub const AIRLOCK_VMX_DIRTY_DT: u32 = 1 << 5;
-pub const AIRLOCK_VMX_DIRTY_MSRS: u32 = 1 << 6;
-pub const AIRLOCK_VMX_DIRTY_TSC_OFFSET: u32 = 1 << 7;
-pub const AIRLOCK_VMX_DIRTY_EPTP: u32 = 1 << 8;
-pub const AIRLOCK_VMX_DIRTY_APICV_MODE: u32 = 1 << 9;
-pub const AIRLOCK_VMX_DIRTY_ALL: u32 = 0x03ff;
+pub const AIRLOCK_VMX_DIRTY_RIP: u32 = 1 << 1;
+pub const AIRLOCK_VMX_DIRTY_RFLAGS: u32 = 1 << 2;
+pub const AIRLOCK_VMX_DIRTY_RSP: u32 = 1 << 3;
+pub const AIRLOCK_VMX_DIRTY_CRS: u32 = 1 << 4;
+pub const AIRLOCK_VMX_DIRTY_DR7: u32 = 1 << 5;
+pub const AIRLOCK_VMX_DIRTY_SEGS: u32 = 1 << 6;
+pub const AIRLOCK_VMX_DIRTY_DT: u32 = 1 << 7;
+pub const AIRLOCK_VMX_DIRTY_MSRS: u32 = 1 << 8;
+pub const AIRLOCK_VMX_DIRTY_TSC_OFFSET: u32 = 1 << 9;
+pub const AIRLOCK_VMX_DIRTY_EPTP: u32 = 1 << 10;
+pub const AIRLOCK_VMX_DIRTY_APICV_MODE: u32 = 1 << 11;
+pub const AIRLOCK_VMX_DIRTY_INTR_STATE: u32 = 1 << 12;
+pub const AIRLOCK_VMX_DIRTY_ALL: u32 = 0x1fff;
 
 pub const AIRLOCK_VMX_STALE_SEGS: u32 = 1 << 0;
 pub const AIRLOCK_VMX_STALE_DT: u32 = 1 << 1;
 pub const AIRLOCK_VMX_STALE_SYSENTER: u32 = 1 << 2;
-pub const AIRLOCK_VMX_STALE_ALL: u32 = 0x07;
+pub const AIRLOCK_VMX_STALE_CRS: u32 = 1 << 3;
+pub const AIRLOCK_VMX_STALE_CS_AR: u32 = 1 << 4;
+pub const AIRLOCK_VMX_STALE_RSP: u32 = 1 << 5;
+pub const AIRLOCK_VMX_STALE_RFLAGS: u32 = 1 << 6;
+pub const AIRLOCK_VMX_STALE_RIP: u32 = 1 << 7;
+pub const AIRLOCK_VMX_STALE_INTR_STATE: u32 = 1 << 8;
+pub const AIRLOCK_VMX_STALE_DR7: u32 = 1 << 9;
+pub const AIRLOCK_VMX_STALE_ALL: u32 = 0x03ff;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -386,6 +396,7 @@ unsafe extern "C" {
         on_cpu_slot: *mut u32,
         vmcs_initialized: *mut u8,
         vmcs_slot: *mut AirlockVmxVmcsSlot,
+        timer_host_tsc_deadline: u64,
     ) -> i32;
 
     pub fn airlock_kapi_copy_from_user(dst: *mut c_void, uaddr: u64, len: usize) -> i32;

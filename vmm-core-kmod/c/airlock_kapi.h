@@ -136,21 +136,31 @@ struct airlock_vmx_seg {
 };
 
 #define AIRLOCK_VMX_DIRTY_INIT        (1U << 0)
-#define AIRLOCK_VMX_DIRTY_RIP_RFLAGS  (1U << 1)
-#define AIRLOCK_VMX_DIRTY_RSP         (1U << 2)
-#define AIRLOCK_VMX_DIRTY_CRS         (1U << 3)
-#define AIRLOCK_VMX_DIRTY_SEGS        (1U << 4)
-#define AIRLOCK_VMX_DIRTY_DT          (1U << 5)
-#define AIRLOCK_VMX_DIRTY_MSRS        (1U << 6)
-#define AIRLOCK_VMX_DIRTY_TSC_OFFSET  (1U << 7)
-#define AIRLOCK_VMX_DIRTY_EPTP        (1U << 8)
-#define AIRLOCK_VMX_DIRTY_APICV_MODE  (1U << 9)
-#define AIRLOCK_VMX_DIRTY_ALL         0x03ffU
+#define AIRLOCK_VMX_DIRTY_RIP         (1U << 1)
+#define AIRLOCK_VMX_DIRTY_RFLAGS      (1U << 2)
+#define AIRLOCK_VMX_DIRTY_RSP         (1U << 3)
+#define AIRLOCK_VMX_DIRTY_CRS         (1U << 4)
+#define AIRLOCK_VMX_DIRTY_DR7         (1U << 5)
+#define AIRLOCK_VMX_DIRTY_SEGS        (1U << 6)
+#define AIRLOCK_VMX_DIRTY_DT          (1U << 7)
+#define AIRLOCK_VMX_DIRTY_MSRS        (1U << 8)
+#define AIRLOCK_VMX_DIRTY_TSC_OFFSET  (1U << 9)
+#define AIRLOCK_VMX_DIRTY_EPTP        (1U << 10)
+#define AIRLOCK_VMX_DIRTY_APICV_MODE  (1U << 11)
+#define AIRLOCK_VMX_DIRTY_INTR_STATE  (1U << 12)
+#define AIRLOCK_VMX_DIRTY_ALL         0x1fffU
 
 #define AIRLOCK_VMX_STALE_SEGS        (1U << 0)
 #define AIRLOCK_VMX_STALE_DT          (1U << 1)
 #define AIRLOCK_VMX_STALE_SYSENTER    (1U << 2)
-#define AIRLOCK_VMX_STALE_ALL         0x07U
+#define AIRLOCK_VMX_STALE_CRS         (1U << 3)
+#define AIRLOCK_VMX_STALE_CS_AR       (1U << 4)
+#define AIRLOCK_VMX_STALE_RSP         (1U << 5)
+#define AIRLOCK_VMX_STALE_RFLAGS      (1U << 6)
+#define AIRLOCK_VMX_STALE_RIP         (1U << 7)
+#define AIRLOCK_VMX_STALE_INTR_STATE  (1U << 8)
+#define AIRLOCK_VMX_STALE_DR7         (1U << 9)
+#define AIRLOCK_VMX_STALE_ALL         0x03ffU
 
 struct airlock_vmx_state {
     u64 gprs[16];
@@ -252,7 +262,8 @@ int airlock_kapi_vmx_run_slice(struct airlock_vmx_state *state,
                                u64 vmcs_pa, void *vmcs_va,
                                const u32 *kick_flag, u32 *on_cpu_slot,
                                u8 *vmcs_initialized,
-                               struct airlock_vmx_vmcs_slot *vmcs_slot);
+                               struct airlock_vmx_vmcs_slot *vmcs_slot,
+                               u64 timer_host_tsc_deadline);
 
 /* Executable `.cwasm` W^X code backing (`vmap` + `lookup_address` PAGE_KERNEL_ROX) */
 struct airlock_exec_buf;
