@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -21,6 +21,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
+use assert_matches::assert_matches;
 use rstest::rstest;
 use tempfile::TempDir;
 use zerocopy::{FromZeros, IntoBytes};
@@ -29,8 +30,10 @@ use crate::blk::qcow2::{QCOW2_MAGIC, Qcow2Compression, Qcow2Hdr};
 use crate::blk::{self, ImageFormat};
 use crate::mem::mapped::Ram;
 use crate::utils::endian::Bu64;
-use crate::virtio::dev::DevSpec;
-use crate::virtio::dev::blk::{BlkFileSpec, Block, Request, RequestType, SECTOR_SIZE, Status};
+use crate::virtio::dev::blk::{
+    BlkFileSpec, Block, BlockFeature, Request, RequestType, SECTOR_SIZE, Status,
+};
+use crate::virtio::dev::{DevSpec, Virtio};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
 #[cfg(target_os = "linux")]
@@ -41,6 +44,7 @@ use crate::virtio::tests::{DATA_ADDR, TestWorker};
 use crate::virtio::worker::WorkerApi;
 #[cfg(target_os = "linux")]
 use crate::virtio::worker::io_uring::{BufferAction, VirtioIoUring};
+use crate::virtio::{DeviceId, Error, FEATURE_BUILT_IN};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const REQ_ADDR: u64 = DATA_ADDR;
@@ -174,6 +178,49 @@ impl BlkSession<'_> {
         self.ram.read(STATUS_ADDR, &mut status).unwrap();
         (Status::from(status[0]), used.len)
     }
+
+    fn get_id(&mut self, lens: &[u32]) -> (Status, u32, Vec<u8>) {
+        let req = Request {
+            type_: RequestType::GET_ID,
+            reserved: 0,
+            sector: 0,
+        };
+        self.ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+        self.ram.write(STATUS_ADDR, &[0xff]).unwrap();
+        let mut w_descs = Vec::new();
+        let mut addr = BUF_ADDR;
+        for &len in lens {
+            self.ram.write(addr, &vec![0u8; len as usize]).unwrap();
+            w_descs.push((addr, len));
+            addr += u64::from(len) + 64;
+        }
+        w_descs.push((STATUS_ADDR, 1));
+        let id = self
+            .guest_q
+            .add_desc(&[(REQ_ADDR, size_of::<Request>() as u32)], &w_descs);
+        self.worker.notify(0);
+        assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+        let used = self.guest_q.get_used().unwrap();
+        assert_eq!(used.id, id);
+        let mut status = [0u8; 1];
+        self.ram.read(STATUS_ADDR, &mut status).unwrap();
+        let mut out = Vec::new();
+        for &(w_addr, len) in &w_descs[..lens.len()] {
+            let mut chunk = vec![0u8; len as usize];
+            self.ram.read(w_addr, &mut chunk).unwrap();
+            out.extend_from_slice(&chunk);
+        }
+        (Status::from(status[0]), used.len, out)
+    }
+
+    fn send_raw(&mut self, readable: &[(u64, u32)], writable: &[(u64, u32)]) -> u32 {
+        let id = self.guest_q.add_desc(readable, writable);
+        self.worker.notify(0);
+        assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+        let used = self.guest_q.get_used().unwrap();
+        assert_eq!(used.id, id);
+        used.len
+    }
 }
 
 #[rstest]
@@ -305,6 +352,11 @@ fn read_exact_zero_tail_cases() {
     let mut buf = [0u8; SECTOR_SIZE];
     let err = blk::read_exact_zero_tail(&file, &mut buf, u64::MAX, 1).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // Non-Interrupted OS error (reading from a write-only fd -> EBADF).
+    let wo_file = OpenOptions::new().write(true).open(&path).unwrap();
+    let err = blk::read_exact_zero_tail(&wo_file, &mut buf, 0, 0).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EBADF));
 }
 
 #[rstest]
@@ -479,7 +531,6 @@ fn io_uring_request_changed_in_flight(
     ram.read(STATUS_ADDR, &mut status).unwrap();
     assert_eq!(Status::from(status[0]), expected);
 }
-
 fn create_empty_qcow2(path: &Path, cluster_bits: u32, virtual_size: u64) {
     let cluster_size = 1u64 << cluster_bits;
     let l2_entries = cluster_size / 8;
@@ -870,4 +921,233 @@ fn worker_qcow2_qemu_img_end_to_end(#[case] api: WorkerApi) {
         "qemu-img compare failed: {}",
         String::from_utf8_lossy(&cmp.stdout)
     );
+}
+
+#[test]
+fn test_blk_metadata_and_lock_contention() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("disk.img");
+    File::create(&path)
+        .unwrap()
+        .write_all(&[0u8; SECTOR_SIZE * 2])
+        .unwrap();
+
+    // Nonexistent path fails with AccessFile.
+    assert_matches!(
+        Block::new(
+            BlkFileSpec {
+                path: Box::from(dir.path().join("missing.img").as_path()),
+                format: ImageFormat::Raw,
+                readonly: true,
+                backing_files: false,
+                api: WorkerApi::Mio,
+            },
+            "missing",
+        ),
+        Err(Error::Blk { source, .. }) if matches!(source.as_ref(), blk::Error::AccessFile { .. })
+    );
+
+    // Writable open acquires an exclusive lock and exposes FLUSH without RO.
+    let rw_blk = Block::new(
+        BlkFileSpec {
+            path: Box::from(path.as_path()),
+            format: ImageFormat::Raw,
+            readonly: false,
+            backing_files: false,
+            api: WorkerApi::Mio,
+        },
+        "rw-disk",
+    )
+    .unwrap();
+    assert_eq!(rw_blk.id(), DeviceId::BLOCK);
+    assert_eq!(rw_blk.name(), "rw-disk");
+    assert_eq!(rw_blk.num_queues(), 1);
+    assert_eq!(rw_blk.config().capacity, 2);
+    assert_eq!(
+        rw_blk.feature(),
+        FEATURE_BUILT_IN | BlockFeature::FLUSH.bits()
+    );
+
+    // Exclusive lock blocks both another rw open and a shared ro open.
+    assert_matches!(
+        Block::new(
+            BlkFileSpec {
+                path: Box::from(path.as_path()),
+                format: ImageFormat::Raw,
+                readonly: false,
+                backing_files: false,
+                api: WorkerApi::Mio,
+            },
+            "dup-rw",
+        ),
+        Err(Error::Blk { source, .. }) if matches!(source.as_ref(), blk::Error::LockFile { .. })
+    );
+    assert_matches!(
+        Block::new(
+            BlkFileSpec {
+                path: Box::from(path.as_path()),
+                format: ImageFormat::Raw,
+                readonly: true,
+                backing_files: false,
+                api: WorkerApi::Mio,
+            },
+            "dup-ro",
+        ),
+        Err(Error::Blk { source, .. }) if matches!(source.as_ref(), blk::Error::LockFile { .. })
+    );
+    drop(rw_blk);
+
+    // Read-only open sets BlockFeature::RO and allows concurrent shared readers.
+    let ro1 = Block::new(
+        BlkFileSpec {
+            path: Box::from(path.as_path()),
+            format: ImageFormat::Raw,
+            readonly: true,
+            backing_files: false,
+            api: WorkerApi::Mio,
+        },
+        "ro1",
+    )
+    .unwrap();
+    assert_ne!(ro1.feature() & BlockFeature::RO.bits(), 0);
+    let _ro2 = Block::new(
+        BlkFileSpec {
+            path: Box::from(path.as_path()),
+            format: ImageFormat::Raw,
+            readonly: true,
+            backing_files: false,
+            api: WorkerApi::Mio,
+        },
+        "ro2",
+    )
+    .unwrap();
+}
+
+#[rstest]
+#[case::mio(WorkerApi::Mio)]
+#[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
+fn worker_flush_get_id_ro_and_truncation(#[case] api: WorkerApi) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ops.img");
+    File::create(&path)
+        .unwrap()
+        .write_all(&[0x42; SECTOR_SIZE * 2])
+        .unwrap();
+
+    // Writable worker: FLUSH, multi-descriptor GET_ID, unknown op, and external truncation.
+    let worker = BlkWorker::spawn(&path, false, api);
+    worker.run(|s| {
+        assert_eq!(s.flush(), (Status::OK, 1));
+
+        let (status, written, id_bytes) = s.get_id(&[2, 18]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 4);
+        assert_eq!(&id_bytes[..3], b"blk");
+
+        // Unsupported request type returns UNSUPP.
+        let req = Request {
+            type_: RequestType(0xff),
+            reserved: 0,
+            sector: 0,
+        };
+        s.ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+        s.ram.write(STATUS_ADDR, &[0xff]).unwrap();
+        let written = s.send_raw(
+            &[(REQ_ADDR, size_of::<Request>() as u32)],
+            &[(STATUS_ADDR, 1)],
+        );
+        let mut status = [0u8; 1];
+        s.ram.read(STATUS_ADDR, &mut status).unwrap();
+        assert_eq!((Status::from(status[0]), written), (Status::UNSUPP, 1));
+
+        // Externally truncate file below capacity -> read fails with IOERR.
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        let (status, written, _) = s.read(0, SECTOR_SIZE);
+        assert_eq!((status, written), (Status::IOERR, 1));
+    });
+    worker.shutdown();
+
+    // Read-only worker rejects OUT requests with IOERR.
+    File::create(&path)
+        .unwrap()
+        .write_all(&[0x11; SECTOR_SIZE])
+        .unwrap();
+    let worker = BlkWorker::spawn(&path, true, api);
+    worker.run(|s| {
+        assert_eq!(s.write(0, &[0x99; SECTOR_SIZE]), (Status::IOERR, 1));
+    });
+    worker.shutdown();
+}
+
+#[test]
+fn worker_mio_malformed_descriptors_and_invalid_queue() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("malformed.img");
+    File::create(&path)
+        .unwrap()
+        .write_all(&[0x7a; SECTOR_SIZE])
+        .unwrap();
+
+    let worker = BlkWorker::spawn(&path, false, WorkerApi::Mio);
+    worker.run(|s| {
+        // Empty readable descriptors.
+        assert_eq!(s.send_raw(&[], &[(STATUS_ADDR, 1)]), 0);
+        // Truncated Request header.
+        assert_eq!(s.send_raw(&[(REQ_ADDR, 4)], &[(STATUS_ADDR, 1)]), 0);
+        // Empty writable descriptors.
+        let req_in = Request {
+            type_: RequestType::IN,
+            reserved: 0,
+            sector: 0,
+        };
+        s.ram.write(REQ_ADDR, req_in.as_bytes()).unwrap();
+        assert_eq!(
+            s.send_raw(&[(REQ_ADDR, size_of::<Request>() as u32)], &[]),
+            0
+        );
+        // Status descriptor != 1 byte.
+        assert_eq!(
+            s.send_raw(
+                &[(REQ_ADDR, size_of::<Request>() as u32)],
+                &[(STATUS_ADDR, 2)]
+            ),
+            0
+        );
+        // IN without a data buffer descriptor.
+        assert_eq!(
+            s.send_raw(
+                &[(REQ_ADDR, size_of::<Request>() as u32)],
+                &[(STATUS_ADDR, 1)]
+            ),
+            0
+        );
+        // OUT without a data buffer descriptor.
+        let req_out = Request {
+            type_: RequestType::OUT,
+            reserved: 0,
+            sector: 0,
+        };
+        s.ram.write(REQ_ADDR, req_out.as_bytes()).unwrap();
+        assert_eq!(
+            s.send_raw(
+                &[(REQ_ADDR, size_of::<Request>() as u32)],
+                &[(STATUS_ADDR, 1)]
+            ),
+            0
+        );
+
+        // Invalid queue notification does not crash the worker.
+        s.worker.notify(99);
+
+        // Worker remains healthy and processes a valid read.
+        let (status, written, buf) = s.read(0, SECTOR_SIZE);
+        assert_eq!((status, written), (Status::OK, SECTOR_SIZE as u32 + 1));
+        assert!(buf.iter().all(|&b| b == 0x7a));
+    });
+    worker.shutdown();
 }
