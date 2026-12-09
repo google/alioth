@@ -1,4 +1,4 @@
-From a28197c26834674880c562f56b376986edd7d6d9 Mon Sep 17 00:00:00 2001
+From 3014a3a47f0edb0aec7566e1ca9e78141aced5cd Mon Sep 17 00:00:00 2001
 From: Peter Oskolkov <posk@google.com>
 Date: Mon, 7 Dec 2026 12:56:56 -0800
 Subject: [PATCH] x86/virt: add multi-hypervisor arbiter for HSAVE, ASID/VPID,
@@ -6,18 +6,19 @@ Subject: [PATCH] x86/virt: add multi-hypervisor arbiter for HSAVE, ASID/VPID,
 
 ---
  arch/x86/entry/entry_64.S          |   2 +-
+ arch/x86/include/asm/fpu/api.h     |  20 ++
  arch/x86/include/asm/kvm-x86-ops.h |   1 +
  arch/x86/include/asm/kvm_host.h    |   1 +
  arch/x86/include/asm/virt.h        |  73 ++++++
  arch/x86/kernel/cpu/common.c       |   2 +-
- arch/x86/kernel/fpu/core.c         |   2 +-
+ arch/x86/kernel/fpu/core.c         |  78 ++++++-
  arch/x86/kvm/svm/svm.c             |  55 +++--
  arch/x86/kvm/vmx/main.c            |   1 +
  arch/x86/kvm/vmx/vmx.c             |  25 +-
  arch/x86/kvm/vmx/x86_ops.h         |   1 +
  arch/x86/kvm/x86.c                 |  19 ++
  arch/x86/virt/hw.c                 | 357 +++++++++++++++++++++++++++--
- 12 files changed, 470 insertions(+), 69 deletions(-)
+ 13 files changed, 566 insertions(+), 69 deletions(-)
 
 diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
 index 253f0a585927..3b1128a3af2e 100644
@@ -30,6 +31,37 @@ index 253f0a585927..3b1128a3af2e 100644
 -EXPORT_SYMBOL_FOR_KVM(clear_bhb_loop)
 +EXPORT_SYMBOL_GPL(clear_bhb_loop)
  STACK_FRAME_NON_STANDARD(clear_bhb_loop)
+diff --git a/arch/x86/include/asm/fpu/api.h b/arch/x86/include/asm/fpu/api.h
+index 90c63fe19c0f..bc5aa082abb0 100644
+--- a/arch/x86/include/asm/fpu/api.h
++++ b/arch/x86/include/asm/fpu/api.h
+@@ -27,6 +27,26 @@
+ 
+ extern void kernel_fpu_begin_mask(unsigned int kfpu_mask);
+ extern void kernel_fpu_end(void);
++
++#define X86_KERNEL_FPU_GUEST_API 1
++
++struct kernel_fpu_guest_ctx {
++	int last_cpu;
++};
++
++static inline void kernel_fpu_guest_init(struct kernel_fpu_guest_ctx *ctx)
++{
++	ctx->last_cpu = -1;
++}
++
++static inline void kernel_fpu_guest_invalidate(struct kernel_fpu_guest_ctx *ctx)
++{
++	WRITE_ONCE(ctx->last_cpu, -1);
++}
++
++extern bool kernel_fpu_begin_guest(struct kernel_fpu_guest_ctx *ctx);
++extern void kernel_fpu_end_guest(struct kernel_fpu_guest_ctx *ctx);
++
+ extern bool irq_fpu_usable(void);
+ extern void fpregs_mark_activate(void);
+ 
 diff --git a/arch/x86/include/asm/kvm-x86-ops.h b/arch/x86/include/asm/kvm-x86-ops.h
 index 4dde4e3e608a..c9fe9a458bbe 100644
 --- a/arch/x86/include/asm/kvm-x86-ops.h
@@ -166,7 +198,7 @@ index 7e4eb704fe70..d9e2f58ffe10 100644
  /* Load a fixmap remapping of the per-cpu GDT */
  void load_fixmap_gdt(int cpu)
 diff --git a/arch/x86/kernel/fpu/core.c b/arch/x86/kernel/fpu/core.c
-index 80a7f41cf3ad..0427293b18a3 100644
+index 80a7f41cf3ad..8704f316ecc8 100644
 --- a/arch/x86/kernel/fpu/core.c
 +++ b/arch/x86/kernel/fpu/core.c
 @@ -433,7 +433,7 @@ int fpu_swap_kvm_fpstate(struct fpu_guest *guest_fpu, bool enter_guest)
@@ -178,6 +210,89 @@ index 80a7f41cf3ad..0427293b18a3 100644
  
  void fpu_copy_guest_fpstate_to_uabi(struct fpu_guest *gfpu, void *buf,
  				    unsigned int size, u64 xfeatures, u32 pkru)
+@@ -528,6 +528,82 @@ void kernel_fpu_end(void)
+ }
+ EXPORT_SYMBOL_GPL(kernel_fpu_end);
+ 
++static __always_inline struct fpu *
++kernel_fpu_guest_owner_tag(const struct kernel_fpu_guest_ctx *ctx)
++{
++	/* Set bit 0 so the opaque tag can never alias an aligned struct fpu. */
++	return (struct fpu *)((unsigned long)ctx | 1UL);
++}
++
++/**
++ * kernel_fpu_begin_guest - Acquire FPU ownership for a lazy guest FPU session
++ * @ctx: Caller-owned guest context tracking the last CPU and owner tag
++ *
++ * Acquires the FPU lock and saves any active user-task FPU state just like
++ * kernel_fpu_begin_mask(0), without touching hardware FPU registers.
++ *
++ * Return: %true if @ctx still owns the live hardware FPU state on this CPU
++ * (caller may skip reloading the guest FPU save area), %false otherwise.
++ */
++bool kernel_fpu_begin_guest(struct kernel_fpu_guest_ctx *ctx)
++{
++	bool valid = false;
++
++	if (!irqs_disabled())
++		fpregs_lock();
++
++	WARN_ON_FPU(!irq_fpu_usable());
++
++	/* Toggle kernel_fpu_allowed to false: */
++	WARN_ON_FPU(!this_cpu_read(kernel_fpu_allowed));
++	this_cpu_write(kernel_fpu_allowed, false);
++
++	if (!(current->flags & (PF_KTHREAD | PF_USER_WORKER)) &&
++	    !test_thread_flag(TIF_NEED_FPU_LOAD))
++		update_fpu_state_and_flag(x86_task_fpu(current), current);
++
++	if (ctx) {
++		int cpu = smp_processor_id();
++
++		valid = READ_ONCE(ctx->last_cpu) == cpu &&
++			this_cpu_read(fpu_fpregs_owner_ctx) ==
++			kernel_fpu_guest_owner_tag(ctx);
++		WRITE_ONCE(ctx->last_cpu, -1);
++	}
++
++	__cpu_invalidate_fpregs_state();
++
++	return valid;
++}
++EXPORT_SYMBOL_GPL(kernel_fpu_begin_guest);
++
++/**
++ * kernel_fpu_end_guest - Release FPU ownership leaving guest state live on CPU
++ * @ctx: Caller-owned guest context to record as the current CPU FPU owner
++ *
++ * Marks @ctx as owning the hardware FPU registers on this CPU and releases the
++ * FPU lock. Subsequent kernel_fpu_begin() or user FPU restores will evict or
++ * overwrite the owner tag automatically; callers must restore host XCR0 and
++ * save or track PKRU before calling this function.
++ */
++void kernel_fpu_end_guest(struct kernel_fpu_guest_ctx *ctx)
++{
++	WARN_ON_FPU(this_cpu_read(kernel_fpu_allowed));
++
++	if (ctx) {
++		WRITE_ONCE(ctx->last_cpu, smp_processor_id());
++		__this_cpu_write(fpu_fpregs_owner_ctx,
++				 kernel_fpu_guest_owner_tag(ctx));
++	}
++
++	/* Toggle kernel_fpu_allowed back to true: */
++	this_cpu_write(kernel_fpu_allowed, true);
++
++	if (!irqs_disabled())
++		fpregs_unlock();
++}
++EXPORT_SYMBOL_GPL(kernel_fpu_end_guest);
++
+ /*
+  * Sync the FPU register state to current's memory register state when the
+  * current task owns the FPU. The hardware register state is preserved.
 diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
 index e30ee80624b7..318cadee4095 100644
 --- a/arch/x86/kvm/svm/svm.c
