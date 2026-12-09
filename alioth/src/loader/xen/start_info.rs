@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use zerocopy::{FromZeros, Immutable, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 pub const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336ec578;
 pub const XEN_HVM_START_INFO_V1: u32 = 1;
 
 #[repr(C)]
-#[derive(Debug, Clone, Default, IntoBytes, FromZeros, Immutable)]
+#[derive(Debug, Clone, Default, IntoBytes, FromBytes, Immutable)]
 pub struct HvmStartInfo {
     pub magic: u32,
     pub version: u32,
@@ -33,7 +33,7 @@ pub struct HvmStartInfo {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Default, IntoBytes, FromZeros, Immutable)]
+#[derive(Debug, Clone, Default, IntoBytes, FromBytes, Immutable)]
 pub struct HvmModlistEntry {
     pub paddr: u64,
     pub size: u64,
@@ -50,7 +50,7 @@ pub const XEN_HVM_MEMMAP_TYPE_DISABLED: u32 = 6;
 pub const XEN_HVM_MEMMAP_TYPE_PMEM: u32 = 7;
 
 #[repr(C)]
-#[derive(Debug, Clone, Default, IntoBytes, FromZeros, Immutable)]
+#[derive(Debug, Clone, Default, IntoBytes, FromBytes, Immutable)]
 pub struct HvmMemmapTableEntry {
     pub addr: u64,
     pub size: u64,

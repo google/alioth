@@ -136,3 +136,7 @@ pub fn load<P: AsRef<Path>>(memory: &Memory, path: P) -> Result<(InitState, ArcM
     };
     Ok((init, rom))
 }
+
+#[cfg(test)]
+#[path = "firmware_amd64_test.rs"]
+mod tests;

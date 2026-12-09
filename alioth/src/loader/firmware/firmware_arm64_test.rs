@@ -12,15 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fs;
+use std::fs::{self, File};
 
 use assert_matches::assert_matches;
 use tempfile::TempDir;
 
-use crate::arch::layout::{DEVICE_TREE_START, PAGE_SIZE};
+use crate::arch::layout::{DEVICE_TREE_START, IO_START, PAGE_SIZE};
 use crate::arch::reg::{Pstate, Reg};
 use crate::loader::{Error, firmware};
-use crate::mem::{MemRegionType, Memory};
+use crate::mem::{Error as MemError, MemRegionType, Memory};
 
 #[test]
 fn test_load_firmware_arm64() {
@@ -80,5 +80,23 @@ fn test_load_firmware_arm64_rejects_unaligned_and_empty() {
     assert_matches!(
         firmware::load(&memory, &unaligned),
         Err(Error::SizeNotAligned { size: 512, .. })
+    );
+
+    let oversized = dir.path().join("oversized.fd");
+    let oversized_len = IO_START + PAGE_SIZE;
+    File::create(&oversized)
+        .unwrap()
+        .set_len(oversized_len)
+        .unwrap();
+    assert_matches!(
+        firmware::load(&memory, &oversized),
+        Err(Error::AddMemSlot { source, .. })
+            if matches!(*source, MemError::ExceedsLimit { addr: 0, size, .. } if size == oversized_len)
+    );
+
+    let missing = dir.path().join("missing.fd");
+    assert_matches!(
+        firmware::load(&memory, &missing),
+        Err(Error::AccessFile { .. })
     );
 }
