@@ -224,7 +224,7 @@ impl FsSession<'_> {
     }
 }
 
-fn fuse_hdr(opcode: FuseOpcode, unique: u64, nodeid: u64) -> FuseInHeader {
+pub(super) fn fuse_hdr(opcode: FuseOpcode, unique: u64, nodeid: u64) -> FuseInHeader {
     FuseInHeader {
         len: 0,
         opcode,
