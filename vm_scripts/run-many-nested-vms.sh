@@ -423,9 +423,10 @@ l1_split_snapshot() {
             next
         }
         $1 == "CPU" {
+            # Input line is: "CPU cpu <user> <nice> <system> <idle> <iowait> <irq> <softirq> <steal> ..."
             tot = 0
-            for (j = 2; j <= 9 && j <= NF; j++) tot += $j
-            idle = ((5 <= NF) ? $5 : 0) + ((6 <= NF) ? $6 : 0)
+            for (j = 3; j <= 10 && j <= NF; j++) tot += $j
+            idle = ((6 <= NF) ? $6 : 0) + ((7 <= NF) ? $7 : 0)
             l1_total = tot
             l1_busy = tot - idle
             next
@@ -765,14 +766,12 @@ TOML
             exec 3<>"$fifo"
             exec < "$fifo" > "$out" 2>&1
             set +e
-            /opt/many/vmm-io-host-cwasm --airlock -c "/tmp/vm${i}.toml" <&3 &
-            cpid=$!
-            printf '%s\n' "$cpid" > "${pidfile}.tmp"
-            mv "${pidfile}.tmp" "$pidfile"
-            wait "$cpid"
-            rc=$?
-            printf '%s\n' "$rc" > "${rcfile}.tmp"
-            mv "${rcfile}.tmp" "$rcfile"
+            script -q -c "printf '%s\n' \$\$ > '${pidfile}.sh.tmp'; mv '${pidfile}.sh.tmp' '${pidfile}.sh'; /opt/many/vmm-io-host-cwasm --airlock -c '/tmp/vm${i}.toml'; rc=\$?; printf '%s\n' \"\$rc\" > '${rcfile}.tmp'; mv '${rcfile}.tmp' '$rcfile'" /dev/null
+            s_rc=$?
+            if [ ! -f "$rcfile" ]; then
+                printf '%s\n' "$s_rc" > "${rcfile}.tmp"
+                mv "${rcfile}.tmp" "$rcfile"
+            fi
         ) &
     else
         (
@@ -854,7 +853,7 @@ while [ "$wave_start" -le "$NUM_VMS" ]; do
     wave_start=$((wave_end + 1))
 done
 
-resolve_kvm_pids() {
+resolve_vm_pids() {
     ls -1 /proc | awk -v num_vms="$NUM_VMS" '
         function get_ppid_comm(line,   pos, k, tmp, rest, op, f, n) {
             op = index(line, "(")
@@ -876,6 +875,7 @@ resolve_kvm_pids() {
                 if (get_ppid_comm(sline)) {
                     child_of[g_ppid] = $1
                     if (g_comm ~ /^cloud-hyperviso/) chv_of[g_ppid] = $1
+                    if (g_comm ~ /^vmm-io-host-cwa/) air_of[g_ppid] = $1
                 }
             }
             close(sp)
@@ -885,14 +885,17 @@ resolve_kvm_pids() {
                 kf = "/tmp/vm" i ".kind"
                 r = getline knd < kf
                 close(kf)
-                if (r <= 0 || knd != "kvm") continue
+                if (r <= 0) continue
                 pf = "/tmp/vm" i ".pid"
                 if ((getline cur < pf) > 0) { close(pf); continue }
                 close(pf)
                 sf = "/tmp/vm" i ".pid.sh"
                 if ((getline spid < sf) > 0) {
                     close(sf)
-                    cpid = (spid in chv_of) ? chv_of[spid] : child_of[spid]
+                    if (knd == "kvm")
+                        cpid = (spid in chv_of) ? chv_of[spid] : child_of[spid]
+                    else
+                        cpid = (spid in air_of) ? air_of[spid] : child_of[spid]
                     if (cpid != "") {
                         printf "%s\n", cpid > pf
                         close(pf)
@@ -904,7 +907,7 @@ resolve_kvm_pids() {
         }
     '
 }
-resolve_kvm_pids
+resolve_vm_pids
 
 i=1
 while [ "$i" -le "$NUM_VMS" ]; do
