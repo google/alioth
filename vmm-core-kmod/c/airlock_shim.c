@@ -50,6 +50,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/sched/stat.h>
 #include <linux/sched/task.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
@@ -340,8 +341,6 @@ struct airlock_vmx_hoist_cpu {
     bool dt_dirty;
     u64 host_kgs;
     u64 *guest_kgs_ptr;
-    struct desc_ptr host_gdt;
-    struct desc_ptr host_idt;
 };
 
 static DEFINE_PER_CPU(struct airlock_vmx_hoist_cpu, airlock_vmx_hoist_state);
@@ -360,9 +359,8 @@ static void airlock_vmx_hoist_flush_this_cpu(void)
             rdmsrq(MSR_KERNEL_GS_BASE, *h->guest_kgs_ptr);
         wrmsrq(MSR_KERNEL_GS_BASE, h->host_kgs);
         if (h->dt_dirty) {
-            native_load_gdt(&h->host_gdt);
-            native_load_idt(&h->host_idt);
             invalidate_tss_limit();
+            load_fixmap_gdt(raw_smp_processor_id());
         }
         h->active = false;
         h->dt_dirty = false;
@@ -387,6 +385,145 @@ static bool airlock_svm_claim_enabled;
 static int airlock_svm_cpuhp_state = -1;
 static atomic_t airlock_fallback_vpid = ATOMIC_INIT(0);
 #endif /* X86_VIRT_ARBITER_API */
+
+static DEFINE_PER_CPU(u64, airlock_fpu_lazy_hits);
+static DEFINE_PER_CPU(u64, airlock_fpu_lazy_misses);
+static DEFINE_PER_CPU(u64, airlock_halt_poll_hits);
+static DEFINE_PER_CPU(u64, airlock_halt_poll_misses);
+
+static unsigned int halt_poll_ns = 200000;
+module_param(halt_poll_ns, uint, 0644);
+MODULE_PARM_DESC(halt_poll_ns, "Max halt-polling window in nanoseconds (0 disables)");
+
+static unsigned int halt_poll_ns_grow = 2;
+module_param(halt_poll_ns_grow, uint, 0644);
+MODULE_PARM_DESC(halt_poll_ns_grow, "Multiplicative halt-poll grow factor");
+
+static unsigned int halt_poll_ns_grow_start = 10000;
+module_param(halt_poll_ns_grow_start, uint, 0644);
+MODULE_PARM_DESC(halt_poll_ns_grow_start, "Initial non-zero halt-poll window in nanoseconds");
+
+static unsigned int halt_poll_ns_shrink = 2;
+module_param(halt_poll_ns_shrink, uint, 0644);
+MODULE_PARM_DESC(halt_poll_ns_shrink, "Divisor to shrink halt-poll window (0 resets to 0)");
+
+#if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_PREEMPT_NOTIFIERS)
+static DEFINE_MUTEX(airlock_vcpu_preempt_lock);
+static unsigned int airlock_vcpu_preempt_refs;
+
+struct airlock_vcpu_preempt_ctx {
+    struct preempt_notifier pn;
+    bool active;
+};
+
+static void airlock_vcpu_sched_out(struct preempt_notifier *pn,
+                                   struct task_struct *next)
+{
+    (void)pn;
+    (void)next;
+    airlock_vmx_hoist_flush_this_cpu();
+}
+
+static void airlock_vcpu_sched_in(struct preempt_notifier *pn, int cpu)
+{
+    (void)pn;
+    (void)cpu;
+}
+
+static struct preempt_ops airlock_vcpu_preempt_ops = {
+    .sched_in = airlock_vcpu_sched_in,
+    .sched_out = airlock_vcpu_sched_out,
+};
+#endif
+
+bool airlock_kapi_vcpu_preempt_register(void *storage)
+{
+    if (!storage)
+        return false;
+    memset(storage, 0, sizeof(struct airlock_vcpu_preempt_storage));
+#if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_PREEMPT_NOTIFIERS)
+    {
+        struct airlock_vcpu_preempt_ctx *p = storage;
+
+        BUILD_BUG_ON(sizeof(struct airlock_vcpu_preempt_ctx) >
+                     sizeof(struct airlock_vcpu_preempt_storage));
+        if (!boot_cpu_has(X86_FEATURE_VMX))
+            return false;
+
+        mutex_lock(&airlock_vcpu_preempt_lock);
+        if (airlock_vcpu_preempt_refs++ == 0)
+            preempt_notifier_inc();
+        mutex_unlock(&airlock_vcpu_preempt_lock);
+
+        preempt_notifier_init(&p->pn, &airlock_vcpu_preempt_ops);
+        preempt_notifier_register(&p->pn);
+        p->active = true;
+        return true;
+    }
+#else
+    return false;
+#endif
+}
+
+void airlock_kapi_vcpu_preempt_unregister(void *storage)
+{
+#if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_PREEMPT_NOTIFIERS)
+    struct airlock_vcpu_preempt_ctx *p = storage;
+
+    if (!p || !p->active)
+        return;
+
+    preempt_disable();
+    airlock_vmx_hoist_flush_this_cpu();
+    preempt_notifier_unregister(&p->pn);
+    preempt_enable();
+    p->active = false;
+
+    mutex_lock(&airlock_vcpu_preempt_lock);
+    if (airlock_vcpu_preempt_refs > 0 && --airlock_vcpu_preempt_refs == 0)
+        preempt_notifier_dec();
+    mutex_unlock(&airlock_vcpu_preempt_lock);
+#else
+    (void)storage;
+#endif
+}
+
+void airlock_kapi_vmx_hoist_flush(void)
+{
+#ifdef X86_VIRT_ARBITER_API
+    preempt_disable();
+    airlock_vmx_hoist_flush_this_cpu();
+    preempt_enable();
+#endif
+}
+
+void airlock_kapi_halt_poll_params(u64 *out_max_ns, u64 *out_grow_start_ns,
+                                   u32 *out_grow, u32 *out_shrink)
+{
+    if (out_max_ns)
+        *out_max_ns = (u64)READ_ONCE(halt_poll_ns);
+    if (out_grow_start_ns)
+        *out_grow_start_ns = (u64)READ_ONCE(halt_poll_ns_grow_start);
+    if (out_grow)
+        *out_grow = READ_ONCE(halt_poll_ns_grow);
+    if (out_shrink)
+        *out_shrink = READ_ONCE(halt_poll_ns_shrink);
+}
+
+bool airlock_kapi_can_halt_poll(void)
+{
+    return single_task_running() && !need_resched() && !local_softirq_pending();
+}
+
+void airlock_kapi_halt_poll_record(bool hit)
+{
+    preempt_disable();
+    if (hit)
+        this_cpu_inc(airlock_halt_poll_hits);
+    else
+        this_cpu_inc(airlock_halt_poll_misses);
+    preempt_enable();
+}
 
 u32 airlock_kapi_num_possible_cpus(void)
 {
@@ -1275,17 +1412,48 @@ u64 airlock_kapi_host_xcr0_allow_mask(void)
 #define AIRLOCK_VMCB_TLB_CTL_OFFSET    0x05c
 #define AIRLOCK_TLB_FLUSH_ASID         3
 
-void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
+void airlock_kapi_guest_fpu_ctx_init(struct airlock_guest_fpu_ctx *ctx)
+{
+    BUILD_BUG_ON(sizeof(struct airlock_guest_fpu_ctx) != 8);
+    if (!ctx)
+        return;
+#ifdef X86_KERNEL_FPU_GUEST_API
+    kernel_fpu_guest_init(&ctx->kctx);
+#else
+    ctx->last_cpu = -1;
+#endif
+    ctx->guest_pkru = 0;
+}
+
+void airlock_kapi_guest_fpu_ctx_invalidate(struct airlock_guest_fpu_ctx *ctx)
+{
+    if (!ctx)
+        return;
+#ifdef X86_KERNEL_FPU_GUEST_API
+    kernel_fpu_guest_invalidate(&ctx->kctx);
+#else
+    WRITE_ONCE(ctx->last_cpu, -1);
+#endif
+    ctx->guest_pkru = 0;
+}
+
+void airlock_kapi_guest_fpu_load(void *fpu_buf, struct airlock_guest_fpu_ctx *fpu_ctx,
+                                 u64 guest_xcr0, u64 guest_tsc_aux,
                                  u64 *out_host_xcr0, u64 *out_host_tsc_aux,
                                  u32 *out_host_pkru)
 {
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
+    bool fpu_hot = false;
     u64 host_xcr0 = 0;
     u32 xmask = 0x7;
     u32 host_pkru = 0;
     u64 host_tsc_aux = 0;
 
+#ifdef X86_KERNEL_FPU_GUEST_API
+    fpu_hot = kernel_fpu_begin_guest(fpu_ctx ? &fpu_ctx->kctx : NULL);
+#else
     kernel_fpu_begin_mask(0);
+#endif
 
     if (has_xsave) {
         host_xcr0 = airlock_xgetbv0();
@@ -1296,8 +1464,17 @@ void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_au
     *out_host_xcr0 = host_xcr0;
     *out_host_pkru = host_pkru;
 
-    /* Restore guest XSTATE with full host XCR0 enabled before narrowing to guest XCR0. */
-    airlock_fpu_restore_guest((const u8 *)fpu_buf, has_xsave, xmask);
+    if (!fpu_hot) {
+        this_cpu_inc(airlock_fpu_lazy_misses);
+        /* Restore guest XSTATE with full host XCR0 enabled before narrowing to guest XCR0. */
+        airlock_fpu_restore_guest((const u8 *)fpu_buf, has_xsave, xmask);
+    } else {
+        this_cpu_inc(airlock_fpu_lazy_hits);
+        if (has_xsave && (xmask & AIRLOCK_XFEATURE_MASK_PKRU) &&
+            boot_cpu_has(X86_FEATURE_OSPKE) && fpu_ctx &&
+            fpu_ctx->guest_pkru != host_pkru)
+            wrpkru(fpu_ctx->guest_pkru);
+    }
     if (unlikely(has_xsave && (guest_xcr0 & host_xcr0) == guest_xcr0 && guest_xcr0 != host_xcr0))
         airlock_xsetbv0(guest_xcr0);
 
@@ -1338,15 +1515,20 @@ void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_au
     *out_host_tsc_aux = host_tsc_aux;
 }
 
-void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
-                                u64 host_tsc_aux, u64 guest_tsc_aux,
-                                u32 host_pkru)
+void airlock_kapi_guest_fpu_put(void *fpu_buf, struct airlock_guest_fpu_ctx *fpu_ctx,
+                                u64 host_xcr0, u64 host_tsc_aux, u64 guest_tsc_aux,
+                                u32 host_pkru, bool keep_vmx_hoist)
 {
     bool has_xsave = boot_cpu_has(X86_FEATURE_XSAVE);
     u32 xmask = (u32)(host_xcr0 & airlock_guest_xsave_mask);
 
-    /* Flush hoisted VMX MSR_KERNEL_GS_BASE / GDT / IDT before leaving softirq-disabled session. */
+#if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_PREEMPT_NOTIFIERS)
+    if (!keep_vmx_hoist)
+        airlock_vmx_hoist_flush_this_cpu();
+#else
+    (void)keep_vmx_hoist;
     airlock_vmx_hoist_flush_this_cpu();
+#endif
 
 #if defined(X86_VIRT_ARBITER_API) && defined(CONFIG_USER_RETURN_NOTIFIER)
     /*
@@ -1364,10 +1546,21 @@ void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
         airlock_xsetbv0(host_xcr0);
     airlock_fpu_save_guest((u8 *)fpu_buf, has_xsave, xmask);
     if (has_xsave && (xmask & AIRLOCK_XFEATURE_MASK_PKRU) &&
-        boot_cpu_has(X86_FEATURE_OSPKE) && rdpkru() != host_pkru)
-        wrpkru(host_pkru);
+        boot_cpu_has(X86_FEATURE_OSPKE)) {
+        u32 cur_pkru = rdpkru();
 
+        if (fpu_ctx)
+            fpu_ctx->guest_pkru = cur_pkru;
+        if (cur_pkru != host_pkru)
+            wrpkru(host_pkru);
+    }
+
+#ifdef X86_KERNEL_FPU_GUEST_API
+    kernel_fpu_end_guest(fpu_ctx ? &fpu_ctx->kctx : NULL);
+#else
+    (void)fpu_ctx;
     kernel_fpu_end();
+#endif
 }
 
 #ifndef X86_VIRT_ARBITER_API
@@ -2145,6 +2338,12 @@ void airlock_kapi_vmx_sync_guest_state(struct airlock_vmx_state *st,
             temp_ref = true;
         }
         local_irq_save(flags);
+        {
+            struct airlock_vmx_hoist_cpu *h = this_cpu_ptr(&airlock_vmx_hoist_state);
+
+            if (h->active && h->guest_kgs_ptr == &st->kernel_gs_base)
+                rdmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
+        }
         need = st->vmcs_stale_mask & mask;
         if (need && !READ_ONCE(virt_rebooting) && !READ_ONCE(airlock_rebooting)) {
             x86_virt_claim_cpu(&airlock_virt_owner);
@@ -2360,12 +2559,11 @@ static __always_inline u64 airlock_read_tss_base(const struct desc_ptr *gdt, u16
             return __rc;                              \
     } while (0)
 
-static int airlock_vmx_write_host_state(struct airlock_vmx_vmcs_slot *slot, int cpu,
-                                        const struct desc_ptr *host_gdt,
-                                        const struct desc_ptr *host_idt)
+static int airlock_vmx_write_host_state(struct airlock_vmx_vmcs_slot *slot, int cpu)
 {
     u64 host_cr3 = __read_cr3();
     u64 host_cr4 = airlock_read_cr4_raw();
+    struct desc_ptr host_gdt, host_idt;
     u16 tr_sel;
     u64 sysenter_cs = 0, sysenter_esp = 0, sysenter_eip = 0;
     u64 host_pat = 0, host_efer = 0;
@@ -2390,6 +2588,8 @@ static int airlock_vmx_write_host_state(struct airlock_vmx_vmcs_slot *slot, int 
         return 0;
     }
 
+    native_store_gdt(&host_gdt);
+    store_idt(&host_idt);
     tr_sel = (u16)native_store_tr();
 
     rdmsrq(MSR_IA32_SYSENTER_CS, sysenter_cs);
@@ -2413,9 +2613,9 @@ static int airlock_vmx_write_host_state(struct airlock_vmx_vmcs_slot *slot, int 
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_CR4, host_cr4);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_FS_BASE, host_fs_base);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GS_BASE, host_gs_base);
-    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_TR_BASE, airlock_read_tss_base(host_gdt, tr_sel));
-    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GDTR_BASE, host_gdt->address);
-    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IDTR_BASE, host_idt->address);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_TR_BASE, airlock_read_tss_base(&host_gdt, tr_sel));
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_GDTR_BASE, host_gdt.address);
+    AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_IDTR_BASE, host_idt.address);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_CS, (u32)sysenter_cs);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_ESP, sysenter_esp);
     AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_HOST_SYSENTER_EIP, sysenter_eip);
@@ -2453,8 +2653,6 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
                                        u64 cr4_f0, u64 cr4_f1, u64 cr4_gh_mask,
                                        u32 *out_basic_reason)
 {
-    struct desc_ptr local_gdt, local_idt;
-    const struct desc_ptr *gdt_ptr, *idt_ptr;
 #ifdef X86_VIRT_ARBITER_API
     bool use_hoist = (slot != NULL && in_interrupt());
     struct airlock_vmx_hoist_cpu *h =
@@ -2468,16 +2666,6 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
     unsigned long host_cr2;
     unsigned long host_debugctl;
     int rc, enter_rc;
-
-    if (use_hoist && h->active) {
-        gdt_ptr = &h->host_gdt;
-        idt_ptr = &h->host_idt;
-    } else {
-        native_store_gdt(&local_gdt);
-        store_idt(&local_idt);
-        gdt_ptr = &local_gdt;
-        idt_ptr = &local_idt;
-    }
 
     if (dirty & AIRLOCK_VMX_DIRTY_INIT) {
         AIRLOCK_VMWRITE_OR_RET(AIRLOCK_VMCS_LINK_POINTER, ~0ULL);
@@ -2507,7 +2695,7 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
         }
     }
 
-    rc = airlock_vmx_write_host_state(slot, cpu, gdt_ptr, idt_ptr);
+    rc = airlock_vmx_write_host_state(slot, cpu);
     if (unlikely(rc != 0))
         return rc;
 
@@ -2681,8 +2869,6 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
 #endif
         if (!h->active) {
             rdmsrq(MSR_KERNEL_GS_BASE, h->host_kgs);
-            h->host_gdt = local_gdt;
-            h->host_idt = local_idt;
             wrmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
             h->guest_kgs_ptr = &st->kernel_gs_base;
             h->dt_dirty = false;
@@ -2730,13 +2916,12 @@ static int airlock_vmx_run_loaded_vmcs(struct airlock_vmx_vmcs_slot *slot, int c
     } else
 #endif
     {
-        native_load_gdt(&local_gdt);
-        native_load_idt(&local_idt);
 #ifdef X86_VIRT_ARBITER_API
         invalidate_tss_limit();
 #else
         this_cpu_write(__tss_limit_invalid, true);
 #endif
+        load_fixmap_gdt(raw_smp_processor_id());
         rdmsrq(MSR_KERNEL_GS_BASE, st->kernel_gs_base);
         wrmsrq(MSR_STAR, host_star);
         wrmsrq(MSR_LSTAR, host_lstar);
@@ -3452,6 +3637,50 @@ static const struct kernel_param_ops airlock_linmem_kib_param_ops = {
     .get = airlock_linmem_kib_param_get,
 };
 
+static u64 airlock_sum_percpu_u64(const u64 __percpu *pcpu)
+{
+    u64 total = 0;
+    int cpu;
+
+    for_each_possible_cpu(cpu)
+        total += READ_ONCE(*per_cpu_ptr(pcpu, cpu));
+    return total;
+}
+
+enum airlock_percpu_stat_id {
+    AIRLOCK_STAT_FPU_LAZY_HITS = 0,
+    AIRLOCK_STAT_FPU_LAZY_MISSES,
+    AIRLOCK_STAT_HALT_POLL_HITS,
+    AIRLOCK_STAT_HALT_POLL_MISSES,
+};
+
+static int airlock_percpu_u64_param_get(char *buf, const struct kernel_param *kp)
+{
+    u64 total = 0;
+
+    switch ((unsigned long)kp->arg) {
+    case AIRLOCK_STAT_FPU_LAZY_HITS:
+        total = airlock_sum_percpu_u64(&airlock_fpu_lazy_hits);
+        break;
+    case AIRLOCK_STAT_FPU_LAZY_MISSES:
+        total = airlock_sum_percpu_u64(&airlock_fpu_lazy_misses);
+        break;
+    case AIRLOCK_STAT_HALT_POLL_HITS:
+        total = airlock_sum_percpu_u64(&airlock_halt_poll_hits);
+        break;
+    case AIRLOCK_STAT_HALT_POLL_MISSES:
+        total = airlock_sum_percpu_u64(&airlock_halt_poll_misses);
+        break;
+    default:
+        break;
+    }
+    return sprintf(buf, "%llu\n", (unsigned long long)total);
+}
+
+static const struct kernel_param_ops airlock_percpu_u64_param_ops = {
+    .get = airlock_percpu_u64_param_get,
+};
+
 module_param_cb(stage2_faults_2m, &airlock_atomic64_param_ops,
                 &airlock_stage2_faults_2m, 0444);
 MODULE_PARM_DESC(stage2_faults_2m, "Number of 2 MiB Stage-2 demand faults handled");
@@ -3471,6 +3700,26 @@ MODULE_PARM_DESC(cwasm_cache_misses, "Number of .cwasm cache misses");
 module_param_cb(linmem_committed_kib, &airlock_linmem_kib_param_ops, NULL, 0444);
 MODULE_PARM_DESC(linmem_committed_kib,
                  "Committed physical KiB across active Wasm linear memories");
+
+module_param_cb(fpu_lazy_hits, &airlock_percpu_u64_param_ops,
+                (void *)AIRLOCK_STAT_FPU_LAZY_HITS, 0444);
+MODULE_PARM_DESC(fpu_lazy_hits,
+                 "Number of guest FPU sessions resumed without XRSTOR");
+
+module_param_cb(fpu_lazy_misses, &airlock_percpu_u64_param_ops,
+                (void *)AIRLOCK_STAT_FPU_LAZY_MISSES, 0444);
+MODULE_PARM_DESC(fpu_lazy_misses,
+                 "Number of guest FPU sessions requiring XRSTOR");
+
+module_param_cb(halt_poll_hits, &airlock_percpu_u64_param_ops,
+                (void *)AIRLOCK_STAT_HALT_POLL_HITS, 0444);
+MODULE_PARM_DESC(halt_poll_hits,
+                 "Number of HLT exits woken cleanly during halt polling");
+
+module_param_cb(halt_poll_misses, &airlock_percpu_u64_param_ops,
+                (void *)AIRLOCK_STAT_HALT_POLL_MISSES, 0444);
+MODULE_PARM_DESC(halt_poll_misses,
+                 "Number of HLT exits that missed polling and slept");
 
 void airlock_kapi_inc_stage2_fault(bool is_2m)
 {

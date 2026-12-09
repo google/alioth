@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 // KVM-independent Intel VT-x (`VMX` + `EPT`) Ring-0 hardware virtualization backend for `airlock.ko`.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,13 +21,15 @@ use vmm_core::hw::reg::SegAccess;
 
 use super::FastExit;
 use crate::kapi::{
-    airlock_kapi_vmx_alloc_vpid, airlock_kapi_vmx_free_vpid, airlock_kapi_vmx_prepare_cpu,
-    airlock_kapi_vmx_run_slice, airlock_kapi_vmx_sync_guest_state, rdtsc_now, AirlockVmxSeg,
-    AirlockVmxState, ContigPages, VmxVmcsSlot, AIRLOCK_VMX_DIRTY_ALL,
-    AIRLOCK_VMX_DIRTY_APICV_MODE, AIRLOCK_VMX_DIRTY_CRS, AIRLOCK_VMX_DIRTY_DT,
-    AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_MSRS, AIRLOCK_VMX_DIRTY_RIP_RFLAGS,
-    AIRLOCK_VMX_DIRTY_RSP, AIRLOCK_VMX_DIRTY_SEGS, AIRLOCK_VMX_DIRTY_TSC_OFFSET,
-    AIRLOCK_VMX_STALE_DT, AIRLOCK_VMX_STALE_SEGS, AIRLOCK_VMX_STALE_SYSENTER,
+    airlock_kapi_guest_fpu_ctx_init, airlock_kapi_guest_fpu_ctx_invalidate,
+    airlock_kapi_vmx_alloc_vpid, airlock_kapi_vmx_free_vpid, airlock_kapi_vmx_hoist_flush,
+    airlock_kapi_vmx_prepare_cpu, airlock_kapi_vmx_run_slice, airlock_kapi_vmx_sync_guest_state,
+    rdtsc_now, try_box, AirlockGuestFpuCtx, AirlockVmxSeg, AirlockVmxState, ContigPages,
+    VmxVmcsSlot, AIRLOCK_VMX_DIRTY_ALL, AIRLOCK_VMX_DIRTY_APICV_MODE, AIRLOCK_VMX_DIRTY_CRS,
+    AIRLOCK_VMX_DIRTY_DT, AIRLOCK_VMX_DIRTY_EPTP, AIRLOCK_VMX_DIRTY_MSRS,
+    AIRLOCK_VMX_DIRTY_RIP_RFLAGS, AIRLOCK_VMX_DIRTY_RSP, AIRLOCK_VMX_DIRTY_SEGS,
+    AIRLOCK_VMX_DIRTY_TSC_OFFSET, AIRLOCK_VMX_STALE_DT, AIRLOCK_VMX_STALE_SEGS,
+    AIRLOCK_VMX_STALE_SYSENTER,
 };
 use crate::kerr;
 use crate::lapic::{APIC_BASE_EN, APIC_BASE_EXTD, VcpuLapic};
@@ -456,6 +460,7 @@ pub struct VmxVcpu {
     vmcs_slot: VmxVmcsSlot,
     vmcs_page: ContigPages,
     fpu_page: ContigPages,
+    fpu_ctx: Box<UnsafeCell<AirlockGuestFpuCtx>>,
     state: AirlockVmxState,
     vmcs_initialized: u8,
     apicv_enabled: bool,
@@ -471,6 +476,7 @@ pub struct VmxVcpu {
 
 impl Drop for VmxVcpu {
     fn drop(&mut self) {
+        unsafe { airlock_kapi_vmx_hoist_flush() };
         if self.state.vpid != 0 {
             unsafe { airlock_kapi_vmx_free_vpid(self.state.vpid) };
             self.state.vpid = 0;
@@ -482,6 +488,9 @@ impl VmxVcpu {
     pub fn new(shared: &VmxSharedTables, eptp: u64, vapic_pa: u64) -> HvResult<Self> {
         let vmcs_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
+        let fpu_ctx =
+            try_box(UnsafeCell::new(AirlockGuestFpuCtx::default())).map_err(|_| HvError::NoMemory)?;
+        unsafe { airlock_kapi_guest_fpu_ctx_init(fpu_ctx.get()) };
         let vmcs_slot = VmxVmcsSlot::alloc(vmcs_page.phys(), vmcs_page.virt() as *mut c_void)
             .map_err(|_| HvError::NoMemory)?;
 
@@ -514,6 +523,7 @@ impl VmxVcpu {
             vmcs_slot,
             vmcs_page,
             fpu_page,
+            fpu_ctx,
             state: st,
             vmcs_initialized: 0,
             apicv_enabled,
@@ -532,6 +542,7 @@ impl VmxVcpu {
 
     fn reset_fpu_area(&mut self) {
         unsafe {
+            airlock_kapi_guest_fpu_ctx_invalidate(self.fpu_ctx.get());
             core::ptr::write_bytes(self.fpu_page.virt(), 0, 4096);
             (self.fpu_page.virt() as *mut u16).write(0x037f);
             (self.fpu_page.virt().add(24) as *mut u32).write(0x1f80);
@@ -539,6 +550,7 @@ impl VmxVcpu {
     }
 
     fn reset_state(&mut self, eptp: u64) {
+        unsafe { airlock_kapi_vmx_hoist_flush() };
         self.reset_fpu_area();
         self.guest_xcr0 = 1;
         self.last_tlb_gen = 0;
@@ -666,8 +678,13 @@ impl VmxVcpu {
     }
 
     #[inline]
-    pub fn guest_fpu_params(&self) -> (*mut u8, u64, u64) {
-        (self.fpu_page.virt(), self.guest_xcr0, self.state.tsc_aux)
+    pub fn guest_fpu_params(&self) -> (*mut u8, *mut AirlockGuestFpuCtx, u64, u64) {
+        (
+            self.fpu_page.virt(),
+            self.fpu_ctx.get(),
+            self.guest_xcr0,
+            self.state.tsc_aux,
+        )
     }
 
     pub fn apply_sipi(&mut self, start_page: u8, eptp: u64) {
@@ -749,16 +766,21 @@ impl VmxVcpu {
 
     pub fn get_regs(&mut self, lapic: &VcpuLapic, regs: &mut [RegEntry]) -> HvResult<()> {
         let mut need_mask = 0u32;
+        let mut flush_hoist = false;
         for entry in regs.iter() {
             match entry.to_id()? {
                 RegId::SegReg(_) => need_mask |= AIRLOCK_VMX_STALE_SEGS,
                 RegId::DtReg(_) => need_mask |= AIRLOCK_VMX_STALE_DT,
                 RegId::SysReg(MSR_FS_BASE | MSR_GS_BASE) => need_mask |= AIRLOCK_VMX_STALE_SEGS,
+                RegId::SysReg(MSR_KERNEL_GS_BASE) => flush_hoist = true,
                 RegId::SysReg(MSR_SYSENTER_CS | MSR_SYSENTER_ESP | MSR_SYSENTER_EIP) => {
                     need_mask |= AIRLOCK_VMX_STALE_SYSENTER;
                 }
                 _ => {}
             }
+        }
+        if flush_hoist {
+            unsafe { airlock_kapi_vmx_hoist_flush() };
         }
         self.sync_guest_state(need_mask);
 
@@ -933,7 +955,10 @@ impl VmxVcpu {
                         self.state.gs.base = v;
                         self.state.dirty_mask |= AIRLOCK_VMX_DIRTY_SEGS;
                     }
-                    MSR_KERNEL_GS_BASE => self.state.kernel_gs_base = v,
+                    MSR_KERNEL_GS_BASE => {
+                        unsafe { airlock_kapi_vmx_hoist_flush() };
+                        self.state.kernel_gs_base = v;
+                    }
                     MSR_SYSENTER_CS => {
                         self.sync_guest_state(AIRLOCK_VMX_STALE_SYSENTER);
                         self.state.sysenter_cs = v;

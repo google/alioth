@@ -3,6 +3,7 @@
 #define _AIRLOCK_KAPI_H_
 
 #include <linux/types.h>
+#include <asm/fpu/api.h>
 #include "airlock_uapi.h"
 
 /* =========================================================================
@@ -30,13 +31,38 @@ bool airlock_kapi_signal_pending(void);
 bool airlock_kapi_need_resched(void);
 
 /* Hoisted per-vCPU guest FPU/XCR0/PKRU & `MSR_TSC_AUX` context across Ring-0 exits */
-void airlock_kapi_guest_fpu_load(void *fpu_buf, u64 guest_xcr0, u64 guest_tsc_aux,
+struct airlock_guest_fpu_ctx {
+#ifdef X86_KERNEL_FPU_GUEST_API
+    struct kernel_fpu_guest_ctx kctx;
+#else
+    int last_cpu;
+#endif
+    u32 guest_pkru;
+};
+
+void airlock_kapi_guest_fpu_ctx_init(struct airlock_guest_fpu_ctx *ctx);
+void airlock_kapi_guest_fpu_ctx_invalidate(struct airlock_guest_fpu_ctx *ctx);
+void airlock_kapi_guest_fpu_load(void *fpu_buf, struct airlock_guest_fpu_ctx *fpu_ctx,
+                                 u64 guest_xcr0, u64 guest_tsc_aux,
                                  u64 *out_host_xcr0, u64 *out_host_tsc_aux,
                                  u32 *out_host_pkru);
-void airlock_kapi_guest_fpu_put(void *fpu_buf, u64 host_xcr0,
-                                u64 host_tsc_aux, u64 guest_tsc_aux,
-                                u32 host_pkru);
+void airlock_kapi_guest_fpu_put(void *fpu_buf, struct airlock_guest_fpu_ctx *fpu_ctx,
+                                u64 host_xcr0, u64 host_tsc_aux, u64 guest_tsc_aux,
+                                u32 host_pkru, bool keep_vmx_hoist);
 u64 airlock_kapi_host_xcr0_allow_mask(void);
+
+struct airlock_vcpu_preempt_storage {
+    u64 raw[8];
+};
+
+bool airlock_kapi_vcpu_preempt_register(void *storage);
+void airlock_kapi_vcpu_preempt_unregister(void *storage);
+void airlock_kapi_vmx_hoist_flush(void);
+
+void airlock_kapi_halt_poll_params(u64 *out_max_ns, u64 *out_grow_start_ns,
+                                   u32 *out_grow, u32 *out_shrink);
+bool airlock_kapi_can_halt_poll(void);
+void airlock_kapi_halt_poll_record(bool hit);
 
 /* Physical 4 KiB page allocation (for VMCBs, FPU areas, IOPM/MSRPM, Stage-2 NPT tables) */
 int airlock_kapi_alloc_contig_pages(u32 order, int nid, u64 *out_phys, void **out_virt);

@@ -244,6 +244,28 @@ pub struct AirlockVcpuSchedHint {
     pub last_nudge_jiffies: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AirlockGuestFpuCtx {
+    pub last_cpu: i32,
+    pub guest_pkru: u32,
+}
+
+impl Default for AirlockGuestFpuCtx {
+    fn default() -> Self {
+        Self {
+            last_cpu: -1,
+            guest_pkru: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct AirlockVcpuPreemptStorage {
+    pub raw: [u64; 8],
+}
+
 unsafe extern "C" {
     pub fn airlock_kapi_log_info(msg: *const u8, len: usize);
     pub fn airlock_kapi_log_err(msg: *const u8, len: usize);
@@ -261,8 +283,11 @@ unsafe extern "C" {
     pub fn airlock_kapi_cond_resched();
     pub fn airlock_kapi_signal_pending() -> bool;
     pub fn airlock_kapi_need_resched() -> bool;
+    pub fn airlock_kapi_guest_fpu_ctx_init(ctx: *mut AirlockGuestFpuCtx);
+    pub fn airlock_kapi_guest_fpu_ctx_invalidate(ctx: *mut AirlockGuestFpuCtx);
     pub fn airlock_kapi_guest_fpu_load(
         fpu_buf: *mut u8,
+        fpu_ctx: *mut AirlockGuestFpuCtx,
         guest_xcr0: u64,
         guest_tsc_aux: u64,
         out_host_xcr0: *mut u64,
@@ -271,12 +296,25 @@ unsafe extern "C" {
     );
     pub fn airlock_kapi_guest_fpu_put(
         fpu_buf: *mut u8,
+        fpu_ctx: *mut AirlockGuestFpuCtx,
         host_xcr0: u64,
         host_tsc_aux: u64,
         guest_tsc_aux: u64,
         host_pkru: u32,
+        keep_vmx_hoist: bool,
     );
     pub fn airlock_kapi_host_xcr0_allow_mask() -> u64;
+    pub fn airlock_kapi_vcpu_preempt_register(storage: *mut c_void) -> bool;
+    pub fn airlock_kapi_vcpu_preempt_unregister(storage: *mut c_void);
+    pub fn airlock_kapi_vmx_hoist_flush();
+    pub fn airlock_kapi_halt_poll_params(
+        out_max_ns: *mut u64,
+        out_grow_start_ns: *mut u64,
+        out_grow: *mut u32,
+        out_shrink: *mut u32,
+    );
+    pub fn airlock_kapi_can_halt_poll() -> bool;
+    pub fn airlock_kapi_halt_poll_record(hit: bool);
 
     pub fn airlock_kapi_alloc_contig_pages(
         order: u32,

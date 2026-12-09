@@ -2,7 +2,9 @@
 // Per-vCPU `airlock-vcpu` kthread run loop, `airlock-rx` control worker kthread,
 // and Ring-3 -> Ring-0 `i2c_eventfd` wakeup router.
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -17,21 +19,74 @@ use vmm_core::host::{HvError, HvResult, MpState, VmAction, VmEntry, VmExit};
 use crate::arch::FastExit;
 use crate::host_impl::{LinuxCoreBridge, LinuxHvCore, VcpuSlot};
 use crate::kapi::{
-    airlock_kapi_cond_resched, airlock_kapi_guest_fpu_load, airlock_kapi_guest_fpu_put,
-    airlock_kapi_kthread_should_stop, airlock_kapi_need_resched,
-    airlock_kapi_vcpu_idle_wakeup_hint, AirlockVcpuSchedHint, KernelMutex, LockClass, WaitQueue,
-    WasmCallGuard,
+    airlock_kapi_can_halt_poll, airlock_kapi_cond_resched, airlock_kapi_guest_fpu_load,
+    airlock_kapi_guest_fpu_put, airlock_kapi_halt_poll_params, airlock_kapi_halt_poll_record,
+    airlock_kapi_kthread_should_stop, airlock_kapi_ktime_get_ns, airlock_kapi_need_resched,
+    airlock_kapi_vcpu_idle_wakeup_hint, airlock_kapi_vcpu_preempt_register,
+    airlock_kapi_vcpu_preempt_unregister, try_box, AirlockGuestFpuCtx, AirlockVcpuPreemptStorage,
+    AirlockVcpuSchedHint, KernelMutex, LockClass, WaitQueue, WasmCallGuard,
 };
 use crate::kerr;
 use crate::lapic::IpiAction;
 use crate::wasm_runtime::{LinuxWasmRuntime, RxWasmWorker, VcpuWasmWorker};
 
+/// Stack RAII guard registering `preempt_notifier` for the current `airlock-vcpu` kthread.
+/// Storage is heap-allocated so the `hlist_node` address remains pinned across moves.
+struct VcpuPreemptGuard {
+    storage: Option<Box<UnsafeCell<AirlockVcpuPreemptStorage>>>,
+    active: bool,
+}
+
+impl VcpuPreemptGuard {
+    #[inline]
+    fn new() -> Self {
+        let Ok(storage) = try_box(UnsafeCell::new(AirlockVcpuPreemptStorage::default())) else {
+            return Self {
+                storage: None,
+                active: false,
+            };
+        };
+        let active = unsafe { airlock_kapi_vcpu_preempt_register(storage.get() as *mut c_void) };
+        if !active {
+            return Self {
+                storage: None,
+                active: false,
+            };
+        }
+        Self {
+            storage: Some(storage),
+            active: true,
+        }
+    }
+
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for VcpuPreemptGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            if let Some(storage) = &self.storage {
+                unsafe {
+                    airlock_kapi_vcpu_preempt_unregister(storage.get() as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
 /// Hoists guest FPU/`XCR0`/`MSR_TSC_AUX` across contiguous non-sleeping Ring-0 fast exits.
-/// Note: `airlock_kapi_guest_fpu_load` calls `kernel_fpu_begin_mask(0)` (`fpregs_lock()`),
+/// Note: `airlock_kapi_guest_fpu_load` calls `kernel_fpu_begin_guest()` (`fpregs_lock()`),
 /// so `put()` MUST be called before any sleeping, rescheduling, page-faulting, or Wasm path.
 struct GuestFpuSession {
     loaded: bool,
+    keep_vmx_hoist: bool,
     fpu_buf: *mut u8,
+    fpu_ctx: *mut AirlockGuestFpuCtx,
     host_xcr0: u64,
     host_tsc_aux: u64,
     guest_tsc_aux: u64,
@@ -40,10 +95,12 @@ struct GuestFpuSession {
 
 impl GuestFpuSession {
     #[inline]
-    fn new() -> Self {
+    fn new(keep_vmx_hoist: bool) -> Self {
         Self {
             loaded: false,
+            keep_vmx_hoist,
             fpu_buf: core::ptr::null_mut(),
+            fpu_ctx: core::ptr::null_mut(),
             host_xcr0: 0,
             host_tsc_aux: 0,
             guest_tsc_aux: 0,
@@ -57,8 +114,8 @@ impl GuestFpuSession {
             return;
         }
         // Detach any migrated VMCS on remote CPUs before `airlock_kapi_guest_fpu_load()` enters
-        // `kernel_fpu_begin_mask()` (`local_bh_disable()` / `in_softirq()`).
-        let (fpu_buf, guest_xcr0, guest_tsc_aux) = {
+        // `kernel_fpu_begin_guest()` (`local_bh_disable()` / `in_softirq()`).
+        let (fpu_buf, fpu_ctx, guest_xcr0, guest_tsc_aux) = {
             let arch = slot.arch.lock();
             arch.prepare_cpu();
             arch.guest_fpu_params()
@@ -69,6 +126,7 @@ impl GuestFpuSession {
         unsafe {
             airlock_kapi_guest_fpu_load(
                 fpu_buf,
+                fpu_ctx,
                 guest_xcr0,
                 guest_tsc_aux,
                 &mut host_xcr0,
@@ -78,6 +136,7 @@ impl GuestFpuSession {
         }
         self.loaded = true;
         self.fpu_buf = fpu_buf;
+        self.fpu_ctx = fpu_ctx;
         self.host_xcr0 = host_xcr0;
         self.host_tsc_aux = host_tsc_aux;
         self.guest_tsc_aux = guest_tsc_aux;
@@ -98,10 +157,12 @@ impl GuestFpuSession {
         unsafe {
             airlock_kapi_guest_fpu_put(
                 self.fpu_buf,
+                self.fpu_ctx,
                 self.host_xcr0,
                 self.host_tsc_aux,
                 self.guest_tsc_aux,
                 self.host_pkru,
+                self.keep_vmx_hoist,
             );
         }
     }
@@ -110,6 +171,72 @@ impl GuestFpuSession {
 impl Drop for GuestFpuSession {
     fn drop(&mut self) {
         self.put();
+    }
+}
+
+#[inline]
+fn read_halt_poll_params() -> (u64, u64, u32, u32) {
+    let mut max_ns = 0u64;
+    let mut grow_start_ns = 0u64;
+    let mut grow = 0u32;
+    let mut shrink = 0u32;
+    unsafe {
+        airlock_kapi_halt_poll_params(&mut max_ns, &mut grow_start_ns, &mut grow, &mut shrink);
+    }
+    (max_ns, grow_start_ns, grow, shrink)
+}
+
+#[inline]
+fn shrink_halt_poll_ns(cur: u64, grow_start_ns: u64, shrink: u32) -> u64 {
+    if shrink == 0 {
+        0
+    } else {
+        let next = cur / (shrink as u64);
+        if next < grow_start_ns {
+            0
+        } else {
+            next
+        }
+    }
+}
+
+#[inline]
+fn grow_halt_poll_ns(cur: u64, max_poll_ns: u64, grow_start_ns: u64, grow: u32) -> u64 {
+    if max_poll_ns == 0 {
+        return 0;
+    }
+    if grow == 0 {
+        return cur;
+    }
+    let next = cur.saturating_mul(grow as u64).max(grow_start_ns);
+    next.min(max_poll_ns)
+}
+
+#[inline]
+fn update_halt_poll_ns(
+    cur: u64,
+    halt_ns: u64,
+    valid_wakeup: bool,
+    max_poll_ns: u64,
+    grow_start_ns: u64,
+    grow: u32,
+    shrink: u32,
+) -> u64 {
+    if max_poll_ns == 0 {
+        return 0;
+    }
+    let cur = cur.min(max_poll_ns);
+    if !valid_wakeup {
+        return shrink_halt_poll_ns(cur, grow_start_ns, shrink);
+    }
+    if halt_ns <= cur {
+        cur
+    } else if cur > 0 && halt_ns > max_poll_ns {
+        shrink_halt_poll_ns(cur, grow_start_ns, shrink)
+    } else if cur < max_poll_ns && halt_ns < max_poll_ns {
+        grow_halt_poll_ns(cur, max_poll_ns, grow_start_ns, grow)
+    } else {
+        cur
     }
 }
 
@@ -212,8 +339,13 @@ impl VcpuRunner {
 
     pub fn run_loop(&self) {
         let comm_offset = self.vcpu_wasm.lock().comm_offset;
-        let mut fpu = GuestFpuSession::new();
+        // Declare `preempt_guard` BEFORE `fpu` so `fpu` drops first (`airlock_kapi_guest_fpu_put`)
+        // before `VcpuPreemptGuard` unregisters `preempt_notifier`.
+        let preempt_guard = VcpuPreemptGuard::new();
+        let mut fpu = GuestFpuSession::new(preempt_guard.is_active());
         let mut sched_hint = AirlockVcpuSchedHint::default();
+        let mut halt_poll_ns = 0u64;
+        let mut halt_start_ns: Option<u64> = None;
 
         loop {
             if self.hv.shutting_down.load(Ordering::Acquire)
@@ -238,19 +370,26 @@ impl VcpuRunner {
 
                 match self.slot.lapic.mp_state() {
                     MpState::Uninitialized | MpState::InitReceived => {
+                        halt_start_ns = None;
                         self.slot.lapic.kick_wq.wait_timeout_ns(None);
                         continue;
                     }
-                    MpState::SipiReceived => continue,
+                    MpState::SipiReceived => {
+                        halt_start_ns = None;
+                        continue;
+                    }
                     MpState::Halted => {
                         self.slot.lapic.kick_wq.clear_kicked();
                         if self.hv.shutting_down.load(Ordering::Acquire)
                             || unsafe { airlock_kapi_kthread_should_stop() }
                         {
+                            halt_start_ns = None;
                             continue;
                         }
+                        let mut valid_wakeup = false;
                         if self.slot.lapic.has_pending_irr() {
                             self.slot.lapic.set_mp_state_local(MpState::Runnable);
+                            valid_wakeup = true;
                         } else {
                             let timeout = self.slot.lapic.active_timeout_ns();
                             if timeout != Some(0) {
@@ -259,7 +398,25 @@ impl VcpuRunner {
                             if self.slot.lapic.has_pending_irr() {
                                 self.slot.lapic.set_mp_state_local(MpState::Runnable);
                                 unsafe { airlock_kapi_vcpu_idle_wakeup_hint(&mut sched_hint) };
+                                valid_wakeup = true;
                             }
+                        }
+                        if let Some(start_ns) = halt_start_ns.take() {
+                            let (max_poll_ns, grow_start_ns, grow, shrink) =
+                                read_halt_poll_params();
+                            let halt_ns = unsafe { airlock_kapi_ktime_get_ns() }
+                                .saturating_sub(start_ns);
+                            halt_poll_ns = update_halt_poll_ns(
+                                halt_poll_ns,
+                                halt_ns,
+                                valid_wakeup,
+                                max_poll_ns,
+                                grow_start_ns,
+                                grow,
+                                shrink,
+                            );
+                        }
+                        if !valid_wakeup {
                             continue;
                         }
                     }
@@ -302,8 +459,45 @@ impl VcpuRunner {
                 }
                 FastExit::Hlt => {
                     if !self.slot.lapic.has_pending_irr() {
-                        fpu.put();
-                        self.slot.lapic.set_mp_state(MpState::Halted);
+                        let (max_poll_ns, _, _, _) = read_halt_poll_params();
+                        halt_poll_ns = halt_poll_ns.min(max_poll_ns);
+                        let start_ns = if max_poll_ns > 0 {
+                            unsafe { airlock_kapi_ktime_get_ns() }
+                        } else {
+                            0
+                        };
+                        let mut polled_hit = false;
+                        if halt_poll_ns > 0 && unsafe { airlock_kapi_can_halt_poll() } {
+                            let deadline = start_ns.saturating_add(halt_poll_ns);
+                            loop {
+                                if self.slot.lapic.has_pending_irr() {
+                                    polled_hit = true;
+                                    break;
+                                }
+                                if self.hv.shutting_down.load(Ordering::Acquire)
+                                    || unsafe { airlock_kapi_kthread_should_stop() }
+                                    || self.slot.lapic.mp_state() != MpState::Runnable
+                                    || !unsafe { airlock_kapi_can_halt_poll() }
+                                    || unsafe { airlock_kapi_ktime_get_ns() } >= deadline
+                                {
+                                    break;
+                                }
+                                core::hint::spin_loop();
+                            }
+                            unsafe { airlock_kapi_halt_poll_record(polled_hit) };
+                        }
+                        if !polled_hit
+                            && !(self.slot.lapic.active_timeout_ns() == Some(0)
+                                && self.slot.lapic.has_pending_irr())
+                        {
+                            halt_start_ns = if max_poll_ns > 0 {
+                                Some(start_ns)
+                            } else {
+                                None
+                            };
+                            fpu.put();
+                            self.slot.lapic.set_mp_state(MpState::Halted);
+                        }
                     }
                 }
                 FastExit::Shutdown => {

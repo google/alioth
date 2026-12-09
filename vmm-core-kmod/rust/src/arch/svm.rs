@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 // KVM-independent AMD-V (SVM) Ring-0 hardware virtualization backend for `airlock.ko`.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -20,7 +22,9 @@ use vmm_core::hw::reg::SegAccess;
 
 use super::FastExit;
 use crate::kapi::{
-    airlock_kapi_svm_asid_range, airlock_kapi_svm_run_slice, rdtsc_now, ContigPages,
+    airlock_kapi_guest_fpu_ctx_init, airlock_kapi_guest_fpu_ctx_invalidate,
+    airlock_kapi_svm_asid_range, airlock_kapi_svm_run_slice, rdtsc_now, try_box,
+    AirlockGuestFpuCtx, ContigPages,
 };
 use crate::kerr;
 use crate::lapic::VcpuLapic;
@@ -384,6 +388,7 @@ fn host_xcr0_allow_mask() -> u64 {
 pub struct SvmVcpu {
     vmcb_page: ContigPages,
     fpu_page: ContigPages,
+    fpu_ctx: Box<UnsafeCell<AirlockGuestFpuCtx>>,
     iopm_phys: u64,
     msrpm_phys: u64,
     asid: u32,
@@ -404,6 +409,9 @@ impl SvmVcpu {
     pub fn new(shared: &SvmSharedTables, npt_root_pa: u64) -> HvResult<Self> {
         let vmcb_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
         let fpu_page = ContigPages::alloc_order(0).map_err(|_| HvError::NoMemory)?;
+        let fpu_ctx =
+            try_box(UnsafeCell::new(AirlockGuestFpuCtx::default())).map_err(|_| HvError::NoMemory)?;
+        unsafe { airlock_kapi_guest_fpu_ctx_init(fpu_ctx.get()) };
 
         let raw_asid = NEXT_ASID.fetch_add(1, Ordering::Relaxed);
         let usable = shared
@@ -419,6 +427,7 @@ impl SvmVcpu {
         let mut vcpu = Self {
             vmcb_page,
             fpu_page,
+            fpu_ctx,
             iopm_phys: shared.iopm_phys,
             msrpm_phys: shared.msrpm_phys,
             asid,
@@ -450,6 +459,7 @@ impl SvmVcpu {
 
     fn reset_fpu_area(&mut self) {
         unsafe {
+            airlock_kapi_guest_fpu_ctx_invalidate(self.fpu_ctx.get());
             core::ptr::write_bytes(self.fpu_page.virt(), 0, 4096);
             // Architectural x87 FCW = 0x037f (+0) and SSE MXCSR = 0x1f80 (+24)
             (self.fpu_page.virt() as *mut u16).write(0x037f);
@@ -562,8 +572,13 @@ impl SvmVcpu {
     }
 
     #[inline]
-    pub fn guest_fpu_params(&self) -> (*mut u8, u64, u64) {
-        (self.fpu_page.virt(), self.guest_xcr0, self.guest_tsc_aux)
+    pub fn guest_fpu_params(&self) -> (*mut u8, *mut AirlockGuestFpuCtx, u64, u64) {
+        (
+            self.fpu_page.virt(),
+            self.fpu_ctx.get(),
+            self.guest_xcr0,
+            self.guest_tsc_aux,
+        )
     }
 
     pub fn apply_sipi(&mut self, start_page: u8, npt_root_pa: u64) {

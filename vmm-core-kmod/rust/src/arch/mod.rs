@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use vmm_core::host::abi::VcpuCommPage;
 use vmm_core::host::{HvArchFeature, HvError, HvResult, RegEntry};
 
-use crate::kapi::try_box;
+use crate::kapi::{try_box, AirlockGuestFpuCtx};
 use crate::lapic::VcpuLapic;
 use crate::stage2::{Stage2Format, Stage2Mmu};
 
@@ -117,7 +117,7 @@ impl ArchVcpu {
         }
     }
 
-    pub fn guest_fpu_params(&self) -> (*mut u8, u64, u64) {
+    pub fn guest_fpu_params(&self) -> (*mut u8, *mut AirlockGuestFpuCtx, u64, u64) {
         match self {
             Self::Svm(v) => v.guest_fpu_params(),
             Self::Vmx(v) => v.guest_fpu_params(),
