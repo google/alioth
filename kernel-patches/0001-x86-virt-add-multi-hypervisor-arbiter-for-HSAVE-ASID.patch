@@ -1,4 +1,4 @@
-From 53a55beb64c987dc635aa2e2b64839b0f956cc73 Mon Sep 17 00:00:00 2001
+From a28197c26834674880c562f56b376986edd7d6d9 Mon Sep 17 00:00:00 2001
 From: Peter Oskolkov <posk@google.com>
 Date: Mon, 7 Dec 2026 12:56:56 -0800
 Subject: [PATCH] x86/virt: add multi-hypervisor arbiter for HSAVE, ASID/VPID,
