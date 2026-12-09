@@ -130,7 +130,7 @@ fn test_vfio_pci_dev_creation_and_config() {
     let cmd_val = {
         let regions = mock.regions.read();
         let config_data = &regions[&VfioPciRegion::CONFIG.raw()].1;
-        u16::from_le_bytes(config_data[4..6].try_into().unwrap())
+        u16::from_le_bytes(*config_data[4..6].as_array().unwrap())
     };
     let expected_cmd = Command::IO | Command::MEM | Command::BUS_MASTER | Command::INTX_DISABLE;
     assert_eq!(cmd_val, expected_cmd.bits());
