@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -26,12 +28,14 @@ use crate::mem::{MemRegion, MemRegionType, Memory};
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::entropy::{EntropyConfig, EntropyFeature};
 use crate::virtio::dev::{
-    ActiveBackend, BackendEvent, Context, KickWorker, Register, StartParam, Virtio, WakeEvent,
-    WorkerCtl, WorkerParam, WorkerReport, WorkerState,
+    ActiveBackend, BackendEvent, Context, DevSpec, KickWorker, Register, StartParam, Virtio,
+    VirtioDevice, WakeEvent, WorkerCtl, WorkerParam, WorkerReport, WorkerState,
 };
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::{Queue, VirtQueue};
-use crate::virtio::tests::{MEM_SIZE, TestIrqSender, TestWorker, fixture_ram_bus};
+use crate::virtio::tests::{MEM_SIZE, TestIrqSender, TestWorker, fixture_queues, fixture_ram_bus};
+#[cfg(target_os = "linux")]
+use crate::virtio::vu::conn::VuChannel;
 use crate::virtio::worker::mio::{ActiveMio, Mio, VirtioMio};
 use crate::virtio::{DeviceId, Error, IrqSender, Result, VirtioFeature, error};
 
@@ -68,6 +72,11 @@ struct FakeDev {
     activations: Arc<AtomicU32>,
     /// Counts the calls to [`VirtioMio::reset`].
     resets: Arc<AtomicU32>,
+    /// Feature bits reported by [`Virtio::feature`].
+    feature: u128,
+    /// Counts `set_vu_channel` calls on Linux.
+    #[cfg(target_os = "linux")]
+    vu_channels: Arc<AtomicU32>,
 }
 
 impl Virtio for FakeDev {
@@ -95,7 +104,7 @@ impl Virtio for FakeDev {
     }
 
     fn feature(&self) -> u128 {
-        0
+        self.feature
     }
 
     fn spawn_worker<S>(self, param: WorkerParam<S>) -> Result<(JoinHandle<()>, Arc<Notifier>)>
@@ -103,6 +112,11 @@ impl Virtio for FakeDev {
         S: IrqSender,
     {
         Mio::spawn_worker(self, param)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_vu_channel(&mut self, _channel: Arc<VuChannel>) {
+        self.vu_channels.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -596,4 +610,171 @@ fn test_worker_failure_until_reset() {
     let seq = ctl.request_reset();
     report_tx.send(WorkerReport::ResetDone { seq }).unwrap();
     assert!(!ctl.failed());
+}
+
+struct FakeDevSpec;
+
+impl DevSpec for FakeDevSpec {
+    type Device = FakeDev;
+
+    fn build(self, _name: impl Into<Arc<str>>) -> Result<Self::Device> {
+        Ok(FakeDev::default())
+    }
+}
+
+#[test]
+fn test_virtio_device_new_mem_update_kick_and_defaults() {
+    let spec = FakeDevSpec;
+    assert!(!spec.needs_mem_shared_fd());
+    let dev = spec.build("fake").unwrap();
+    assert!(dev.shared_mem_regions().is_none());
+    assert!(dev.mem_update_callback().is_none());
+    assert!(dev.mem_change_callback().is_none());
+
+    let memory = Memory::new();
+    let add_ram = |gpa, size| {
+        let pages = ArcMemPages::from_anonymous(size, None, None).unwrap();
+        let region = MemRegion::with_ram(pages, MemRegionType::Ram);
+        memory.add_region(gpa, Arc::new(region)).unwrap();
+    };
+    add_ram(0, MEM_SIZE);
+
+    // restricted_memory = true forces ACCESS_PLATFORM on; false forces it off.
+    let dev_restricted = FakeDev {
+        feature: VirtioFeature::VERSION_1.bits(),
+        ..Default::default()
+    };
+    let vdev_r =
+        VirtioDevice::<TestIrqSender>::new("dev-r", dev_restricted, memory.ram_bus(), true)
+            .unwrap();
+    assert_ne!(
+        vdev_r.device_feature & VirtioFeature::ACCESS_PLATFORM.bits(),
+        0
+    );
+    drop(vdev_r);
+
+    let dev_open = FakeDev {
+        feature: VirtioFeature::VERSION_1.bits() | VirtioFeature::ACCESS_PLATFORM.bits(),
+        ..Default::default()
+    };
+    let activations = dev_open.activations.clone();
+    let vdev =
+        VirtioDevice::<TestIrqSender>::new("dev-open", dev_open, memory.ram_bus(), false).unwrap();
+    assert_eq!(
+        vdev.device_feature & VirtioFeature::ACCESS_PLATFORM.bits(),
+        0
+    );
+    assert_eq!(vdev.id, DeviceId::ENTROPY);
+    assert_eq!(vdev.queue_regs.len(), 1);
+    memory
+        .register_update_callback(vdev.mem_update_kick())
+        .unwrap();
+
+    // Configure queue 0 rings in guest RAM and start the worker.
+    let template = fixture_queues(1);
+    vdev.queue_regs[0]
+        .desc
+        .store(template[0].desc.load(Ordering::Relaxed), Ordering::Relaxed);
+    vdev.queue_regs[0].driver.store(
+        template[0].driver.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    vdev.queue_regs[0].device.store(
+        template[0].device.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    vdev.queue_regs[0].enabled.store(true, Ordering::Relaxed);
+
+    assert!(vdev.ctl.wake(WakeEvent::Start {
+        param: StartParam {
+            feature: VirtioFeature::VERSION_1.bits(),
+            irq_sender: Arc::new(TestIrqSender::default()),
+            notifiers: None,
+        },
+    }));
+    let deadline = Instant::now() + TIMEOUT;
+    while activations.load(Ordering::Acquire) < 1 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Memory hotplug kicks the idle worker so it releases the old Ram layout.
+    let old_ram = Arc::downgrade(&memory.ram_bus().load());
+    add_ram(4 << 20, 1 << 20);
+    let deadline = Instant::now() + TIMEOUT;
+    while old_ram.strong_count() > 0 {
+        assert!(Instant::now() < deadline, "old layout still alive");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    drop(vdev);
+    assert_matches!(memory.remove_region(4 << 20), Ok(_));
+}
+
+#[test]
+fn test_worker_packed_queue_duplicate_start_and_pre_start_notify() {
+    let worker = FakeWorker::spawn();
+
+    // Notify before start logs an error and does not prevent starting later.
+    worker.worker.notify(0);
+
+    // Start with RING_PACKED | EVENT_IDX to exercise PackedQueue worker path.
+    let packed_feat =
+        (VirtioFeature::VERSION_1 | VirtioFeature::RING_PACKED | VirtioFeature::EVENT_IDX).bits();
+    worker.worker.start(packed_feat, None);
+    worker.wait_activations(1);
+
+    // Duplicate Start while Running is ignored without re-activating the device.
+    worker.worker.start(packed_feat, None);
+    worker.reset();
+    assert_eq!(worker.activations.load(Ordering::Acquire), 1);
+    assert_eq!(worker.resets(), 1);
+    worker.shutdown();
+}
+
+#[test]
+fn test_worker_ctl_stale_reset_done_is_ignored() {
+    let (event_tx, _event_rx) = flume::unbounded();
+    let (report_tx, report_rx) = flume::unbounded();
+    let notifier = Arc::new(Notifier::new().unwrap());
+    let ctl = WorkerCtl::<TestIrqSender>::new("fake".into(), event_tx, notifier, report_rx);
+
+    let seq1 = ctl.request_reset();
+    let seq2 = ctl.request_reset();
+    let seq3 = ctl.request_reset();
+    report_tx
+        .send(WorkerReport::ResetDone { seq: seq3 })
+        .unwrap();
+    report_tx
+        .send(WorkerReport::ResetDone { seq: seq1 })
+        .unwrap();
+    assert!(ctl.poll_reset(seq1));
+    assert!(ctl.poll_reset(seq2));
+    assert!(ctl.poll_reset(seq3));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_worker_vu_channel_before_and_after_start() {
+    let dev = FakeDev::default();
+    let vu_channels = dev.vu_channels.clone();
+    let worker = FakeWorker::spawn_dev(dev, Arc::new(fixture_ram_bus()));
+
+    let (a1, _b1) = UnixStream::pair().unwrap();
+    assert!(worker.worker.ctl.wake(WakeEvent::VuChannel {
+        channel: Arc::new(VuChannel { conn: a1 }),
+    }));
+    worker.start();
+    worker.wait_activations(1);
+
+    let (a2, _b2) = UnixStream::pair().unwrap();
+    assert!(worker.worker.ctl.wake(WakeEvent::VuChannel {
+        channel: Arc::new(VuChannel { conn: a2 }),
+    }));
+    let deadline = Instant::now() + TIMEOUT;
+    while vu_channels.load(Ordering::Acquire) < 2 {
+        assert!(Instant::now() < deadline, "VuChannel not delivered");
+        thread::sleep(Duration::from_millis(1));
+    }
+    worker.shutdown();
 }
