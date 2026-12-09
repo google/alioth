@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rstest::rstest;
+use zerocopy::{Immutable, IntoBytes};
 
 use super::{Action, Mmio, MmioBus};
 use crate::mem::Result;
@@ -122,4 +123,32 @@ fn test_mmio_bus_write(
     let mmio_bus = fixture_mmio_bus();
     assert!(mmio_bus.write(addr, size, val).is_ok());
     assert_eq!(mmio_bus.read(addr, 8).unwrap(), expected);
+}
+
+#[repr(C)]
+#[derive(Debug, Immutable, IntoBytes)]
+struct RoRegs {
+    a: u32,
+    b: u32,
+}
+
+impl_mmio_for_zerocopy!(RoRegs);
+
+#[test]
+fn test_impl_mmio_for_zerocopy() {
+    let regs = RoRegs {
+        a: 0x4433_2211,
+        b: 0x8877_6655,
+    };
+    assert_eq!(regs.size(), 8);
+    assert_eq!(regs.read(0, 1).unwrap(), 0x11);
+    assert_eq!(regs.read(2, 2).unwrap(), 0x4433);
+    assert_eq!(regs.read(4, 4).unwrap(), 0x8877_6655);
+    assert_eq!(regs.read(0, 8).unwrap(), 0x8877_6655_4433_2211);
+    // Unsupported access width and out-of-bounds offset safely return 0.
+    assert_eq!(regs.read(0, 3).unwrap(), 0);
+    assert_eq!(regs.read(6, 4).unwrap(), 0);
+    // Writes to read-only zerocopy registers are no-ops.
+    assert!(matches!(regs.write(0, 4, 0xdead_beef), Ok(Action::None)));
+    assert_eq!(regs.read(0, 4).unwrap(), 0x4433_2211);
 }
