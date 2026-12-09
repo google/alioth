@@ -13,22 +13,29 @@
 // limitations under the License.
 
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
 use std::mem::size_of;
+use std::path::Path;
 use std::sync::Arc;
 
 use assert_matches::assert_matches;
 use libc::{PROT_READ, PROT_WRITE};
 use parking_lot::Mutex;
 use rstest::rstest;
+use serde::Deserialize;
+use serde::de::value::{Error as DeValueError, StrDeserializer};
 use tempfile::TempDir;
 
+use crate::device::Pause;
 use crate::device::fw_cfg::arch::tests as arch_tests;
 use crate::device::fw_cfg::{
-    FW_CFG_FILE_DIR, FW_CFG_FILE_FIRST, FW_CFG_INITRD_SIZE, FW_CFG_SIGNATURE, FwCfg, FwCfgContent,
-    FwCfgDmaAccess, FwCfgItem, HardwareInfoHeader, HardwareInfoType, HostBridgeFlags,
-    HostBridgeInfo,
+    FW_CFG_CMDLINE_DATA, FW_CFG_CMDLINE_SIZE, FW_CFG_FILE_DIR, FW_CFG_FILE_FIRST,
+    FW_CFG_INITRD_DATA, FW_CFG_INITRD_SIZE, FW_CFG_NB_CPUS, FW_CFG_RAM_SIZE, FW_CFG_SIGNATURE,
+    FwCfg, FwCfgContent, FwCfgContentSpec, FwCfgDmaAccess, FwCfgItem, FwCfgItemSpec,
+    HardwareInfoHeader, HardwareInfoType, HostBridgeFlags, HostBridgeInfo,
 };
+use crate::firmware::acpi::AcpiTable;
+use crate::firmware::acpi::bindings::{AcpiTableRsdp, RSDP_REVISION, SIG_RSDP};
 use crate::mem::mapped::{ArcMemPages, RamBus};
 
 fn create_file_with_content(content: &str) -> io::Result<File> {
@@ -389,4 +396,176 @@ fn test_fw_cfg_add_item_replaces_existing() {
     };
     assert_eq!(run_dma(&dev, &bus, dma_gpa, &read_item), 0);
     assert_eq!(bus.read_t::<[u8; 7]>(buf_gpa).unwrap(), *b"updated");
+}
+
+#[test]
+fn test_fw_cfg_known_items_acpi_and_pause() {
+    let dir = TempDir::new().unwrap();
+    let initrd_path = dir.path().join("initrd.cpio");
+    fs::write(&initrd_path, b"initrd-bytes").unwrap();
+
+    let bus = create_test_ram_bus();
+    let mut fw_cfg = FwCfg::new(bus.clone(), vec![]).unwrap();
+    fw_cfg.add_ram_size(4 << 30);
+    fw_cfg.add_cpu_count(8);
+    fw_cfg.add_initramfs_data(&initrd_path).unwrap();
+    fw_cfg.add_kernel_cmdline("console=ttyS0").unwrap();
+
+    // Missing initramfs and NUL-containing cmdline return errors.
+    assert!(
+        fw_cfg
+            .add_initramfs_data(&dir.path().join("missing"))
+            .is_err()
+    );
+    assert_eq!(
+        fw_cfg.add_kernel_cmdline("bad\0arg").unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let rsdp = AcpiTableRsdp {
+        signature: SIG_RSDP,
+        oem_id: *b"ALIOTH",
+        revision: RSDP_REVISION,
+        length: size_of::<AcpiTableRsdp>() as u32,
+        ..Default::default()
+    };
+    fw_cfg
+        .add_acpi(AcpiTable {
+            rsdp,
+            tables: vec![0u8; 36],
+            table_pointers: vec![],
+            table_checksums: vec![],
+        })
+        .unwrap();
+
+    let dev = Mutex::new(fw_cfg);
+    assert_matches!(dev.pause(), Ok(()));
+    assert_matches!(dev.resume(), Ok(()));
+
+    let dma_gpa = 0x1000;
+    let buf_gpa = 0x1100;
+    let dma_read = |sel: u16, len: u32| {
+        let access = FwCfgDmaAccess {
+            control: (((sel as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+            length: len.into(),
+            address: buf_gpa.into(),
+        };
+        assert_eq!(run_dma(&dev, &bus, dma_gpa, &access), 0);
+    };
+
+    dma_read(FW_CFG_RAM_SIZE, 8);
+    assert_eq!(bus.read_t::<u64>(buf_gpa).unwrap(), 4 << 30);
+
+    dma_read(FW_CFG_NB_CPUS, 2);
+    assert_eq!(bus.read_t::<u16>(buf_gpa).unwrap(), 8);
+
+    dma_read(FW_CFG_INITRD_SIZE, 4);
+    assert_eq!(bus.read_t::<u32>(buf_gpa).unwrap(), 12);
+    dma_read(FW_CFG_INITRD_DATA, 12);
+    assert_eq!(bus.read_t::<[u8; 12]>(buf_gpa).unwrap(), *b"initrd-bytes");
+
+    dma_read(FW_CFG_CMDLINE_SIZE, 4);
+    assert_eq!(bus.read_t::<u32>(buf_gpa).unwrap(), 14);
+    dma_read(FW_CFG_CMDLINE_DATA, 14);
+    assert_eq!(
+        bus.read_t::<[u8; 14]>(buf_gpa).unwrap(),
+        *b"console=ttyS0\0"
+    );
+
+    // add_acpi registered 3 files in FW_CFG_FILE_DIR.
+    dma_read(FW_CFG_FILE_DIR, 4);
+    let count = u32::from_be(bus.read_t::<u32>(buf_gpa).unwrap());
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn test_fw_cfg_dma_error_paths() {
+    let bus = create_test_ram_bus();
+    let dev = Mutex::new(FwCfg::new(bus.clone(), vec![]).unwrap());
+    let dma_gpa = 0x1000;
+    let buf_gpa = 0x1100;
+
+    // Nonexistent selector returns error bit.
+    let bad_sel = FwCfgDmaAccess {
+        control: ((((FW_CFG_FILE_FIRST + 99) as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+        length: 4u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &bad_sel), 1);
+
+    // Unmapped destination buffer GPA returns error bit without panicking.
+    let bad_dest = FwCfgDmaAccess {
+        control: (((FW_CFG_SIGNATURE as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+        length: 4u32.into(),
+        address: 0xdead_0000u64.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &bad_dest), 1);
+
+    // Empty control word (no read/write/skip/select) sets error bit.
+    let empty_ctrl = FwCfgDmaAccess {
+        control: 0u32.into(),
+        length: 4u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &empty_ctrl), 1);
+
+    // Unmapped DMA descriptor GPA logs error and resets dma_address so subsequent DMA works.
+    arch_tests::trigger_dma(&dev, 0xdead_0000);
+    let valid_read = FwCfgDmaAccess {
+        control: (((FW_CFG_SIGNATURE as u32) << 16) | (1 << 3) | (1 << 1)).into(),
+        length: 4u32.into(),
+        address: buf_gpa.into(),
+    };
+    assert_eq!(run_dma(&dev, &bus, dma_gpa, &valid_read), 0);
+    assert_eq!(bus.read_t::<[u8; 4]>(buf_gpa).unwrap(), *b"QEMU");
+}
+
+#[test]
+fn test_fw_cfg_item_spec_serde_and_build() {
+    let dir = TempDir::new().unwrap();
+    let file_path = dir.path().join("payload.bin");
+    fs::write(&file_path, b"from-file").unwrap();
+
+    // Valid string & file specs.
+    let str_spec: FwCfgItemSpec = serde_aco::from_arg("name=opt/str,string=hello").unwrap();
+    assert_eq!(
+        str_spec,
+        FwCfgItemSpec {
+            name: "opt/str".to_owned(),
+            content: FwCfgContentSpec::String("hello".to_owned()),
+        }
+    );
+    let item = str_spec.build().unwrap();
+    assert_eq!(item.name, "opt/str");
+    assert_eq!(item.content.size().unwrap(), 5);
+
+    let file_spec = FwCfgItemSpec {
+        name: "opt/file".to_owned(),
+        content: FwCfgContentSpec::File(file_path.into_boxed_path()),
+    };
+    let item = file_spec.build().unwrap();
+    assert_eq!(item.content.size().unwrap(), 9);
+    assert_eq!(item.content.read(0), Some(b'f'));
+
+    let missing_spec = FwCfgItemSpec {
+        name: "opt/missing".to_owned(),
+        content: FwCfgContentSpec::File(Path::new("/nonexistent/fw_cfg_file").into()),
+    };
+    assert!(missing_spec.build().is_err());
+
+    // Deserialization validation errors.
+    for bad in [
+        "name=a,name=b,string=x",
+        "name=a,string=x,string=y",
+        "name=a,file=x,file=y",
+        "name=a,string=x,file=y",
+        "string=x",
+        "name=a",
+    ] {
+        assert!(serde_aco::from_arg::<FwCfgItemSpec>(bad).is_err(), "{bad}");
+    }
+
+    // Non-map input exercises SpecVisitor::expecting.
+    let de = StrDeserializer::<DeValueError>::new("not-a-struct");
+    assert!(FwCfgItemSpec::deserialize(de).is_err());
 }
