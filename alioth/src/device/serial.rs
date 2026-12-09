@@ -26,6 +26,11 @@ use crate::hv::MsiSender;
 use crate::mem::emulated::{Action, Mmio};
 use crate::{bitflags, mem};
 
+// RX FIFO depth of a 16550A UART. Bytes arriving while the FIFO is full are
+// dropped and LSR.OVERRUN_ERROR is asserted, preventing a guest from growing
+// the host-side VecDeque without bound.
+const FIFO_SIZE: usize = 16;
+
 const TX_HOLDING_REGISTER: u64 = 0x0;
 const RX_BUFFER_REGISTER: u64 = 0x0;
 const DIVISOR_LATCH_LSB: u64 = 0x0;
@@ -178,7 +183,19 @@ impl SerialReg {
     pub fn new() -> Self {
         SerialReg {
             line_status: LineStatus::TX_EMPTY | LineStatus::TX_HOLDING_REGISTER_EMPTY,
+            data: VecDeque::with_capacity(FIFO_SIZE),
             ..Default::default()
+        }
+    }
+
+    fn push_rx(&mut self, bytes: &[u8]) {
+        let room = FIFO_SIZE.saturating_sub(self.data.len());
+        if bytes.len() > room {
+            self.line_status |= LineStatus::OVERRUN_ERROR;
+        }
+        self.data.extend(&bytes[..bytes.len().min(room)]);
+        if !self.data.is_empty() {
+            self.line_status |= LineStatus::DATA_READY;
         }
     }
 }
@@ -224,7 +241,11 @@ where
             }
             LINE_CONTROL_REGISTER => reg.line_control.0,
             MODEM_CONTROL_REGISTER => reg.modem_control.0,
-            LINE_STATUS_REGISTER => reg.line_status.bits(),
+            LINE_STATUS_REGISTER => {
+                let ret = reg.line_status.bits();
+                reg.line_status.remove(LineStatus::OVERRUN_ERROR);
+                ret
+            }
             MODEM_STATUS_REGISTER => reg.modem_status,
             SCRATCH_REGISTER => reg.scratch,
             _ => {
@@ -247,7 +268,7 @@ where
             }
             TX_HOLDING_REGISTER => {
                 if reg.modem_control.loop_back() {
-                    reg.data.push_back(byte);
+                    reg.push_rx(&[byte]);
                     if reg
                         .interrupt_enable
                         .contains(InterruptEnable::RECEIVED_DATA_AVAILABLE)
@@ -255,7 +276,6 @@ where
                         reg.interrupt_identification.set_rx_data_available();
                         self.send_irq();
                     }
-                    reg.line_status |= LineStatus::DATA_READY;
                 } else {
                     let _ = self.console.as_ref().write(&[byte]);
                     if reg
@@ -318,8 +338,11 @@ struct SerialRecv<M: MsiSender> {
 
 impl<M: MsiSender> UartRecv for SerialRecv<M> {
     fn receive(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         let mut reg = self.reg.lock();
-        reg.data.extend(bytes);
+        reg.push_rx(bytes);
         if reg
             .interrupt_enable
             .contains(InterruptEnable::RECEIVED_DATA_AVAILABLE)
@@ -329,7 +352,6 @@ impl<M: MsiSender> UartRecv for SerialRecv<M> {
                 log::error!("{}: sending interrupt: {e:?}", self.name);
             }
         }
-        reg.line_status |= LineStatus::DATA_READY;
     }
 }
 
