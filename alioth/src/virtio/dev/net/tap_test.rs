@@ -29,12 +29,11 @@ use zerocopy::IntoBytes;
 
 use crate::device::net::MacAddr;
 use crate::mem::mapped::{Ram, RamBus};
-use crate::virtio::Error;
-use crate::virtio::dev::DevSpec;
 use crate::virtio::dev::net::tap::{MAX_QUEUE_PAIRS, MIN_MTU, Net, TapNetSpec};
 use crate::virtio::dev::net::{
     CtrlAck, CtrlClass, CtrlHdr, CtrlMq, CtrlMqParisSet, NetConfig, NetFeature,
 };
+use crate::virtio::dev::{DevSpec, Virtio};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
 use crate::virtio::queue::{DescChain, Queue, QueueReg, Status, VirtQueue};
@@ -42,6 +41,7 @@ use crate::virtio::tests::{self, DATA_ADDR, TestIrqSender};
 use crate::virtio::worker::WorkerApi;
 use crate::virtio::worker::io_uring::{BufferAction, VirtioIoUring};
 use crate::virtio::worker::mio::{ActiveMio, VirtioMio};
+use crate::virtio::{DeviceId, Error, FEATURE_BUILT_IN};
 
 const WRITABLE_ADDR: u64 = DATA_ADDR + 4096;
 
@@ -715,4 +715,327 @@ fn test_io_uring_no_ctrl_vq() {
     assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(tq.read_ack(ack2_gpa), 0xff);
     assert_eq!(tq.read_ack(ack8_gpa), 0xff);
+}
+#[test]
+fn test_net_metadata() {
+    let mut net = fixture_net(3, 1, WorkerApi::Mio);
+    assert_eq!(net.id(), DeviceId::NET);
+    assert_eq!(net.name(), "test-net");
+    assert_eq!(net.config().mtu, 1500);
+    assert_eq!(net.config().max_queue_pairs, 3);
+    assert_eq!(net.num_queues(), 7);
+    assert_ne!(net.feature() & FEATURE_BUILT_IN, 0);
+    assert_ne!(net.feature() & NetFeature::CTRL_VQ.bits(), 0);
+
+    // Without CTRL_VQ, num_queues is 2 * max_queue_pairs.
+    net.feature.remove(NetFeature::CTRL_VQ);
+    assert_eq!(net.num_queues(), 6);
+}
+
+#[test]
+fn test_handle_ctrl_queue() {
+    let mut net = fixture_net(3, 3, WorkerApi::Mio);
+    net.driver_feature = NetFeature::CTRL_VQ | NetFeature::MQ;
+    let mut builder = ChainBuilder::new();
+
+    // Valid shrink: 3 -> 2 -> 1 pairs.
+    for target in [2u16, 1] {
+        let hdr = CtrlHdr {
+            class: CtrlClass::MQ,
+            command: CtrlMq::VQ_PARIS_SET.raw(),
+        };
+        let body = CtrlMqParisSet {
+            virtq_pairs: target,
+        };
+        let (mut chain, w_descs) = builder.build(&[hdr.as_bytes(), body.as_bytes()], &[1]);
+        assert_eq!(net.handle_ctrl_queue(&mut chain, None).unwrap(), 1);
+        let mut ack = [0u8; 1];
+        builder.ram.read(w_descs[0].0, &mut ack).unwrap();
+        assert_eq!(CtrlAck::from(ack[0]), CtrlAck::OK);
+        assert_eq!(net.tap_sockets.len(), target as usize);
+    }
+
+    // Invalid pair counts (0 and > max_queue_pairs) -> CtrlAck::ERR.
+    for bad_pairs in [0u16, 4] {
+        let hdr = CtrlHdr {
+            class: CtrlClass::MQ,
+            command: CtrlMq::VQ_PARIS_SET.raw(),
+        };
+        let body = CtrlMqParisSet {
+            virtq_pairs: bad_pairs,
+        };
+        let (mut chain, w_descs) = builder.build(&[hdr.as_bytes(), body.as_bytes()], &[1]);
+        assert_eq!(net.handle_ctrl_queue(&mut chain, None).unwrap(), 1);
+        let mut ack = [0u8; 1];
+        builder.ram.read(w_descs[0].0, &mut ack).unwrap();
+        assert_eq!(CtrlAck::from(ack[0]), CtrlAck::ERR);
+        assert_eq!(net.tap_sockets.len(), 1);
+    }
+
+    // Unknown command in CtrlClass::MQ and unknown CtrlClass -> CtrlAck::ERR.
+    for hdr in [
+        CtrlHdr {
+            class: CtrlClass::MQ,
+            command: 0xff,
+        },
+        CtrlHdr {
+            class: CtrlClass(0xff),
+            command: 0,
+        },
+    ] {
+        let (mut chain, w_descs) = builder.build(&[hdr.as_bytes()], &[1]);
+        assert_eq!(net.handle_ctrl_queue(&mut chain, None).unwrap(), 1);
+        let mut ack = [0u8; 1];
+        builder.ram.read(w_descs[0].0, &mut ack).unwrap();
+        assert_eq!(CtrlAck::from(ack[0]), CtrlAck::ERR);
+    }
+
+    // Malformed descriptor chains -> InvalidBuffer.
+    let valid_hdr = CtrlHdr {
+        class: CtrlClass::MQ,
+        command: CtrlMq::VQ_PARIS_SET.raw(),
+    };
+    {
+        let (mut chain, _) = builder.build(&[], &[1]);
+        assert_matches!(
+            net.handle_ctrl_queue(&mut chain, None),
+            Err(Error::InvalidBuffer { .. })
+        );
+    }
+    {
+        let (mut chain, _) = builder.build(&[&[0u8; 1]], &[1]);
+        assert_matches!(
+            net.handle_ctrl_queue(&mut chain, None),
+            Err(Error::InvalidBuffer { .. })
+        );
+    }
+    {
+        let (mut chain, _) = builder.build(&[valid_hdr.as_bytes()], &[]);
+        assert_matches!(
+            net.handle_ctrl_queue(&mut chain, None),
+            Err(Error::InvalidBuffer { .. })
+        );
+    }
+    {
+        let (mut chain, _) = builder.build(&[valid_hdr.as_bytes()], &[1]);
+        assert_matches!(
+            net.handle_ctrl_queue(&mut chain, None),
+            Err(Error::InvalidBuffer { .. })
+        );
+    }
+}
+
+#[test]
+fn test_mio_rx_tx_ctrl_and_events() {
+    let (mut net, peers) = fixture_net_with_peers(2, 2, WorkerApi::Mio, true);
+    net.driver_feature = NetFeature::CTRL_VQ | NetFeature::MQ;
+    let ram_bus = Arc::new(tests::fixture_ram_bus());
+    let ram = ram_bus.load();
+    let regs = tests::fixture_queues(5);
+    let mut queues: Box<_> = regs
+        .iter()
+        .map(|reg| Queue::<SplitQueue>::new(reg, ram_bus.clone(), false).unwrap())
+        .collect();
+    let mut guest_qs: Vec<_> = regs
+        .iter()
+        .map(|reg| GuestQueue::split(reg, &ram))
+        .collect();
+
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+    let mut poll = Poll::new().unwrap();
+    poll.registry()
+        .register(
+            &mut SourceFd(&net.tap_sockets[0].as_raw_fd()),
+            Token(0),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .unwrap();
+
+    let mut active_mio = ActiveMio {
+        queues: &mut queues,
+        irq_sender: &irq_sender,
+        notifiers: &[],
+        poll: &mut poll,
+    };
+
+    // TX on queue 1 with two readable descriptors -> peer receives concatenated frame.
+    ram.write(DATA_ADDR, b"eth-hdr:").unwrap();
+    ram.write(DATA_ADDR + 64, b"payload").unwrap();
+    let tx_id = guest_qs[1].add_desc(&[(DATA_ADDR, 8), (DATA_ADDR + 64, 7)], &[]);
+    VirtioMio::handle_queue(&mut net, 1, &mut active_mio).unwrap();
+    assert_eq!(irq_rx.try_recv(), Ok(1));
+    assert_eq!(guest_qs[1].get_used().unwrap().id, tx_id);
+    let mut recv_buf = [0u8; 32];
+    let n = peers[0].recv(&mut recv_buf).unwrap();
+    assert_eq!(&recv_buf[..n], b"eth-hdr:payload");
+
+    // RX on queue 0 when no packet is ready -> WouldBlock defers without IRQ.
+    let rx_id = guest_qs[0].add_desc(&[], &[(WRITABLE_ADDR, 6), (WRITABLE_ADDR + 64, 10)]);
+    VirtioMio::handle_queue(&mut net, 0, &mut active_mio).unwrap();
+    assert!(irq_rx.is_empty());
+
+    // Peer sends a packet -> mio readable event triggers handle_event and completes RX.
+    peers[0].send(b"hello-guest-rx").unwrap();
+    let mut events = Events::with_capacity(4);
+    active_mio
+        .poll
+        .poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    let ev = events
+        .iter()
+        .find(|e| e.token() == Token(0) && e.is_readable())
+        .unwrap();
+    VirtioMio::handle_event(&mut net, ev, &mut active_mio).unwrap();
+    assert_eq!(irq_rx.try_recv(), Ok(0));
+    let used = guest_qs[0].get_used().unwrap();
+    assert_eq!((used.id, used.len), (rx_id, 14));
+    let mut part1 = [0u8; 6];
+    let mut part2 = [0u8; 8];
+    ram.read(WRITABLE_ADDR, &mut part1).unwrap();
+    ram.read(WRITABLE_ADDR + 64, &mut part2).unwrap();
+    assert_eq!(&part1, b"hello-");
+    assert_eq!(&part2, b"guest-rx");
+
+    // Ctrl queue (index 4): shrink active queue pairs from 2 -> 1.
+    let hdr = CtrlHdr {
+        class: CtrlClass::MQ,
+        command: CtrlMq::VQ_PARIS_SET.raw(),
+    };
+    let body = CtrlMqParisSet { virtq_pairs: 1 };
+    ram.write(DATA_ADDR, hdr.as_bytes()).unwrap();
+    ram.write(DATA_ADDR + 64, body.as_bytes()).unwrap();
+    ram.write(WRITABLE_ADDR, &[0xff]).unwrap();
+    let ctrl_id = guest_qs[4].add_desc(
+        &[
+            (DATA_ADDR, size_of::<CtrlHdr>() as u32),
+            (DATA_ADDR + 64, size_of::<CtrlMqParisSet>() as u32),
+        ],
+        &[(WRITABLE_ADDR, 1)],
+    );
+    VirtioMio::handle_queue(&mut net, 4, &mut active_mio).unwrap();
+    assert_eq!(irq_rx.try_recv(), Ok(4));
+    assert_eq!(guest_qs[4].get_used().unwrap().id, ctrl_id);
+    assert_eq!(net.tap_sockets.len(), 1);
+
+    // Out-of-range queue index & inactive tap queue pair (q=2 -> pair 1) log and succeed.
+    VirtioMio::handle_queue(&mut net, 99, &mut active_mio).unwrap();
+    VirtioMio::handle_queue(&mut net, 2, &mut active_mio).unwrap();
+
+    // Event with token pointing to missing tap socket (token 1) and missing queue (token 99).
+    let (s1, p1) = UnixDatagram::pair().unwrap();
+    p1.send(b"x").unwrap();
+    active_mio
+        .poll
+        .registry()
+        .register(
+            &mut SourceFd(&s1.as_raw_fd()),
+            Token(1),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .unwrap();
+    let (s2, p2) = UnixDatagram::pair().unwrap();
+    p2.send(b"y").unwrap();
+    active_mio
+        .poll
+        .registry()
+        .register(
+            &mut SourceFd(&s2.as_raw_fd()),
+            Token(99),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .unwrap();
+    active_mio
+        .poll
+        .poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    for ev in events.iter() {
+        VirtioMio::handle_event(&mut net, ev, &mut active_mio).unwrap();
+    }
+    // Also exercise disabled RX queue (None) on readable event.
+    active_mio.queues[0] = None;
+    peers[0].send(b"z").unwrap();
+    active_mio
+        .poll
+        .poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    for ev in events.iter() {
+        VirtioMio::handle_event(&mut net, ev, &mut active_mio).unwrap();
+    }
+}
+
+#[test]
+fn test_io_uring_rx_tx_ctrl_and_error_cqe() {
+    let (mut net, mut peers) = fixture_net_with_peers(2, 2, WorkerApi::IoUring, false);
+    net.driver_feature = NetFeature::CTRL_VQ | NetFeature::MQ;
+    let mut builder = ChainBuilder::new();
+    let mut ring = io_uring::IoUring::new(4).unwrap();
+
+    // TX via io_uring Writev (queue 1).
+    {
+        let (mut chain, _) = builder.build(&[b"tx-", b"uring"], &[]);
+        let BufferAction::Sqe(sqe) = VirtioIoUring::handle_desc(&mut net, 1, &mut chain).unwrap()
+        else {
+            panic!("expected Sqe for TX");
+        };
+        unsafe { ring.submission().push(&sqe) }.unwrap();
+        ring.submit_and_wait(1).unwrap();
+        let cqe = ring.completion().next().unwrap();
+        assert_eq!(net.complete_desc(1, &mut chain, &cqe).unwrap(), 0);
+        let mut buf = [0u8; 16];
+        let n = peers[0].recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"tx-uring");
+    }
+
+    // RX via io_uring Readv (queue 0).
+    peers[0].send(b"rx-uring-pkt").unwrap();
+    {
+        let (mut chain, w_descs) = builder.build(&[], &[3, 16]);
+        let BufferAction::Sqe(sqe) = VirtioIoUring::handle_desc(&mut net, 0, &mut chain).unwrap()
+        else {
+            panic!("expected Sqe for RX");
+        };
+        unsafe { ring.submission().push(&sqe) }.unwrap();
+        ring.submit_and_wait(1).unwrap();
+        let cqe = ring.completion().next().unwrap();
+        assert_eq!(net.complete_desc(0, &mut chain, &cqe).unwrap(), 12);
+        let mut p1 = [0u8; 3];
+        let mut p2 = [0u8; 9];
+        builder.ram.read(w_descs[0].0, &mut p1).unwrap();
+        builder.ram.read(w_descs[1].0, &mut p2).unwrap();
+        assert_eq!(&p1, b"rx-");
+        assert_eq!(&p2, b"uring-pkt");
+    }
+
+    // Ctrl queue (index 4) via io_uring returns Written(1) synchronously.
+    {
+        let hdr = CtrlHdr {
+            class: CtrlClass::MQ,
+            command: CtrlMq::VQ_PARIS_SET.raw(),
+        };
+        let body = CtrlMqParisSet { virtq_pairs: 1 };
+        let (mut chain, w_descs) = builder.build(&[hdr.as_bytes(), body.as_bytes()], &[1]);
+        assert_matches!(
+            VirtioIoUring::handle_desc(&mut net, 4, &mut chain),
+            Ok(BufferAction::Written(1))
+        );
+        let mut ack = [0u8; 1];
+        builder.ram.read(w_descs[0].0, &mut ack).unwrap();
+        assert_eq!(CtrlAck::from(ack[0]), CtrlAck::OK);
+        assert_eq!(net.tap_sockets.len(), 1);
+    }
+
+    // Negative CQE result (sending after peer closed -> -ECONNREFUSED/-EPIPE) returns Ok(0).
+    peers.clear();
+    {
+        let (mut chain, _) = builder.build(&[b"fail"], &[]);
+        let BufferAction::Sqe(sqe) = VirtioIoUring::handle_desc(&mut net, 1, &mut chain).unwrap()
+        else {
+            panic!("expected Sqe for TX");
+        };
+        unsafe { ring.submission().push(&sqe) }.unwrap();
+        ring.submit_and_wait(1).unwrap();
+        let cqe = ring.completion().next().unwrap();
+        assert!(cqe.result() < 0);
+        assert_eq!(net.complete_desc(1, &mut chain, &cqe).unwrap(), 0);
+    }
 }
