@@ -111,6 +111,7 @@ fn test_numbers() {
     assert_matches!(from_arg::<i32>("0xffffffff"), Err(Error::Overflow));
 
     assert_eq!(from_arg::<i64>("0xffffffff").unwrap(), 0xffffffff);
+    assert_matches!(from_arg::<i64>("0x8000000000000000"), Err(Error::Overflow));
 
     assert_matches!(from_arg::<i64>("gg"), Err(Error::ExpectedInteger));
 
@@ -526,4 +527,17 @@ fn test_enum() {
         ),
         Err(Error::Trailing(t)) if t == "false"
     );
+}
+
+#[test]
+fn test_untagged_unsupported() {
+    #[derive(Debug, Deserialize)]
+    #[serde(untagged)]
+    #[allow(dead_code)]
+    enum Untagged {
+        Num(u32),
+        Text(String),
+    }
+
+    assert_matches!(from_arg::<Untagged>("123"), Err(Error::UnknownType));
 }
