@@ -19,14 +19,15 @@ use std::time::{Duration, Instant};
 use assert_matches::assert_matches;
 use parking_lot::Mutex;
 
+use crate::device::console::UartRecv;
 use crate::device::console::tests::TestConsole;
 use crate::device::ioapic::IoApic;
 use crate::device::ioapic::tests::enable_pin;
 use crate::device::serial::{
-    DIVISOR_LATCH_LSB, DIVISOR_LATCH_MSB, FIFO_CONTROL_REGISTER, INTERRUPT_ENABLE_REGISTER,
-    INTERRUPT_IDENTIFICATION_REGISTER, LINE_CONTROL_REGISTER, LINE_STATUS_REGISTER,
-    MODEM_CONTROL_REGISTER, MODEM_STATUS_REGISTER, RX_BUFFER_REGISTER, SCRATCH_REGISTER, Serial,
-    TX_HOLDING_REGISTER,
+    DIVISOR_LATCH_LSB, DIVISOR_LATCH_MSB, FIFO_CONTROL_REGISTER, FIFO_SIZE,
+    INTERRUPT_ENABLE_REGISTER, INTERRUPT_IDENTIFICATION_REGISTER, LINE_CONTROL_REGISTER,
+    LINE_STATUS_REGISTER, LineStatus, MODEM_CONTROL_REGISTER, MODEM_STATUS_REGISTER,
+    RX_BUFFER_REGISTER, SCRATCH_REGISTER, Serial, SerialRecv, TX_HOLDING_REGISTER,
 };
 use crate::hv::tests::TestMsiSender;
 use crate::mem::emulated::Mmio;
@@ -232,4 +233,117 @@ fn test_serial_pause_resume() {
     let (serial, _, _) = fixture_serial();
     assert_matches!(serial.pause(), Ok(()));
     assert_matches!(serial.resume(), Ok(()));
+}
+
+#[test]
+fn test_serial_loopback_fifo_overflow() {
+    let (serial, _, _) = fixture_serial();
+
+    // Enable loopback mode (MCR bit 4) and write far more bytes than FIFO_SIZE
+    // without draining RBR.
+    assert_matches!(serial.write(MODEM_CONTROL_REGISTER, 1, 0x10), Ok(_));
+    for i in 0..1000u16 {
+        assert_matches!(
+            serial.write(TX_HOLDING_REGISTER, 1, (i as u8) as u64),
+            Ok(_)
+        );
+    }
+
+    // First LSR read reports both DATA_READY and OVERRUN_ERROR.
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY | LineStatus::OVERRUN_ERROR));
+
+    // Reading LSR clears OVERRUN_ERROR while keeping DATA_READY asserted.
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY));
+    assert!(!lsr.contains(LineStatus::OVERRUN_ERROR));
+
+    // Only the first FIFO_SIZE bytes were retained in order; excess bytes were dropped.
+    for expected in 0..FIFO_SIZE as u8 {
+        assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), expected as u64);
+    }
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(!lsr.contains(LineStatus::DATA_READY));
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), 0xff);
+
+    // After draining, subsequent loopback writes succeed without OVERRUN_ERROR.
+    assert_matches!(serial.write(TX_HOLDING_REGISTER, 1, b'Z' as u64), Ok(_));
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY));
+    assert!(!lsr.contains(LineStatus::OVERRUN_ERROR));
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), b'Z' as u64);
+}
+
+#[test]
+fn test_serial_rx_fifo_overflow() {
+    // 1) Partial-fit, empty input, and single-burst overflow via SerialRecv.
+    let (serial, ioapic, messages) = fixture_serial();
+    assert_matches!(serial.write(INTERRUPT_ENABLE_REGISTER, 1, 0x01), Ok(_));
+    enable_pin(&ioapic, 4, 0x24, 2);
+
+    let recv = SerialRecv {
+        name: serial.name.clone(),
+        io_apci: ioapic.clone(),
+        pin: 4,
+        reg: serial.reg.clone(),
+    };
+
+    // Empty receive does not assert DATA_READY, OVERRUN_ERROR, or raise an IRQ.
+    recv.receive(&[]);
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(!lsr.contains(LineStatus::DATA_READY));
+    assert!(!lsr.contains(LineStatus::OVERRUN_ERROR));
+    assert!(messages.lock().is_empty());
+
+    // First 10 bytes fit without overrun.
+    let first: Vec<u8> = (0..10).collect();
+    recv.receive(&first);
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY));
+    assert!(!lsr.contains(LineStatus::OVERRUN_ERROR));
+
+    // Next 10 bytes partially fit (6 stored, 4 dropped) and assert OVERRUN_ERROR.
+    let second: Vec<u8> = (10..20).collect();
+    recv.receive(&second);
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY | LineStatus::OVERRUN_ERROR));
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY));
+    assert!(!lsr.contains(LineStatus::OVERRUN_ERROR));
+
+    for expected in 0..FIFO_SIZE as u8 {
+        assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), expected as u64);
+    }
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), 0xff);
+
+    // 2) Multi-chunk host console burst (> FIFO_SIZE) via ConsoleThread and TestConsole.
+    let (serial, ioapic, messages) = fixture_serial();
+    assert_matches!(serial.write(INTERRUPT_ENABLE_REGISTER, 1, 0x01), Ok(_));
+    enable_pin(&ioapic, 4, 0x24, 2);
+
+    let burst: Vec<u8> = (0..40).collect();
+    {
+        serial.console.inbound.lock().extend(&burst);
+        serial.console.notifier.lock().notify().unwrap();
+    }
+
+    // ConsoleThread reads 40 bytes in 16 + 16 + 8 byte chunks -> 3 IRQs.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while messages.lock().len() < 3 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10));
+    }
+    assert_eq!(messages.lock().len(), 3);
+
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY | LineStatus::OVERRUN_ERROR));
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(lsr.contains(LineStatus::DATA_READY));
+    assert!(!lsr.contains(LineStatus::OVERRUN_ERROR));
+
+    for expected in 0..FIFO_SIZE as u8 {
+        assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), expected as u64);
+    }
+    let lsr = LineStatus::from_bits_retain(serial.read(LINE_STATUS_REGISTER, 1).unwrap() as u8);
+    assert!(!lsr.contains(LineStatus::DATA_READY));
+    assert_eq!(serial.read(RX_BUFFER_REGISTER, 1).unwrap(), 0xff);
 }
