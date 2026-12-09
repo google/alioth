@@ -156,3 +156,58 @@ fn test_addressable() {
         Err(_)
     )
 }
+
+#[test]
+fn test_addressable_search_next_and_drain() {
+    let mut empty = Addressable::<Backend>::new();
+    assert_eq!(empty.search_next(0), None);
+    assert!(empty.drain(..).collect::<Vec<_>>().is_empty());
+
+    let mut map = Addressable::<Backend>::new();
+    map.add(0x1000, Backend { size: 0x1000 }).unwrap();
+    map.add(0x4000, Backend { size: 0x2000 }).unwrap();
+
+    // Below first slot returns the first slot.
+    assert_eq!(
+        map.search_next(0x0),
+        Some((0x1000, &Backend { size: 0x1000 }))
+    );
+    assert_eq!(
+        map.search_next(0xfff),
+        Some((0x1000, &Backend { size: 0x1000 }))
+    );
+    // Exact start, interior, and max_addr return the containing slot.
+    assert_eq!(
+        map.search_next(0x1000),
+        Some((0x1000, &Backend { size: 0x1000 }))
+    );
+    assert_eq!(
+        map.search_next(0x1500),
+        Some((0x1000, &Backend { size: 0x1000 }))
+    );
+    assert_eq!(
+        map.search_next(0x1fff),
+        Some((0x1000, &Backend { size: 0x1000 }))
+    );
+    // Gap between slots returns the next higher slot.
+    assert_eq!(
+        map.search_next(0x2000),
+        Some((0x4000, &Backend { size: 0x2000 }))
+    );
+    assert_eq!(
+        map.search_next(0x3fff),
+        Some((0x4000, &Backend { size: 0x2000 }))
+    );
+    // Past last slot returns None.
+    assert_eq!(map.search_next(0x6000), None);
+
+    let drained: Vec<_> = map.drain(..).collect();
+    assert_eq!(
+        drained,
+        vec![
+            (0x1000, Backend { size: 0x1000 }),
+            (0x4000, Backend { size: 0x2000 }),
+        ]
+    );
+    assert!(map.is_empty());
+}

@@ -154,7 +154,7 @@ where
     pub fn search_next(&self, addr: u64) -> Option<(u64, &B)> {
         match self.slots.binary_search_by_key(&addr, |s| s.addr) {
             Ok(index) => Some((self.slots[index].addr, &self.slots[index].backend)),
-            Err(0) => None,
+            Err(0) => self.slots.first().map(|slot| (slot.addr, &slot.backend)),
             Err(index) => {
                 let candidate = &self.slots[index - 1];
                 if addr <= candidate.max_addr() {
