@@ -40,12 +40,16 @@ pub fn parse_data<'a>(blob: &'a [u8], target: &[u8; GUID_SIZE]) -> Option<&'a [u
     let mut offset_entry_len = offset_table_len.checked_sub(GUID_SIZE + size_of::<u16>())?;
     while offset_entry_len >= offset_table_start {
         let (len_entry, guid) = u16::read_from_prefix(&blob[offset_entry_len..]).ok()?;
+        let len_content = (len_entry as usize).checked_sub(GUID_SIZE + size_of::<u16>())?;
+        let offset_content = offset_entry_len.checked_sub(len_content)?;
         if guid.starts_with(target) {
-            let len_content = (len_entry as usize).checked_sub(GUID_SIZE + size_of::<u16>())?;
-            let offset_content = offset_entry_len.checked_sub(len_content)?;
             return Some(&blob[offset_content..offset_entry_len]);
         }
         offset_entry_len = offset_entry_len.checked_sub(len_entry as usize)?;
     }
     None
 }
+
+#[cfg(test)]
+#[path = "ovmf_amd64_test.rs"]
+pub(super) mod tests;

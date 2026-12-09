@@ -99,7 +99,9 @@ pub fn parse_desc(data: &[u8]) -> Result<&[SevMetadataDesc]> {
     let Ok(offset_r) = u32::read_from_bytes(offset_r) else {
         return error::InvalidLayout.fail();
     };
-    let offset = data.len() - offset_r as usize;
+    let Some(offset) = data.len().checked_sub(offset_r as usize) else {
+        return error::InvalidLayout.fail();
+    };
     let Ok((metadata, remain)) = SevMetaData::ref_from_prefix(&data[offset..]) else {
         return error::InvalidLayout.fail();
     };
@@ -116,3 +118,7 @@ pub fn parse_desc(data: &[u8]) -> Result<&[SevMetadataDesc]> {
     };
     Ok(entries)
 }
+
+#[cfg(test)]
+#[path = "sev_test.rs"]
+mod tests;
