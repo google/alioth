@@ -84,3 +84,7 @@ impl AcpiTable {
         (self.rsdp, self.tables)
     }
 }
+
+#[cfg(test)]
+#[path = "acpi_test.rs"]
+mod tests;
