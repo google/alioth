@@ -41,7 +41,7 @@ jobs:
               - Cargo.lock
               - .github/workflows/rust.yml
 
-  build_test:
+  rust_build_test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     strategy:
@@ -111,9 +111,21 @@ jobs:
           path: lcov-${{ matrix.target.name }}.info
 
   upload_coverage:
-    needs: build_test
+    needs: [changes, rust_build_test]
+    # Run when an upstream job fails or is cancelled so this required check
+    # fails instead of being skipped (which GitHub treats as passing). Only
+    # skip when no Rust-related files changed.
+    if: ${{ always() && !(needs.changes.result == 'success' && needs.changes.outputs.rust == 'false' && needs.rust_build_test.result == 'skipped') }}
     runs-on: ubuntu-26.04
     steps:
+      - name: Check upstream jobs
+        if: ${{ always() && (needs.changes.result != 'success' || needs.rust_build_test.result != 'success') }}
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          BUILD_RESULT: ${{ needs.rust_build_test.result }}
+        run: |
+          echo "changes=$CHANGES_RESULT, rust_build_test=$BUILD_RESULT" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
