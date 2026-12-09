@@ -220,8 +220,25 @@ if has_kcfg CONFIG_CFI || has_kcfg CONFIG_CFI_CLANG; then
     KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Zsanitizer=kcfi -Zsanitizer-cfi-normalize-integers -Zmerge-functions=disabled"
 fi
 
-if has_kcfg CONFIG_KASAN || has_kcfg CONFIG_UBSAN || has_kcfg CONFIG_PROVE_LOCKING || [[ "${AIRLOCK_RUST_DEBUG_CHECKS:-0}" == "1" ]]; then
+if has_kcfg CONFIG_KASAN \
+    || has_kcfg CONFIG_PROVE_LOCKING \
+    || has_kcfg CONFIG_RUST_DEBUG_ASSERTIONS \
+    || has_kcfg CONFIG_UBSAN_SHIFT \
+    || has_kcfg CONFIG_UBSAN_DIV_ZERO \
+    || has_kcfg CONFIG_UBSAN_ALIGNMENT \
+    || has_kcfg CONFIG_UBSAN_BOOL \
+    || has_kcfg CONFIG_UBSAN_ENUM \
+    || has_kcfg CONFIG_UBSAN_SIGNED_WRAP \
+    || has_kcfg CONFIG_UBSAN_INTEGER_WRAP \
+    || [[ "${AIRLOCK_RUST_DEBUG_CHECKS:-0}" == "1" ]]; then
     KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Zub-checks=y -Coverflow-checks=y -Cdebug-assertions=y"
+else
+    KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Cdebug-assertions=n"
+    if has_kcfg CONFIG_RUST_OVERFLOW_CHECKS; then
+        KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Coverflow-checks=y"
+    else
+        KMOD_RUSTFLAGS="$KMOD_RUSTFLAGS -Coverflow-checks=n"
+    fi
 fi
 
 echo "[airlock-build] Compiling airlock-rust staticlib for KDIR=$KDIR ..."
