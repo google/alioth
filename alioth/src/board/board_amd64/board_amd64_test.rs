@@ -84,7 +84,7 @@ fn test_dsdt_pci_qword_mem_offsets() {
     *checksum = checksum.wrapping_sub(sum);
     assert_eq!(utils::wrapping_sum(&dsdt), 0);
 
-    let read_u64 = |off: usize| u64::from_le_bytes(dsdt[off..(off + 8)].try_into().unwrap());
+    let read_u64 = |off: usize| u64::from_le_bytes(*dsdt[off..(off + 8)].as_array().unwrap());
     assert_eq!(read_u64(DSDT_OFFSET_PCI_QWORD_MEM_PREF), 0x2_0000_0000);
     assert_eq!(
         read_u64(DSDT_OFFSET_PCI_QWORD_MEM_PREF + 8),

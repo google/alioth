@@ -335,7 +335,7 @@ fn test_fw_cfg_add_host_bridge_info() {
 
     let mut raw = Vec::with_capacity(total_len);
     bus.read_range(buf_gpa, total_len as u64, &mut raw).unwrap();
-    let read_u64 = |off: usize| u64::from_le_bytes(raw[off..(off + 8)].try_into().unwrap());
+    let read_u64 = |off: usize| u64::from_le_bytes(*raw[off..(off + 8)].as_array().unwrap());
     assert_eq!(read_u64(0), HardwareInfoType::HOST_BRIDGE.raw());
     assert_eq!(read_u64(8), 120);
     assert_eq!(read_u64(16 + 40), 0xa000_0000);
@@ -375,10 +375,10 @@ fn test_fw_cfg_add_item_replaces_existing() {
     };
     assert_eq!(run_dma(&dev, &bus, dma_gpa, &read_dir), 0);
     let dir: [u8; 10] = bus.read_t(buf_gpa).unwrap();
-    assert_eq!(u32::from_be_bytes(dir[0..4].try_into().unwrap()), 1);
-    assert_eq!(u32::from_be_bytes(dir[4..8].try_into().unwrap()), 7);
+    assert_eq!(u32::from_be_bytes(*dir[0..4].as_array().unwrap()), 1);
+    assert_eq!(u32::from_be_bytes(*dir[4..8].as_array().unwrap()), 7);
     assert_eq!(
-        u16::from_be_bytes(dir[8..10].try_into().unwrap()),
+        u16::from_be_bytes(*dir[8..10].as_array().unwrap()),
         FW_CFG_FILE_FIRST
     );
 

@@ -241,15 +241,15 @@ pub(crate) fn parse_sparse_mmap_cap(
 /// Sorts `mmaps` by region offset and rejects overlapping areas.
 pub(crate) fn sort_and_validate_mmaps(index: u32, mmaps: &mut [RegionMmap]) -> Result<()> {
     mmaps.sort_by_key(|m| m.offset);
-    for pair in mmaps.windows(2) {
-        let prev_end = pair[0].offset + pair[0].size;
-        if prev_end > pair[1].offset {
+    for [prev, curr] in mmaps.array_windows() {
+        let prev_end = prev.offset + prev.size;
+        if prev_end > curr.offset {
             log::error!(
                 "vfio: region {index}: sparse mmap area (offset={:#x}, size={:#x}) overlaps previous area (offset={:#x}, size={:#x})",
-                pair[1].offset,
-                pair[1].size,
-                pair[0].offset,
-                pair[0].size,
+                curr.offset,
+                curr.size,
+                prev.offset,
+                prev.size,
             );
             return error::SparseMmapArea {
                 index,
