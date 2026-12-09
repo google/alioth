@@ -50,7 +50,7 @@ fn fuse_dir_type(e: FileType) -> FuseDirentType {
         FuseDirentType::LNK
     } else if e.is_socket() {
         FuseDirentType::SOCK
-    } else if e.is_file() {
+    } else if e.is_fifo() {
         FuseDirentType::FIFO
     } else if e.is_char_device() {
         FuseDirentType::CHR
