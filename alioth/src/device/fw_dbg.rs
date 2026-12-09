@@ -61,3 +61,7 @@ impl Pause for FwDbg {
 }
 
 impl MmioDev for FwDbg {}
+
+#[cfg(test)]
+#[path = "fw_dbg_test.rs"]
+mod tests;
