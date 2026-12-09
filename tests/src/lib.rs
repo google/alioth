@@ -9315,6 +9315,113 @@ mod unit_tests {
     }
 
     #[test]
+    fn test_ring0_verify_no_fp_endbr64_and_ibt_safe() {
+        // 1. Valid function WITHOUT endbr64 -> no-FP passes, ibt_safe is false.
+        let no_ibt_fn = [0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3];
+        let elf_no_ibt =
+            build_synthetic_cwasm_elf(&no_ibt_fn, &[("fn_no_ibt", 0, no_ibt_fn.len())], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_no_ibt).is_ok());
+        assert_eq!(ring0_verify_no_fp::validate_cwasm_ibt(&elf_no_ibt), Ok(false));
+
+        // 2. Valid function WITH endbr64 -> no-FP passes, ibt_safe is true.
+        let ibt_fn = [
+            0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+            0x55, 0x48, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3,
+        ];
+        let elf_ibt = build_synthetic_cwasm_elf(&ibt_fn, &[("fn_ibt", 0, ibt_fn.len())], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_ibt).is_ok());
+        assert_eq!(ring0_verify_no_fp::validate_cwasm_ibt(&elf_ibt), Ok(true));
+
+        // 3. Mixed ELF (one function with endbr64, one without) -> ibt_safe is false.
+        let mut mixed_text = ibt_fn.to_vec();
+        let fn2_off = mixed_text.len();
+        mixed_text.extend_from_slice(&no_ibt_fn);
+        let elf_mixed = build_synthetic_cwasm_elf(
+            &mixed_text,
+            &[("fn_ibt", 0, ibt_fn.len()), ("fn_no_ibt", fn2_off, no_ibt_fn.len())],
+            &[],
+        );
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_mixed).is_ok());
+        assert_eq!(ring0_verify_no_fp::validate_cwasm_ibt(&elf_mixed), Ok(false));
+
+        // 4. Malformed 0x0f 0x1e variants (non-endbr64, endbr32, extra prefix, truncated) rejected.
+        for bad_endbr in [
+            [0x0f, 0x1e, 0xfa, 0xc3].as_slice(),
+            [0xf3, 0x0f, 0x1e, 0xfb, 0xc3].as_slice(),
+            [0x66, 0xf3, 0x0f, 0x1e, 0xfa, 0xc3].as_slice(),
+            [0xf3, 0x48, 0x0f, 0x1e, 0xfa, 0xc3].as_slice(),
+            [0xf3, 0x0f, 0x1e].as_slice(),
+        ] {
+            let elf = build_synthetic_cwasm_elf(bad_endbr, &[("bad_endbr", 0, bad_endbr.len())], &[]);
+            assert!(
+                ring0_verify_no_fp::validate_cwasm_no_fp(&elf).is_err(),
+                "expected {bad_endbr:02x?} to be rejected"
+            );
+        }
+
+        // 5. Jump-table IBT validation: all targets with endbr64 -> Ok(true);
+        //    missing endbr64 on a jump-table target -> Ok(false).
+        let build_jt_fn = |default_has_endbr64: bool| {
+            let mut fn_bytes = vec![
+                0xf3, 0x0f, 0x1e, 0xfa, // endbr64 (entry)
+                0xb9, 0x01, 0x00, 0x00, 0x00, // mov $1, %ecx
+                0x3b, 0xc8, // cmp %eax, %ecx
+                0x0f, 0x42, 0xc8, // cmovb %eax, %ecx
+                0x48, 0x8d, 0x15, 0x09, 0x00, 0x00, 0x00, // lea 9(%rip), %rdx
+                0x48, 0x63, 0x04, 0x8a, // movslq (%rdx,%rcx,4), %rax
+                0x48, 0x01, 0xc2, // addq %rax, %rdx
+                0xff, 0xe2, // jmpq *%rdx
+            ];
+            let jt_start = fn_bytes.len();
+            fn_bytes.extend_from_slice(&[0u8; 8]); // 2 rel32 entries (case0 + default)
+            let case0_off = fn_bytes.len();
+            fn_bytes.extend_from_slice(&[
+                0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+                0xb8, 0x01, 0x00, 0x00, 0x00, // mov $1, %eax
+                0xc3, // ret
+            ]);
+            let default_off = fn_bytes.len();
+            if default_has_endbr64 {
+                fn_bytes.extend_from_slice(&[0xf3, 0x0f, 0x1e, 0xfa]);
+            }
+            fn_bytes.extend_from_slice(&[0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3]);
+
+            let rel0 = (case0_off as i32) - (jt_start as i32);
+            let rel1 = (default_off as i32) - (jt_start as i32);
+            fn_bytes[jt_start..jt_start + 4].copy_from_slice(&rel0.to_le_bytes());
+            fn_bytes[jt_start + 4..jt_start + 8].copy_from_slice(&rel1.to_le_bytes());
+            fn_bytes
+        };
+
+        let jt_good = build_jt_fn(true);
+        let elf_jt_good = build_synthetic_cwasm_elf(&jt_good, &[("jt_good", 0, jt_good.len())], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_jt_good).is_ok());
+        assert_eq!(ring0_verify_no_fp::validate_cwasm_ibt(&elf_jt_good), Ok(true));
+
+        let jt_bad = build_jt_fn(false);
+        let elf_jt_bad = build_synthetic_cwasm_elf(&jt_bad, &[("jt_bad", 0, jt_bad.len())], &[]);
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_jt_bad).is_ok());
+        assert_eq!(ring0_verify_no_fp::validate_cwasm_ibt(&elf_jt_bad), Ok(false));
+
+        // 6. Stray indirect jmp *%rax (ff e0) outside a jump table -> no-FP ok, ibt_safe false.
+        let stray_ijmp_fn = [
+            0xf3, 0x0f, 0x1e, 0xfa, // endbr64
+            0xff, 0xe0, // jmpq *%rax
+            0xc3, // ret
+        ];
+        let elf_stray_ijmp = build_synthetic_cwasm_elf(
+            &stray_ijmp_fn,
+            &[("stray_ijmp", 0, stray_ijmp_fn.len())],
+            &[],
+        );
+        assert!(ring0_verify_no_fp::validate_cwasm_no_fp(&elf_stray_ijmp).is_ok());
+        assert_eq!(
+            ring0_verify_no_fp::validate_cwasm_ibt(&elf_stray_ijmp),
+            Ok(false)
+        );
+    }
+
+    #[test]
     fn test_airlock_uapi_and_syzkaller_layout_lockstep() {
         fn extract_braced_body<'a>(src: &'a str, marker: &str) -> &'a str {
             let pos = src

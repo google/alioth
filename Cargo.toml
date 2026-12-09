@@ -47,3 +47,7 @@ lto = "fat"
 codegen-units = 1
 opt-level = 3
 strip = true
+
+[patch."https://github.com/posk-io/wasmtime.git"]
+wasmtime = { path = "../wasmtime/crates/wasmtime" }
+wasmtime-wasi = { path = "../wasmtime/crates/wasi" }

@@ -312,6 +312,7 @@ pub struct CachedCwasm {
     file_id: Option<AirlockFileId>,
     sha256: [u8; 32],
     byte_len: usize,
+    pub ibt_safe: bool,
     pub memory_ty: MemoryType,
     pub module: Module,
     pub engine: Engine,
@@ -451,7 +452,7 @@ impl CachedCwasm {
         file_id: Option<AirlockFileId>,
         code_backing: CwasmCodeBacking,
     ) -> Result<Arc<Self>, String> {
-        crate::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
+        let ibt_safe = crate::verify_no_fp::validate_cwasm_ibt(code_backing.as_slice())?;
 
         let engine = Self::build_wasm_engine(&code_backing)?;
         let module = Self::deserialize_cwasm_module(&engine, &code_backing)?;
@@ -461,6 +462,7 @@ impl CachedCwasm {
             file_id,
             sha256,
             byte_len,
+            ibt_safe,
             memory_ty,
             module,
             engine,
@@ -640,6 +642,7 @@ pub struct LinuxWasmRuntime<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> 
     pub rx_worker: KernelMutex<RxWasmWorker<H, B>>,
     pub shared_memory: SharedMemory,
     pub num_cpus: u32,
+    pub ibt_safe: bool,
     pub cached: Arc<CachedCwasm>,
 }
 
@@ -711,6 +714,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
         host: Arc<H>,
         bridge: Arc<B>,
     ) -> Result<InstantiatedWasmVm<H, B>, String> {
+        let ibt_safe = cached.ibt_safe;
         let _tls_guard = TlsClearGuard;
         let engine = &cached.engine;
         let module = &cached.module;
@@ -736,7 +740,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             .map_err(|e| format!("register_bridge_imports failed: {e}"))?;
 
         let init_instance = {
-            let _ibt = WasmCallGuard::enter();
+            let _ibt = WasmCallGuard::enter(ibt_safe);
             linker
                 .instantiate(&mut init_store, module)
                 .map_err(|e| format!("init instantiate failed: {e}"))?
@@ -767,7 +771,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             .map_err(|e| format!("failed reserving VmmInitDesc stack slot: {e}"))?;
 
         let init_rc = {
-            let _ibt = WasmCallGuard::enter();
+            let _ibt = WasmCallGuard::enter(ibt_safe);
             vmm_init
                 .call(&mut init_store, (VMM_CORE_ABI_VERSION, desc_ptr))
                 .map_err(|e| format!("vmm_init trapped: {e}"))?
@@ -846,7 +850,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
                 },
             );
             let instance = {
-                let _ibt = WasmCallGuard::enter();
+                let _ibt = WasmCallGuard::enter(ibt_safe);
                 linker
                     .instantiate(&mut store, module)
                     .map_err(|e| format!("vcpu {vcpu_id} instantiate failed: {e}"))?
@@ -873,7 +877,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             },
         );
         let rx_instance = {
-            let _ibt = WasmCallGuard::enter();
+            let _ibt = WasmCallGuard::enter(ibt_safe);
             linker
                 .instantiate(&mut rx_store, module)
                 .map_err(|e| format!("rx instantiate failed: {e}"))?
@@ -899,6 +903,7 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> LinuxWasmRuntime<H, B> 
             rx_worker,
             shared_memory,
             num_cpus,
+            ibt_safe,
             cached,
         });
 

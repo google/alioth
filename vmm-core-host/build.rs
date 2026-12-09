@@ -117,6 +117,11 @@ fn main() {
     // Allow the same precompiled `vmm-core-motor.cwasm` to deserialize inside both normal and
     // KASAN (`-Zsanitizer=kernel-address`) Ring-0 `airlock.ko` builds (no Wasm stack-switching).
     motor_config.asan_compatible_code(true);
+    // Emit Intel CET-IBT (`endbr64`) landing pads so Ring-0 `airlock.ko` can execute
+    // `vmm-core-motor.cwasm` natively with kernel CET-IBT enabled.
+    unsafe {
+        motor_config.cranelift_flag_enable("use_ibt");
+    }
     motor_config
         .target("x86_64-unknown-none")
         .expect("Failed to configure Wasmtime x86_64-unknown-none target");
@@ -125,8 +130,12 @@ fn main() {
     let motor_cwasm_bytes = motor_engine
         .precompile_module(&wasm_bytes)
         .expect("Failed to precompile vmm-core.wasm to vmm-core-motor.cwasm");
-    verify_no_fp::validate_cwasm_no_fp(&motor_cwasm_bytes)
-        .expect("vmm-core-motor.cwasm failed zero-FP/SIMD machine-code validation");
+    let motor_ibt_safe = verify_no_fp::validate_cwasm_ibt(&motor_cwasm_bytes)
+        .expect("vmm-core-motor.cwasm failed zero-FP/SIMD/IBT machine-code validation");
+    assert!(
+        motor_ibt_safe,
+        "vmm-core-motor.cwasm must pass static CET-IBT (endbr64) verification"
+    );
 
     fs::write(out_dir.join("vmm-core.wasm"), &wasm_bytes)
         .expect("Failed to write vmm-core.wasm to OUT_DIR");

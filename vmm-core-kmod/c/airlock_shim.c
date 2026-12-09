@@ -3463,6 +3463,8 @@ void airlock_kapi_exec_free(struct airlock_exec_buf *buf)
  * Kernel CET IBT (`MSR_IA32_S_CET`) Guard Around Cranelift `.cwasm` Calls
  * ========================================================================= */
 
+static atomic64_t airlock_wasm_ibt_guarded_calls = ATOMIC64_INIT(0);
+
 #ifdef CONFIG_X86_KERNEL_IBT
 static DEFINE_PER_CPU(u64, airlock_wasm_cet_state);
 #endif
@@ -3476,8 +3478,10 @@ u64 airlock_kapi_wasm_call_enter(void)
 
         preempt_disable();
         rdmsrq(MSR_IA32_S_CET, cet);
-        if (cet & CET_ENDBR_EN)
+        if (cet & CET_ENDBR_EN) {
             wrmsrq(MSR_IA32_S_CET, cet & ~CET_ENDBR_EN);
+            atomic64_inc(&airlock_wasm_ibt_guarded_calls);
+        }
         state = cet | (1ULL << 63);
         this_cpu_write(airlock_wasm_cet_state, state);
         return state;
@@ -3733,6 +3737,11 @@ MODULE_PARM_DESC(cwasm_cache_hits, "Number of .cwasm cache hits");
 module_param_cb(cwasm_cache_misses, &airlock_atomic64_param_ops,
                 &airlock_cwasm_cache_misses, 0444);
 MODULE_PARM_DESC(cwasm_cache_misses, "Number of .cwasm cache misses");
+
+module_param_cb(wasm_ibt_guarded_calls, &airlock_atomic64_param_ops,
+                &airlock_wasm_ibt_guarded_calls, 0444);
+MODULE_PARM_DESC(wasm_ibt_guarded_calls,
+                 "Number of .cwasm calls requiring CET-IBT MSR_IA32_S_CET toggling");
 
 module_param_cb(linmem_committed_kib, &airlock_linmem_kib_param_ops, NULL, 0444);
 MODULE_PARM_DESC(linmem_committed_kib,

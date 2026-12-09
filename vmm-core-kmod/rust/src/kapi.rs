@@ -1083,7 +1083,10 @@ pub struct WasmCallGuard {
 
 impl WasmCallGuard {
     #[inline]
-    pub fn enter() -> Self {
+    pub fn enter(ibt_safe: bool) -> Self {
+        if ibt_safe {
+            return Self { saved_cet: 0 };
+        }
         let saved_cet = unsafe { airlock_kapi_wasm_call_enter() };
         Self { saved_cet }
     }
@@ -1092,7 +1095,9 @@ impl WasmCallGuard {
 impl Drop for WasmCallGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe { airlock_kapi_wasm_call_exit(self.saved_cet) };
+        if self.saved_cet != 0 {
+            unsafe { airlock_kapi_wasm_call_exit(self.saved_cet) };
+        }
     }
 }
 

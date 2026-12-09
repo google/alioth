@@ -172,7 +172,9 @@ fn find_last_term(fn_bytes: &[u8], skip_ranges: &BTreeMap<usize, usize>) -> usiz
     0
 }
 
-fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String> {
+const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
+
+fn verify_function_code_with_ibt(fn_bytes: &[u8], fn_name: &str) -> Result<(usize, bool), String> {
     let skip_ranges = find_br_table_ranges(fn_bytes);
     let last_term = find_last_term(fn_bytes, &skip_ranges);
     let code_end = if last_term > 0 && last_term < fn_bytes.len() {
@@ -184,6 +186,7 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
 
     let mut pos = 0;
     let mut insns = 0;
+    let mut unverified_indirect_jmp = false;
     while pos < code_end {
         if let Some(next_pos) = skip_range_end(&skip_ranges, pos) {
             pos = next_pos;
@@ -248,9 +251,18 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
             | 0x84..=0x8b
             | 0x8d
             | 0xd0..=0xd3
-            | 0xfe
-            | 0xff => {
+            | 0xfe => {
                 pos = decode_modrm(code, pos)?;
+            }
+            0xff => {
+                if pos >= code_end {
+                    return Err(format!("truncated 0xff opcode in {fn_name}"));
+                }
+                let reg = (code[pos] >> 3) & 7;
+                pos = decode_modrm(code, pos)?;
+                if (reg == 4 && !skip_ranges.contains_key(&pos)) || reg == 3 || reg == 5 {
+                    unverified_indirect_jmp = true;
+                }
             }
             0x04
             | 0x0c
@@ -307,6 +319,21 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
                 pos += 1;
                 match op2 {
                     0x0b => {}
+                    0x1e => {
+                        if rep_prefix == 0xf3
+                            && rex == 0
+                            && !op_size_16
+                            && pos == start_pos + 3
+                            && pos < code_end
+                            && code[pos] == 0xfa
+                        {
+                            pos += 1;
+                        } else {
+                            return Err(format!(
+                                "disallowed 0x0f 0x1e opcode in {fn_name} at +0x{start_pos:x}"
+                            ));
+                        }
+                    }
                     0x1f | 0x40..=0x4f | 0x90..=0x9f | 0xa5 | 0xad => {
                         pos = decode_modrm(code, pos)?;
                     }
@@ -360,7 +387,39 @@ fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String>
         insns += 1;
     }
 
-    Ok(insns)
+    let mut ibt_safe = fn_bytes.starts_with(&ENDBR64) && !unverified_indirect_jmp;
+    if ibt_safe {
+        for (&ts, &te) in &skip_ranges {
+            let mut entry_off = ts;
+            while entry_off + 4 <= te {
+                let rel32 = i32::from_le_bytes(
+                    fn_bytes[entry_off..entry_off + 4]
+                        .try_into()
+                        .map_err(|_| "jump table entry slice error".to_string())?,
+                );
+                let target = (ts as isize) + (rel32 as isize);
+                if target < 0
+                    || (target as usize).saturating_add(4) > fn_bytes.len()
+                    || skip_range_end(&skip_ranges, target as usize).is_some()
+                    || fn_bytes[target as usize..target as usize + 4] != ENDBR64
+                {
+                    ibt_safe = false;
+                    break;
+                }
+                entry_off += 4;
+            }
+            if !ibt_safe {
+                break;
+            }
+        }
+    }
+
+    Ok((insns, ibt_safe))
+}
+
+#[allow(dead_code)]
+fn verify_function_code(fn_bytes: &[u8], fn_name: &str) -> Result<usize, String> {
+    verify_function_code_with_ibt(fn_bytes, fn_name).map(|(insns, _)| insns)
 }
 
 fn checked_subslice<'a>(
@@ -477,8 +536,9 @@ fn next_text_func_sym<'a>(
 
 /// Validates that a precompiled Wasmtime `.cwasm` ELF image contains zero
 /// floating-point (x87, SSE/SSE2) or SIMD (MMX, SSE, AVX, AVX-512) machine
-/// instructions across its `.text` section and contains no unexpected executable sections.
-pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
+/// instructions across its `.text` section and contains no unexpected executable sections,
+/// and returns whether all functions and jump-table targets begin with `endbr64` (CET-IBT).
+pub fn validate_cwasm_ibt(cwasm_bytes: &[u8]) -> Result<bool, String> {
     const SHF_EXECINSTR: u64 = 0x4;
 
     if cwasm_bytes.len() < 64 || &cwasm_bytes[0..4] != b"\x7fELF" || cwasm_bytes[4] != 2 {
@@ -600,6 +660,7 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
     ])?;
 
     let mut verified_fns = 0usize;
+    let mut ibt_safe = true;
     let mut prev_end = 0usize;
     let mut funcs_sorted = true;
     let mut sym_off = 0usize;
@@ -615,7 +676,8 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
         let fn_end = st_value
             .checked_add(st_size)
             .ok_or_else(|| format!("function {fn_name} range overflow"))?;
-        verify_function_code(fn_bytes, fn_name)?;
+        let (_, fn_ibt_safe) = verify_function_code_with_ibt(fn_bytes, fn_name)?;
+        ibt_safe &= fn_ibt_safe;
         verified_fns += 1;
         if st_value < prev_end {
             funcs_sorted = false;
@@ -668,5 +730,13 @@ pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
         }
     }
 
-    Ok(())
+    Ok(ibt_safe)
+}
+
+/// Validates that a precompiled Wasmtime `.cwasm` ELF image contains zero
+/// floating-point (x87, SSE/SSE2) or SIMD (MMX, SSE, AVX, AVX-512) machine
+/// instructions across its `.text` section and contains no unexpected executable sections.
+#[allow(dead_code)]
+pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
+    validate_cwasm_ibt(cwasm_bytes).map(|_| ())
 }

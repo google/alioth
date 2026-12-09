@@ -295,7 +295,7 @@ impl VcpuRunner {
                 on_vcpu_exit,
                 ..
             } = &mut *worker;
-            let _ibt = WasmCallGuard::enter();
+            let _ibt = WasmCallGuard::enter(self.wasm.ibt_safe);
             on_vcpu_exit.call(store, self.vcpu_id)
         };
 
@@ -783,7 +783,7 @@ impl RxRouterCtx {
                     on_bridge_rx,
                     ..
                 } = &mut *rx;
-                let _ibt = WasmCallGuard::enter();
+                let _ibt = WasmCallGuard::enter(self.wasm.ibt_safe);
                 on_bridge_rx.call(store, ())
             };
 

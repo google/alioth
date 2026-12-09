@@ -51,6 +51,9 @@ zerocopy = { version = "0.7.32", default-features = false, features = ["derive",
 moto-rt  = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-rt" }
 moto-sys = { path = "../moto-sys" }
 
+[patch."https://github.com/posk-io/wasmtime.git"]
+wasmtime = { path = "../../../wasmtime/crates/wasmtime" }
+
 [profile.dev]
 panic = "abort"
 
