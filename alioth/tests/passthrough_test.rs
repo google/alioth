@@ -12,16 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::IoSliceMut;
 use std::os::unix;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
 
 use alioth::fuse::bindings::{
     FUSE_ROOT_ID, FuseCreateIn, FuseDirent, FuseDirentType, FuseInHeader, FuseOpcode, FuseOpenIn,
-    FuseReadIn, FuseRenameIn,
+    FuseReadIn, FuseReleaseIn, FuseRenameIn,
 };
 use alioth::fuse::passthrough::Passthrough;
 use alioth::fuse::{Error, Fuse};
@@ -332,4 +334,100 @@ fn open_test(#[case] symlink: bool) {
         assert_eq!(fs::read_to_string(file).unwrap(), "");
     }
     assert_eq!(fs::read_to_string(target).unwrap(), "outside");
+}
+
+#[test]
+fn read_dir_types_eof_and_release_test() {
+    let dir = TempDir::new().unwrap();
+    File::create(dir.path().join("reg")).unwrap();
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    unix::fs::symlink("reg", dir.path().join("lnk")).unwrap();
+    let _sock = UnixListener::bind(dir.path().join("sock")).unwrap();
+    let fifo_c = CString::new(dir.path().join("pipe").as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+
+    let mut fuse = Passthrough::new(dir.path().into()).unwrap();
+
+    // Reading directory before open_dir returns DirNotOpened (EBADF).
+    let mut buf = [0u8; 4096];
+    let err = fuse
+        .read_dir(
+            &hdr(FuseOpcode::READDIR),
+            &FuseReadIn::default(),
+            &mut [IoSliceMut::new(&mut buf)],
+        )
+        .unwrap_err();
+    assert_matches!(err, Error::DirNotOpened { .. });
+    assert_eq!(err.error_code(), libc::EBADF);
+
+    let open = fuse
+        .open_dir(&hdr(FuseOpcode::OPENDIR), &FuseOpenIn::default())
+        .unwrap();
+    let read_in = FuseReadIn {
+        fh: open.fh,
+        ..Default::default()
+    };
+    let n = fuse
+        .read_dir(
+            &hdr(FuseOpcode::READDIR),
+            &read_in,
+            &mut [IoSliceMut::new(&mut buf)],
+        )
+        .unwrap();
+
+    let mut types = HashMap::new();
+    let mut cur = &buf[..n];
+    let mut last_off = 0;
+    while !cur.is_empty() {
+        let (dirent, rest) = FuseDirent::ref_from_prefix(cur).unwrap();
+        let namelen = dirent.namelen as usize;
+        let name = std::str::from_utf8(&rest[..namelen]).unwrap().to_owned();
+        types.insert(name, dirent.type_);
+        last_off = dirent.off;
+        cur = &rest[(namelen + 7) & !7..];
+    }
+    assert_eq!(
+        types,
+        HashMap::from([
+            ("reg".to_owned(), FuseDirentType::REG),
+            ("sub".to_owned(), FuseDirentType::DIR),
+            ("lnk".to_owned(), FuseDirentType::LNK),
+            ("sock".to_owned(), FuseDirentType::SOCK),
+            ("pipe".to_owned(), FuseDirentType::FIFO),
+        ])
+    );
+
+    // Reading again at EOF returns 0 bytes.
+    let eof_in = FuseReadIn {
+        fh: open.fh,
+        offset: last_off,
+        ..Default::default()
+    };
+    assert_eq!(
+        fuse.read_dir(
+            &hdr(FuseOpcode::READDIR),
+            &eof_in,
+            &mut [IoSliceMut::new(&mut buf)],
+        )
+        .unwrap(),
+        0
+    );
+
+    // After release_dir, subsequent read_dir returns DirNotOpened.
+    fuse.release_dir(
+        &hdr(FuseOpcode::RELEASEDIR),
+        &FuseReleaseIn {
+            fh: open.fh,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_matches!(
+        fuse.read_dir(
+            &hdr(FuseOpcode::READDIR),
+            &read_in,
+            &mut [IoSliceMut::new(&mut buf)],
+        ),
+        Err(Error::DirNotOpened { .. })
+    );
 }
