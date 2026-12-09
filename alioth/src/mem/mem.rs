@@ -560,6 +560,7 @@ impl Memory {
                 }
                 vm.mark_private_memory(gpa_start, gpa_end - gpa_start, private)?;
                 start = gpa_end;
+                addr = range_end;
             }
             if next_start >= end {
                 break;
@@ -643,3 +644,7 @@ where
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "mem_test.rs"]
+mod tests;
