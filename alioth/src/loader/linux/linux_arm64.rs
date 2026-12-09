@@ -118,3 +118,7 @@ pub fn load<P: AsRef<Path>>(
     };
     Ok(init_state)
 }
+
+#[cfg(test)]
+#[path = "linux_arm64_test.rs"]
+mod tests;

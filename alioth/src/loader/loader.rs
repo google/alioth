@@ -120,3 +120,7 @@ pub fn search_initramfs_address(
     }
     error::CannotLoadInitramfs.fail()
 }
+
+#[cfg(test)]
+#[path = "loader_test.rs"]
+mod tests;

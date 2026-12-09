@@ -333,3 +333,7 @@ pub fn load<P: AsRef<Path>>(
         initramfs: initramfs_range,
     })
 }
+
+#[cfg(test)]
+#[path = "xen_test.rs"]
+mod tests;
