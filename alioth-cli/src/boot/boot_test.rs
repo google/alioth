@@ -19,6 +19,7 @@ use std::path::Path;
 use alioth::arch::sev::{SevPolicy, SnpPolicy};
 #[cfg(target_arch = "x86_64")]
 use alioth::arch::tdx::TdAttr;
+use alioth::blk::ImageFormat;
 use alioth::board::{BoardSpec, CpuSpec, CpuTopology, PlatformSpec};
 use alioth::device::console::{ConsoleSpec, LogConsoleSpec};
 use alioth::device::fw_cfg::{FwCfgContentSpec, FwCfgItemSpec};
@@ -165,12 +166,16 @@ fn test_parse_args() {
         blk: vec![
             BlkSpec::File(BlkFileSpec {
                 path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
+                format: ImageFormat::Raw,
                 readonly: false,
+                backing_files: false,
                 api: WorkerApi::Mio,
             }),
             BlkSpec::File(BlkFileSpec {
                 path: Path::new("cloudinit.img").into(),
+                format: ImageFormat::Raw,
                 readonly: true,
+                backing_files: false,
                 api: WorkerApi::Mio,
             }),
         ],
@@ -359,7 +364,29 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
     "file,path=ubuntu-25.04-server-cloudimg.raw",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
+        format: ImageFormat::Raw,
         readonly: false,
+        backing_files: false,
+        api: WorkerApi::Mio
+    })
+)]
+#[case(
+    "file,path=ubuntu-25.04-server-cloudimg.qcow2,format=qcow2",
+    BlkSpec::File(BlkFileSpec {
+        path: Path::new("ubuntu-25.04-server-cloudimg.qcow2").into(),
+        format: ImageFormat::Qcow2,
+        readonly: false,
+        backing_files: false,
+        api: WorkerApi::Mio
+    })
+)]
+#[case(
+    "file,path=overlay.qcow2,format=qcow2,backing_files=true",
+    BlkSpec::File(BlkFileSpec {
+        path: Path::new("overlay.qcow2").into(),
+        format: ImageFormat::Qcow2,
+        readonly: false,
+        backing_files: true,
         api: WorkerApi::Mio
     })
 )]
@@ -367,7 +394,9 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
     "path=cloudinit.img,readonly=true",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("cloudinit.img").into(),
+        format: ImageFormat::Raw,
         readonly: true,
+        backing_files: false,
         api: WorkerApi::Mio
     })
 )]
@@ -375,7 +404,9 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
     "ubuntu-25.04-server-cloudimg.raw",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
+        format: ImageFormat::Raw,
         readonly: false,
+        backing_files: false,
         api: WorkerApi::Mio
     })
 )]
@@ -383,7 +414,19 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
     "file,path=ubuntu-25.04-server-cloudimg.raw,api=io_uring",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
+        format: ImageFormat::Raw,
         readonly: false,
+        backing_files: false,
+        api: WorkerApi::IoUring
+    })
+))]
+#[cfg_attr(target_os = "linux", case(
+    "path=disk.qcow2,format=qcow2,readonly=true,api=io_uring",
+    BlkSpec::File(BlkFileSpec {
+        path: Path::new("disk.qcow2").into(),
+        format: ImageFormat::Qcow2,
+        readonly: true,
+        backing_files: false,
         api: WorkerApi::IoUring
     })
 ))]

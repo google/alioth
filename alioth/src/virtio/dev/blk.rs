@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+use std::io::{self, IoSlice, IoSliceMut, Read};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -34,6 +35,8 @@ use serde_aco::Help;
 use snafu::ResultExt;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
+use crate::blk::qcow2::{QCOW2_MAX_BACKING_DEPTH, Qcow2, Qcow2Options};
+use crate::blk::{self, ImageFormat, LockedFile, SECTOR_SIZE};
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::{DevSpec, Virtio, WorkerParam};
 use crate::virtio::queue::{DescChain, Status as QStatus, VirtQueue};
@@ -74,8 +77,6 @@ pub struct Request {
 }
 
 pub const VIRTIO_BLK_ID_SIZE: usize = 20;
-
-const SECTOR_SIZE: usize = 1 << 9;
 
 bitflags! {
     pub struct BlockFeature(u128) {
@@ -133,11 +134,17 @@ impl_mmio_for_zerocopy!(BlockConfig);
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Help)]
 pub struct BlkFileSpec {
-    /// Path to a raw-formatted disk image.
+    /// Path to a disk image.
     pub path: Box<Path>,
+    /// Disk image format. [default: raw]
+    #[serde(default)]
+    pub format: ImageFormat,
     /// Set the device as readonly. [default: false]
     #[serde(default)]
     pub readonly: bool,
+    /// Allow opening QCOW2 backing files. [default: false]
+    #[serde(default)]
+    pub backing_files: bool,
     /// System API for asynchronous IO.
     #[serde(default)]
     pub api: WorkerApi,
@@ -151,39 +158,78 @@ impl DevSpec for BlkFileSpec {
     }
 }
 
-/// Completes reading `buf.len()` bytes at `offset`, assuming `filled` bytes
-/// have already been read into `buf[..filled]`, and zero-pads an unaligned
-/// trailing sector past EOF.
-///
-/// The device capacity is the file size rounded up to whole 512-byte
-/// sectors, so an in-bounds sector-aligned read covering an unaligned tail
-/// legitimately extends up to `SECTOR_SIZE - 1` bytes past EOF. EOF with a
-/// full sector or more unread, which includes EOF at the start of the
-/// request, remains an [`ErrorKind::UnexpectedEof`] error.
-fn read_exact_zero_tail(
-    file: &File,
-    buf: &mut [u8],
-    offset: u64,
-    mut filled: usize,
-) -> io::Result<()> {
-    while filled < buf.len() {
-        let Some(cur_offset) = offset.checked_add(filled as u64) else {
-            return Err(ErrorKind::InvalidInput.into());
-        };
-        match file.read_at(&mut buf[filled..], cur_offset) {
-            Ok(0) => {
-                if buf.len() - filled >= SECTOR_SIZE {
-                    return Err(ErrorKind::UnexpectedEof.into());
-                }
-                buf[filled..].fill(0);
-                return Ok(());
+#[derive(Debug)]
+enum BlkBackend {
+    Raw(LockedFile),
+    Qcow2(Box<Qcow2>),
+}
+
+impl BlkBackend {
+    fn open(spec: &BlkFileSpec) -> Result<(Self, u64)> {
+        let path = spec.path.as_ref();
+        match spec.format {
+            ImageFormat::Raw => {
+                let file = blk::open_locked(path, spec.readonly)?;
+                let len = file.metadata().context(error::AccessFile { path })?.len();
+                Ok((BlkBackend::Raw(file), len))
             }
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            ImageFormat::Qcow2 => {
+                let img = Qcow2::open(
+                    path,
+                    Qcow2Options {
+                        readonly: spec.readonly,
+                        max_backing_depth: spec.backing_files.then_some(QCOW2_MAX_BACKING_DEPTH),
+                    },
+                )?;
+                let len = img.size();
+                Ok((BlkBackend::Qcow2(Box::new(img)), len))
+            }
         }
     }
-    Ok(())
+
+    fn read_at(&mut self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        match self {
+            BlkBackend::Raw(file) => blk::read_exact_zero_tail(file, buf, offset, 0),
+            BlkBackend::Qcow2(img) => img.read_at(buf, offset),
+        }
+    }
+
+    fn write_at(&mut self, buf: &[u8], offset: u64) -> io::Result<()> {
+        match self {
+            BlkBackend::Raw(file) => file.write_all_at(buf, offset),
+            BlkBackend::Qcow2(img) => img.write_at(buf, offset),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            BlkBackend::Raw(file) => file.sync_data(),
+            BlkBackend::Qcow2(img) => img.flush(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+enum Qcow2InFlight {
+    Read { host_offset: u64 },
+    Write { host_offset: u64 },
+    Flush,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct UringState {
+    qcow2_in_flight: HashMap<u16, Qcow2InFlight>,
+}
+
+#[cfg(target_os = "linux")]
+impl UringState {
+    fn new() -> Self {
+        Self {
+            qcow2_in_flight: HashMap::new(),
+        }
+    }
 }
 
 enum BlkRequest<'d, 'm> {
@@ -209,38 +255,22 @@ enum BlkRequest<'d, 'm> {
 pub struct Block {
     name: Arc<str>,
     config: Arc<BlockConfig>,
-    disk: File,
+    disk: BlkBackend,
     feature: BlockFeature,
     api: WorkerApi,
+    #[cfg(target_os = "linux")]
+    uring: UringState,
 }
 
 impl Block {
     pub fn new(spec: BlkFileSpec, name: impl Into<Arc<str>>) -> Result<Self> {
-        let access_disk = error::AccessFile {
-            path: spec.path.as_ref(),
-        };
-        let disk = OpenOptions::new()
-            .read(true)
-            .write(!spec.readonly)
-            .open(&spec.path)
-            .context(access_disk)?;
-
-        let ctx_lock = error::LockFile {
-            path: spec.path.as_ref(),
-        };
-        if spec.readonly {
-            disk.try_lock_shared().context(ctx_lock)
-        } else {
-            disk.try_lock().context(ctx_lock)
-        }?;
-
-        let len = disk.metadata().context(access_disk)?.len();
+        let (disk, len) = BlkBackend::open(&spec)?;
         let config = BlockConfig {
-            // The device capacity is the file size rounded up to whole
+            // The device capacity is the virtual disk size rounded up to whole
             // 512-byte sectors, so an unaligned tail (e.g. a 461-byte file)
             // still appears as a full, NUL-padded sector instead of silently
-            // truncating the last bytes. `read_exact_zero_tail` serves the
-            // bytes beyond EOF as zeroes.
+            // truncating the last bytes. `read_exact_zero_tail` / `Qcow2::read_at`
+            // serve the bytes beyond the virtual size as zeroes.
             capacity: len.div_ceil(SECTOR_SIZE as u64),
             num_queues: 1,
             ..Default::default()
@@ -256,6 +286,8 @@ impl Block {
             config,
             feature,
             api: spec.api,
+            #[cfg(target_os = "linux")]
+            uring: UringState::new(),
         })
     }
 
@@ -428,7 +460,7 @@ impl VirtioMio for Block {
                     data,
                     offset,
                     status,
-                }) => match read_exact_zero_tail(&self.disk, data, offset, 0) {
+                }) => match self.disk.read_at(data, offset) {
                     Ok(_) => {
                         *status = Status::OK.into();
                         data.len() as u32 + 1
@@ -444,7 +476,7 @@ impl VirtioMio for Block {
                     offset,
                     status,
                 }) => {
-                    match self.disk.write_all_at(data, offset) {
+                    match self.disk.write_at(data, offset) {
                         Ok(_) => *status = Status::OK.into(),
                         Err(e) => {
                             log::error!("{}: write: {e}", self.name);
@@ -454,7 +486,7 @@ impl VirtioMio for Block {
                     1
                 }
                 Ok(BlkRequest::Flush { status }) => {
-                    match self.disk.sync_data() {
+                    match self.disk.flush() {
                         Ok(_) => *status = Status::OK.into(),
                         Err(e) => {
                             log::error!("{}: flush: {e}", self.name);
@@ -479,28 +511,127 @@ impl VirtioIoUring for Block {
         Ok(())
     }
 
+    fn reset(&mut self) {
+        self.uring.qcow2_in_flight.clear();
+    }
+
     fn handle_desc(&mut self, _q_index: u16, chain: &mut DescChain) -> Result<BufferAction> {
-        let fd = Fd(self.disk.as_raw_fd());
-        let action = match Block::handle_desc(self, chain)? {
-            BlkRequest::Done { written } => BufferAction::Written(written),
-            BlkRequest::In { data, offset, .. } => {
+        let chain_id = chain.id();
+        let req = Block::handle_desc(self, chain)?;
+        match (&mut self.disk, req) {
+            (_, BlkRequest::Done { written }) => Ok(BufferAction::Written(written)),
+            (BlkBackend::Raw(file), BlkRequest::In { data, offset, .. }) => {
+                let fd = Fd(file.as_raw_fd());
                 let read = opcode::Read::new(fd, data.as_mut_ptr(), data.len() as u32)
                     .offset(offset)
                     .build();
-                BufferAction::Sqe(read)
+                Ok(BufferAction::Sqe(read))
             }
-            BlkRequest::Out { data, offset, .. } => {
+            (BlkBackend::Raw(file), BlkRequest::Out { data, offset, .. }) => {
+                let fd = Fd(file.as_raw_fd());
                 let write = opcode::Write::new(fd, data.as_ptr(), data.len() as u32)
                     .offset(offset)
                     .build();
-                BufferAction::Sqe(write)
+                Ok(BufferAction::Sqe(write))
             }
-            BlkRequest::Flush { .. } => {
+            (BlkBackend::Raw(file), BlkRequest::Flush { .. }) => {
+                let fd = Fd(file.as_raw_fd());
                 let flush = opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build();
-                BufferAction::Sqe(flush)
+                Ok(BufferAction::Sqe(flush))
             }
-        };
-        Ok(action)
+            (
+                BlkBackend::Qcow2(img),
+                BlkRequest::In {
+                    data,
+                    offset,
+                    status,
+                },
+            ) => match img.map_single_cluster(offset, data.len(), false) {
+                Ok(Some(host_offset)) => {
+                    let fd = Fd(img.file().as_raw_fd());
+                    let read = opcode::Read::new(fd, data.as_mut_ptr(), data.len() as u32)
+                        .offset(host_offset)
+                        .build();
+                    self.uring
+                        .qcow2_in_flight
+                        .insert(chain_id, Qcow2InFlight::Read { host_offset });
+                    Ok(BufferAction::Sqe(read))
+                }
+                Ok(None) => {
+                    // Drain any in-flight SQEs before running a synchronous
+                    // multi-cluster/backing/compressed read so ordering is preserved.
+                    if !self.uring.qcow2_in_flight.is_empty() {
+                        return Ok(BufferAction::Break);
+                    }
+                    match img.read_at(data, offset) {
+                        Ok(()) => {
+                            *status = Status::OK.into();
+                            Ok(BufferAction::Written(data.len() as u32 + 1))
+                        }
+                        Err(e) => {
+                            log::error!("{}: read: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            Ok(BufferAction::Written(1))
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::error!("{}: read map: {e}", self.name);
+                    *status = Status::IOERR.into();
+                    Ok(BufferAction::Written(1))
+                }
+            },
+            (
+                BlkBackend::Qcow2(img),
+                BlkRequest::Out {
+                    data,
+                    offset,
+                    status,
+                },
+            ) => match img.map_single_cluster(offset, data.len(), true) {
+                Ok(Some(host_offset)) => {
+                    let fd = Fd(img.file().as_raw_fd());
+                    let write = opcode::Write::new(fd, data.as_ptr(), data.len() as u32)
+                        .offset(host_offset)
+                        .build();
+                    self.uring
+                        .qcow2_in_flight
+                        .insert(chain_id, Qcow2InFlight::Write { host_offset });
+                    Ok(BufferAction::Sqe(write))
+                }
+                Ok(None) => {
+                    // Drain in-flight SQEs before mutating L1/L2/refcount metadata.
+                    if !self.uring.qcow2_in_flight.is_empty() {
+                        return Ok(BufferAction::Break);
+                    }
+                    match img.write_at(data, offset) {
+                        Ok(()) => *status = Status::OK.into(),
+                        Err(e) => {
+                            log::error!("{}: write: {e}", self.name);
+                            *status = Status::IOERR.into();
+                        }
+                    }
+                    Ok(BufferAction::Written(1))
+                }
+                Err(e) => {
+                    log::error!("{}: write map: {e}", self.name);
+                    *status = Status::IOERR.into();
+                    Ok(BufferAction::Written(1))
+                }
+            },
+            (BlkBackend::Qcow2(img), BlkRequest::Flush { .. }) => {
+                // Ensure all previously submitted writes finish before flushing.
+                if !self.uring.qcow2_in_flight.is_empty() {
+                    return Ok(BufferAction::Break);
+                }
+                let fd = Fd(img.file().as_raw_fd());
+                let flush = opcode::Fsync::new(fd).flags(FsyncFlags::DATASYNC).build();
+                self.uring
+                    .qcow2_in_flight
+                    .insert(chain_id, Qcow2InFlight::Flush);
+                Ok(BufferAction::Sqe(flush))
+            }
+        }
     }
 
     fn complete_desc(&mut self, q_index: u16, chain: &mut DescChain, cqe: &Cqe) -> Result<u32> {
@@ -512,38 +643,103 @@ impl VirtioIoUring for Block {
             log::error!("{}: queue-{q_index} io error: {err}", self.name);
             Status::IOERR
         };
-        match Block::handle_desc(self, chain)? {
-            // The header is read from guest memory again, so a driver that
-            // changed it while the request was in flight can end up here.
-            // The status is already set.
-            BlkRequest::Done { written } => Ok(written),
-            BlkRequest::Flush { status } => {
-                *status = status_code.into();
-                Ok(1)
-            }
-            BlkRequest::In {
-                data,
-                offset,
-                status,
-            } => {
-                let Ok(filled) = usize::try_from(result) else {
-                    *status = Status::IOERR.into();
-                    return Ok(1);
+
+        match &self.disk {
+            BlkBackend::Qcow2(img) => {
+                let Some(op) = self.uring.qcow2_in_flight.remove(&chain.id()) else {
+                    return error::InvalidBuffer.fail();
                 };
-                if filled < data.len()
-                    && let Err(e) = read_exact_zero_tail(&self.disk, data, offset, filled)
-                {
-                    log::error!("{}: queue-{q_index} read: {e}", self.name);
-                    *status = Status::IOERR.into();
-                    return Ok(1);
+                let [data_in @ .., status_buf] = &mut chain.writable[..] else {
+                    return error::InvalidBuffer.fail();
+                };
+                let [status] = &mut status_buf[..] else {
+                    return error::InvalidBuffer.fail();
+                };
+                match op {
+                    Qcow2InFlight::Read { host_offset } => {
+                        let [data] = data_in else {
+                            return error::InvalidBuffer.fail();
+                        };
+                        let Ok(filled) = usize::try_from(result) else {
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        };
+                        if filled < data.len()
+                            && let Err(e) = blk::read_at_zero_eof(
+                                img.file(),
+                                &mut data[filled..],
+                                host_offset + filled as u64,
+                            )
+                        {
+                            log::error!("{}: queue-{q_index} read: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        }
+                        *status = Status::OK.into();
+                        Ok(data.len() as u32 + 1)
+                    }
+                    Qcow2InFlight::Write { host_offset } => {
+                        let Ok(written) = usize::try_from(result) else {
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        };
+                        let [_, data_out @ ..] = &chain.readable[..] else {
+                            return error::InvalidBuffer.fail();
+                        };
+                        let [data] = data_out else {
+                            return error::InvalidBuffer.fail();
+                        };
+                        if written < data.len()
+                            && let Err(e) = img
+                                .file()
+                                .write_all_at(&data[written..], host_offset + written as u64)
+                        {
+                            log::error!("{}: queue-{q_index} write: {e}", self.name);
+                            *status = Status::IOERR.into();
+                            return Ok(1);
+                        }
+                        *status = Status::OK.into();
+                        Ok(1)
+                    }
+                    Qcow2InFlight::Flush => {
+                        *status = status_code.into();
+                        Ok(1)
+                    }
                 }
-                *status = Status::OK.into();
-                Ok(data.len() as u32 + 1)
             }
-            BlkRequest::Out { status, .. } => {
-                *status = status_code.into();
-                Ok(1)
-            }
+            BlkBackend::Raw(file) => match Block::handle_desc(self, chain)? {
+                // The header is read from guest memory again, so a driver that
+                // changed it while the request was in flight can end up here.
+                // The status is already set.
+                BlkRequest::Done { written } => Ok(written),
+                BlkRequest::Flush { status } => {
+                    *status = status_code.into();
+                    Ok(1)
+                }
+                BlkRequest::In {
+                    data,
+                    offset,
+                    status,
+                } => {
+                    let Ok(filled) = usize::try_from(result) else {
+                        *status = Status::IOERR.into();
+                        return Ok(1);
+                    };
+                    if filled < data.len()
+                        && let Err(e) = blk::read_exact_zero_tail(file, data, offset, filled)
+                    {
+                        log::error!("{}: queue-{q_index} read: {e}", self.name);
+                        *status = Status::IOERR.into();
+                        return Ok(1);
+                    }
+                    *status = Status::OK.into();
+                    Ok(data.len() as u32 + 1)
+                }
+                BlkRequest::Out { status, .. } => {
+                    *status = status_code.into();
+                    Ok(1)
+                }
+            },
         }
     }
 }

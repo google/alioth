@@ -91,6 +91,8 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[snafu(display("vhost error"), context(false))]
     Vhost { source: Box<vhost::Error> },
+    #[snafu(display("blk error"), context(false))]
+    Blk { source: Box<crate::blk::Error> },
     #[snafu(display("fuse error"), context(false))]
     Fuse { source: Box<crate::fuse::Error> },
 }

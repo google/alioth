@@ -14,7 +14,9 @@
 
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -22,13 +24,14 @@ use std::time::Duration;
 use flume::Receiver;
 use rstest::rstest;
 use tempfile::TempDir;
-use zerocopy::IntoBytes;
+use zerocopy::{FromZeros, IntoBytes};
 
+use crate::blk::qcow2::{QCOW2_MAGIC, Qcow2Compression, Qcow2Hdr};
+use crate::blk::{self, ImageFormat};
 use crate::mem::mapped::{Ram, RamBus};
+use crate::utils::endian::Bu64;
 use crate::virtio::VirtioFeature;
-use crate::virtio::dev::blk::{
-    BlkFileSpec, Block, Request, RequestType, SECTOR_SIZE, Status, read_exact_zero_tail,
-};
+use crate::virtio::dev::blk::{BlkFileSpec, Block, Request, RequestType, SECTOR_SIZE, Status};
 use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
 use crate::virtio::queue::QueueReg;
 use crate::virtio::queue::split::SplitQueue;
@@ -55,13 +58,21 @@ struct BlkWorker {
 
 impl BlkWorker {
     fn spawn(path: &Path, readonly: bool, api: WorkerApi) -> Self {
-        let dev = BlkFileSpec {
+        Self::spawn_with_format(path, ImageFormat::Raw, readonly, api)
+    }
+
+    fn spawn_with_format(path: &Path, format: ImageFormat, readonly: bool, api: WorkerApi) -> Self {
+        Self::spawn_spec(BlkFileSpec {
             path: Box::from(path),
+            format,
             readonly,
+            backing_files: false,
             api,
-        }
-        .build("blk")
-        .unwrap();
+        })
+    }
+
+    fn spawn_spec(spec: BlkFileSpec) -> Self {
+        let dev = spec.build("blk").unwrap();
         let ram_bus = Arc::new(tests::fixture_ram_bus());
         let regs: Arc<[QueueReg]> = Arc::from(tests::fixture_queues(1));
         let (event_tx, event_rx) = flume::unbounded();
@@ -171,6 +182,29 @@ impl BlkSession<'_> {
         self.ram.read(STATUS_ADDR, &mut status).unwrap();
         (Status::from(status[0]), used.len)
     }
+
+    fn flush(&mut self) -> (Status, u32) {
+        let req = Request {
+            type_: RequestType::FLUSH,
+            reserved: 0,
+            sector: 0,
+        };
+        self.ram.write(REQ_ADDR, req.as_bytes()).unwrap();
+        self.ram.write(STATUS_ADDR, &[0xff]).unwrap();
+
+        let id = self.guest_q.add_desc(
+            &[(REQ_ADDR, size_of::<Request>() as u32)],
+            &[(STATUS_ADDR, 1)],
+        );
+        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+        let used = self.guest_q.get_used().unwrap();
+        assert_eq!(used.id, id);
+
+        let mut status = [0u8; 1];
+        self.ram.read(STATUS_ADDR, &mut status).unwrap();
+        (Status::from(status[0]), used.len)
+    }
 }
 
 #[rstest]
@@ -247,7 +281,9 @@ fn capacity_is_rounded_up_to_whole_sectors(#[case] file_len: usize, #[case] expe
     let block = Block::new(
         BlkFileSpec {
             path: Box::from(path.as_path()),
+            format: ImageFormat::Raw,
             readonly: true,
+            backing_files: false,
             api: WorkerApi::default(),
         },
         "test",
@@ -268,37 +304,37 @@ fn read_exact_zero_tail_cases() {
 
     // Full-sector read covers the 461 real bytes and zero-pads the rest.
     let mut buf = [0x5a; SECTOR_SIZE];
-    read_exact_zero_tail(&file, &mut buf, 0, 0).unwrap();
+    blk::read_exact_zero_tail(&file, &mut buf, 0, 0).unwrap();
     assert!(buf[..461].iter().all(|&b| b == 0xa5));
     assert!(buf[461..].iter().all(|&b| b == 0));
 
     // Completing after an initial partial read (e.g. io_uring short read before EOF).
     let mut buf = [0x5a; SECTOR_SIZE];
     buf[..200].fill(0xa5);
-    read_exact_zero_tail(&file, &mut buf, 0, 200).unwrap();
+    blk::read_exact_zero_tail(&file, &mut buf, 0, 200).unwrap();
     assert!(buf[..461].iter().all(|&b| b == 0xa5));
     assert!(buf[461..].iter().all(|&b| b == 0));
 
     // Completing when the initial read already reached EOF.
     let mut buf = [0x5a; SECTOR_SIZE];
     buf[..461].fill(0xa5);
-    read_exact_zero_tail(&file, &mut buf, 0, 461).unwrap();
+    blk::read_exact_zero_tail(&file, &mut buf, 0, 461).unwrap();
     assert!(buf[..461].iter().all(|&b| b == 0xa5));
     assert!(buf[461..].iter().all(|&b| b == 0));
 
     // Read starting beyond EOF is an error.
     let mut buf = [0u8; SECTOR_SIZE];
-    let err = read_exact_zero_tail(&file, &mut buf, SECTOR_SIZE as u64, 0).unwrap_err();
+    let err = blk::read_exact_zero_tail(&file, &mut buf, SECTOR_SIZE as u64, 0).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
 
     // Read starting before EOF but extending a full sector or more past EOF is an error.
     let mut buf = [0u8; SECTOR_SIZE * 2];
-    let err = read_exact_zero_tail(&file, &mut buf, 0, 0).unwrap_err();
+    let err = blk::read_exact_zero_tail(&file, &mut buf, 0, 0).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
 
     // Overflowing offset is rejected.
     let mut buf = [0u8; SECTOR_SIZE];
-    let err = read_exact_zero_tail(&file, &mut buf, u64::MAX, 1).unwrap_err();
+    let err = blk::read_exact_zero_tail(&file, &mut buf, u64::MAX, 1).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
@@ -414,7 +450,9 @@ fn io_uring_request_changed_in_flight(
         .unwrap();
     let spec = BlkFileSpec {
         path: Box::from(path.as_path()),
+        format: ImageFormat::Raw,
         readonly: true,
+        backing_files: false,
         api: WorkerApi::IoUring,
     };
     let mut block = Block::new(spec, "blk").unwrap();
@@ -472,4 +510,396 @@ fn io_uring_request_changed_in_flight(
     let mut status = [0u8; 1];
     ram.read(STATUS_ADDR, &mut status).unwrap();
     assert_eq!(Status::from(status[0]), expected);
+}
+
+fn create_empty_qcow2(path: &Path, cluster_bits: u32, virtual_size: u64) {
+    let cluster_size = 1u64 << cluster_bits;
+    let l2_entries = cluster_size / 8;
+    let l1_size = virtual_size.div_ceil(cluster_size).div_ceil(l2_entries) as u32;
+    let l1_offset = if l1_size > 0 { 3 * cluster_size } else { 0 };
+
+    let mut hdr = Qcow2Hdr::new_zeroed();
+    hdr.magic = QCOW2_MAGIC;
+    hdr.version = 3.into();
+    hdr.cluster_bits = cluster_bits.into();
+    hdr.size = virtual_size.into();
+    hdr.l1_size = l1_size.into();
+    hdr.l1_table_offset = l1_offset.into();
+    hdr.refcount_table_offset = cluster_size.into();
+    hdr.refcount_table_clusters = 1.into();
+    hdr.refcount_order = 4.into();
+    hdr.header_length = (size_of::<Qcow2Hdr>() as u32).into();
+    hdr.compression_type = Qcow2Compression::DEFLATE;
+
+    let f = File::create(path).unwrap();
+    f.write_all_at(hdr.as_bytes(), 0).unwrap();
+    f.write_all_at(Bu64::from(2 * cluster_size).as_bytes(), cluster_size)
+        .unwrap();
+    let mut rb0 = vec![0u8; cluster_size as usize];
+    let used_clusters = if l1_size > 0 { 4 } else { 3 };
+    for c in 0..used_clusters {
+        rb0[c * 2..c * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
+    }
+    f.write_all_at(&rb0, 2 * cluster_size).unwrap();
+    if l1_size > 0 {
+        f.write_all_at(&vec![0u8; l1_size as usize * 8], l1_offset)
+            .unwrap();
+    }
+}
+
+#[rstest]
+#[case::mio(WorkerApi::Mio)]
+#[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
+fn worker_qcow2_read_write_flush(#[case] api: WorkerApi) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("disk.qcow2");
+    // 4 KiB clusters, 32 KiB virtual disk (64 sectors).
+    create_empty_qcow2(&path, 12, 32 * 1024);
+
+    let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, api);
+    worker.run(|s| {
+        // Unallocated read returns zeros.
+        let (status, written, buf) = s.read(0, 4096);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 4096 + 1);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // First write to cluster 0 allocates cluster (cold path on io_uring).
+        let first_data = [0x3cu8; 1024];
+        let (status, written) = s.write(2, &first_data);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+
+        // Subsequent single-cluster read/write inside cluster 0 hits fast path on io_uring.
+        let (status, written, buf) = s.read(2, 1024);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1024 + 1);
+        assert_eq!(buf, first_data);
+
+        let overwrite = [0x7au8; 512];
+        let (status, written) = s.write(3, &overwrite);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+
+        // Multi-cluster spanning write across clusters 1, 2, 3 (sectors 7..25 = 9 KiB).
+        let span: Vec<u8> = (0..9 * 1024).map(|i| (i % 199) as u8).collect();
+        let (status, written) = s.write(7, &span);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+
+        // Flush persisted data.
+        let (status, written) = s.flush();
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+
+        // Multi-cluster spanning read back.
+        let (status, written, buf) = s.read(7, span.len());
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, span.len() as u32 + 1);
+        assert_eq!(buf, span);
+
+        // Out-of-bounds read/write rejected.
+        let (status, written, _) = s.read(64, SECTOR_SIZE);
+        assert_eq!(status, Status::IOERR);
+        assert_eq!(written, 1);
+        let (status, written) = s.write(63, &[0x11; SECTOR_SIZE * 2]);
+        assert_eq!(status, Status::IOERR);
+        assert_eq!(written, 1);
+    });
+    worker.shutdown();
+
+    // Reopen readonly and verify persistence + RO write rejection.
+    let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, true, api);
+    worker.run(|s| {
+        let (status, _, buf) = s.read(2, 1024);
+        assert_eq!(status, Status::OK);
+        assert!(buf[..512].iter().all(|&b| b == 0x3c));
+        assert!(buf[512..].iter().all(|&b| b == 0x7a));
+
+        let (status, written) = s.write(0, &[0x99; SECTOR_SIZE]);
+        assert_eq!(status, Status::IOERR);
+        assert_eq!(written, 1);
+    });
+    worker.shutdown();
+}
+
+#[rstest]
+#[case::mio(WorkerApi::Mio)]
+#[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
+fn worker_qcow2_unaligned_tail(#[case] api: WorkerApi) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("short.qcow2");
+    create_empty_qcow2(&path, 12, 461);
+
+    let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, api);
+    worker.run(|s| {
+        let (status, written) = s.write(0, &[0x55; SECTOR_SIZE]);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, 1);
+
+        let (status, written, buf) = s.read(0, SECTOR_SIZE);
+        assert_eq!(status, Status::OK);
+        assert_eq!(written, SECTOR_SIZE as u32 + 1);
+        assert!(buf[..461].iter().all(|&b| b == 0x55));
+        assert!(buf[461..].iter().all(|&b| b == 0));
+    });
+    worker.shutdown();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_qcow2_io_uring_mixed_batch_barrier() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("batch.qcow2");
+    create_empty_qcow2(&path, 12, 16 * 1024);
+
+    let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, WorkerApi::IoUring);
+    worker.run(|s| {
+        // Pre-allocate cluster 0 so requests targeting cluster 0 take the SQE fast path.
+        let (status, _) = s.write(0, &[0x11; 4096]);
+        assert_eq!(status, Status::OK);
+
+        // Queue a single batch combining:
+        // 1) hot-path Read on cluster 0 (Sqe)
+        // 2) hot-path Write on cluster 0 (Sqe)
+        // 3) cold-path allocating Write on cluster 1 (triggers BufferAction::Break until SQEs drain)
+        // 4) Flush (drains and submits Fsync Sqe)
+        // 5) hot-path Read on cluster 1 (sees newly written data)
+        let slots = [
+            (DATA_ADDR, DATA_ADDR + 0x2000, DATA_ADDR + 0x8000),
+            (DATA_ADDR + 0x0100, DATA_ADDR + 0x3000, DATA_ADDR + 0x8001),
+            (DATA_ADDR + 0x0200, DATA_ADDR + 0x4000, DATA_ADDR + 0x8002),
+            (DATA_ADDR + 0x0300, DATA_ADDR + 0x5000, DATA_ADDR + 0x8003),
+            (DATA_ADDR + 0x0400, DATA_ADDR + 0x6000, DATA_ADDR + 0x8004),
+        ];
+
+        let r0 = Request {
+            type_: RequestType::IN,
+            reserved: 0,
+            sector: 0,
+        };
+        let r1 = Request {
+            type_: RequestType::OUT,
+            reserved: 0,
+            sector: 1,
+        };
+        let r2 = Request {
+            type_: RequestType::OUT,
+            reserved: 0,
+            sector: 8, // cluster 1 (unallocated)
+        };
+        let r3 = Request {
+            type_: RequestType::FLUSH,
+            reserved: 0,
+            sector: 0,
+        };
+        let r4 = Request {
+            type_: RequestType::IN,
+            reserved: 0,
+            sector: 8,
+        };
+
+        s.ram.write(slots[0].0, r0.as_bytes()).unwrap();
+        s.ram.write(slots[1].0, r1.as_bytes()).unwrap();
+        s.ram.write(slots[1].1, &[0x22; SECTOR_SIZE]).unwrap();
+        s.ram.write(slots[2].0, r2.as_bytes()).unwrap();
+        s.ram.write(slots[2].1, &[0x33; SECTOR_SIZE]).unwrap();
+        s.ram.write(slots[3].0, r3.as_bytes()).unwrap();
+        s.ram.write(slots[4].0, r4.as_bytes()).unwrap();
+        for &(_, _, st) in &slots {
+            s.ram.write(st, &[0xff]).unwrap();
+        }
+
+        let id0 = s.guest_q.add_desc(
+            &[(slots[0].0, size_of::<Request>() as u32)],
+            &[(slots[0].1, SECTOR_SIZE as u32), (slots[0].2, 1)],
+        );
+        let id1 = s.guest_q.add_desc(
+            &[
+                (slots[1].0, size_of::<Request>() as u32),
+                (slots[1].1, SECTOR_SIZE as u32),
+            ],
+            &[(slots[1].2, 1)],
+        );
+        let id2 = s.guest_q.add_desc(
+            &[
+                (slots[2].0, size_of::<Request>() as u32),
+                (slots[2].1, SECTOR_SIZE as u32),
+            ],
+            &[(slots[2].2, 1)],
+        );
+        let id3 = s.guest_q.add_desc(
+            &[(slots[3].0, size_of::<Request>() as u32)],
+            &[(slots[3].2, 1)],
+        );
+        let id4 = s.guest_q.add_desc(
+            &[(slots[4].0, size_of::<Request>() as u32)],
+            &[(slots[4].1, SECTOR_SIZE as u32), (slots[4].2, 1)],
+        );
+
+        assert!(s.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+
+        let mut completed = Vec::new();
+        while completed.len() < 5 {
+            if let Some(used) = s.guest_q.get_used() {
+                completed.push(used.id);
+            } else {
+                assert_eq!(s.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
+            }
+        }
+        assert!(completed.contains(&id0));
+        assert!(completed.contains(&id1));
+        assert!(completed.contains(&id2));
+        assert!(completed.contains(&id3));
+        assert!(completed.contains(&id4));
+
+        for &(_, _, st) in &slots {
+            let mut b = [0u8; 1];
+            s.ram.read(st, &mut b).unwrap();
+            assert_eq!(Status::from(b[0]), Status::OK);
+        }
+        let mut buf0 = [0u8; SECTOR_SIZE];
+        s.ram.read(slots[0].1, &mut buf0).unwrap();
+        assert!(buf0.iter().all(|&b| b == 0x11));
+
+        let mut buf4 = [0u8; SECTOR_SIZE];
+        s.ram.read(slots[4].1, &mut buf4).unwrap();
+        assert!(buf4.iter().all(|&b| b == 0x33));
+    });
+    worker.shutdown();
+}
+
+#[rstest]
+#[case::mio(WorkerApi::Mio)]
+#[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
+fn worker_qcow2_qemu_img_end_to_end(#[case] api: WorkerApi) {
+    if !Command::new("qemu-img")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+
+    let dir = TempDir::new().unwrap();
+    let base_raw = dir.path().join("base.raw");
+    let size = 256 * 1024; // 256 KiB (4 x 64 KiB clusters)
+    let mut truth: Vec<u8> = (0..size).map(|i| ((i / 512) ^ 0x5a) as u8).collect();
+    fs::write(&base_raw, &truth).unwrap();
+
+    let base_qcow2 = dir.path().join("base.qcow2");
+    assert!(
+        Command::new("qemu-img")
+            .args([
+                "convert",
+                "-f",
+                "raw",
+                "-O",
+                "qcow2",
+                "-c",
+                base_raw.to_str().unwrap(),
+                base_qcow2.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let overlay = dir.path().join("overlay.qcow2");
+    assert!(
+        Command::new("qemu-img")
+            .args([
+                "create",
+                "-f",
+                "qcow2",
+                "-b",
+                "base.qcow2",
+                "-F",
+                "qcow2",
+                overlay.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Overlay must be rejected unless backing_files is explicitly enabled.
+    assert!(
+        Block::new(
+            BlkFileSpec {
+                path: Box::from(overlay.as_path()),
+                format: ImageFormat::Qcow2,
+                readonly: false,
+                backing_files: false,
+                api,
+            },
+            "blk",
+        )
+        .is_err()
+    );
+
+    let worker = BlkWorker::spawn_spec(BlkFileSpec {
+        path: Box::from(overlay.as_path()),
+        format: ImageFormat::Qcow2,
+        readonly: false,
+        backing_files: true,
+        api,
+    });
+    worker.run(|s| {
+        // Read through compressed backing file.
+        let (status, _, buf) = s.read(0, 4096);
+        assert_eq!(status, Status::OK);
+        assert_eq!(buf, &truth[..4096]);
+
+        // COW partial write in cluster 0.
+        let p0 = vec![0xaa; 2048];
+        let (status, _) = s.write(2, &p0);
+        assert_eq!(status, Status::OK);
+        truth[1024..3072].copy_from_slice(&p0);
+
+        // Hot-path overwrite in already-allocated cluster 0.
+        let p1 = vec![0xbb; 1024];
+        let (status, _) = s.write(4, &p1);
+        assert_eq!(status, Status::OK);
+        truth[2048..3072].copy_from_slice(&p1);
+
+        // Multi-cluster write spanning cluster 1 -> cluster 2 (64 KiB boundary).
+        let span = vec![0xcc; 8192];
+        let (status, _) = s.write(252, &span); // offset 126 KiB .. 134 KiB
+        assert_eq!(status, Status::OK);
+        truth[252 * 512..252 * 512 + 8192].copy_from_slice(&span);
+
+        let (status, _) = s.flush();
+        assert_eq!(status, Status::OK);
+    });
+    worker.shutdown();
+
+    let expected_raw = dir.path().join("expected.raw");
+    fs::write(&expected_raw, &truth).unwrap();
+
+    let check = Command::new("qemu-img")
+        .args(["check", "--output=json"])
+        .arg(&overlay)
+        .output()
+        .unwrap();
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(check.status.success(), "{check_out}");
+    assert!(
+        check_out.contains("\"check-errors\": 0")
+            && !check_out.contains("\"corruptions\"")
+            && !check_out.contains("\"leaks\""),
+        "unexpected qemu-img check output: {check_out}"
+    );
+
+    let cmp = Command::new("qemu-img")
+        .args(["compare", "-f", "qcow2", "-F", "raw"])
+        .arg(&overlay)
+        .arg(&expected_raw)
+        .output()
+        .unwrap();
+    assert!(
+        cmp.status.success(),
+        "qemu-img compare failed: {}",
+        String::from_utf8_lossy(&cmp.stdout)
+    );
 }

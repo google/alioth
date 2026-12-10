@@ -148,3 +148,33 @@ pub(crate) fn read_at_zero_eof(file: &File, buf: &mut [u8], offset: u64) -> io::
     buf[got..].fill(0);
     Ok(())
 }
+
+/// Completes reading `buf.len()` bytes at `offset`, assuming `filled` bytes
+/// have already been read into `buf[..filled]`, and zero-pads an unaligned
+/// trailing sector past EOF.
+///
+/// The device capacity is the file size rounded up to whole 512-byte
+/// sectors, so an in-bounds sector-aligned read covering an unaligned tail
+/// legitimately extends up to `SECTOR_SIZE - 1` bytes past EOF. EOF with a
+/// full sector or more unread, which includes EOF at the start of the
+/// request, remains an [`ErrorKind::UnexpectedEof`] error.
+pub(crate) fn read_exact_zero_tail(
+    file: &File,
+    buf: &mut [u8],
+    offset: u64,
+    filled: usize,
+) -> io::Result<()> {
+    if filled >= buf.len() {
+        return Ok(());
+    }
+    let Some(cur_offset) = offset.checked_add(filled as u64) else {
+        return Err(ErrorKind::InvalidInput.into());
+    };
+    let tail = &mut buf[filled..];
+    let got = read_at_count(file, tail, cur_offset)?;
+    if tail.len() - got >= SECTOR_SIZE {
+        return Err(ErrorKind::UnexpectedEof.into());
+    }
+    tail[got..].fill(0);
+    Ok(())
+}
