@@ -20,11 +20,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use libc::_SC_PAGESIZE;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::errors::BoxTrace;
-use crate::mem;
 use crate::sync::notifier::Notifier;
 use crate::sys::vfio::{
     DeviceFeature, VfioDeviceFeature, VfioDeviceFeatureDmaBuf, VfioDeviceFeatureFlag,
@@ -34,17 +32,11 @@ use crate::sys::vfio::{
     vfio_device_get_irq_info, vfio_device_get_region_info, vfio_device_reset, vfio_device_set_irqs,
 };
 use crate::vfio::{Result, error};
+use crate::{mem, sys};
 
 /// Maximum `vfio_region_info` buffer size (including capability chain) accepted
 /// from kernel VFIO.
 const MAX_REGION_INFO_SIZE: usize = 1 << 20;
-
-/// Returns the host page size in bytes.
-pub(crate) fn host_page_size() -> u64 {
-    let size = unsafe { libc::sysconf(_SC_PAGESIZE) };
-    assert!(size > 0 && (size as u64).is_power_of_two());
-    size as u64
-}
 
 /// A sub-region of a device region that can be directly `mmap()`ed into host
 /// memory.
@@ -182,7 +174,7 @@ pub(crate) fn parse_sparse_mmap_cap(
         .fail();
     };
 
-    let page_mask = host_page_size() - 1;
+    let page_mask = sys::host_page_size() - 1;
     let mut areas = Vec::with_capacity(cap.nr_areas as usize);
     for chunk in areas_bytes.chunks_exact(area_size) {
         let (area, _) = VfioRegionSparseMmapArea::read_from_prefix(chunk).unwrap();

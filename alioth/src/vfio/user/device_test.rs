@@ -25,13 +25,14 @@ use zerocopy::{FromBytes, IntoBytes};
 use crate::mem::LayoutChanged;
 use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
+use crate::sys;
 use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqInfo, VfioIrqInfoFlag, VfioRegionInfo,
     VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionInfoFlag, VfioRegionSparseMmapArea,
 };
 use crate::utils::uds::{recv_msg_with_fds, send_msg_with_fds};
 use crate::vfio::Error;
-use crate::vfio::device::{self, Device};
+use crate::vfio::device::Device;
 use crate::vfio::user::bindings::{
     VfioRegionInfoCapSparseMmapFds, VfioRegionSparseMmapFdArea, VfioUserCmd, VfioUserDeviceInfo,
     VfioUserDmaUnmap, VfioUserHeader, VfioUserHeaderFlag, VfioUserIoFdType, VfioUserIoeventFdFlag,
@@ -505,7 +506,7 @@ fn serve_one_region_info(
 
 #[test]
 fn test_vfio_user_device_sparse_mmap_fds() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let (client, server) = UnixStream::pair().unwrap();
     let fd0 = tempfile::tempfile().unwrap();
     let fd1 = tempfile::tempfile().unwrap();
@@ -589,7 +590,7 @@ fn test_vfio_user_device_sparse_mmap_fds() {
 
 #[test]
 fn test_vfio_user_device_sparse_mmap_single_fd() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let (client, server) = UnixStream::pair().unwrap();
     let fd = tempfile::tempfile().unwrap();
 
@@ -647,7 +648,7 @@ fn test_vfio_user_device_sparse_mmap_single_fd() {
 
 #[test]
 fn test_vfio_user_device_sparse_mmap_fds_errors() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let cap_offset = size_of::<VfioRegionInfo>() as u32;
     let base_info = VfioRegionInfo {
         flags: VfioRegionInfoFlag::READ

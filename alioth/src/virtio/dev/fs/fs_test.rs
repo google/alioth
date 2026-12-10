@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use assert_matches::assert_matches;
 use flume::Receiver;
-use libc::{_SC_PAGESIZE, PROT_NONE, sysconf};
+use libc::PROT_NONE;
 use rstest::rstest;
 use tempfile::TempDir;
 use zerocopy::{FromBytes, IntoBytes};
@@ -36,6 +36,7 @@ use crate::fuse::bindings::{
 use crate::fuse::passthrough::Passthrough;
 use crate::fuse::{DaxRegion, Error, Fuse};
 use crate::mem::mapped::{ArcMemPages, Ram, RamBus};
+use crate::sys;
 use crate::virtio::dev::fs::shared_dir::SharedDirSpec;
 use crate::virtio::dev::fs::{Fs, FsConfig};
 use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
@@ -45,10 +46,6 @@ use crate::virtio::queue::tests::GuestQueue;
 use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender};
 use crate::virtio::{DeviceId, VirtioFeature};
 
-fn page_size() -> u64 {
-    unsafe { sysconf(_SC_PAGESIZE) as u64 }
-}
-
 #[rstest]
 #[case::first_page(0, 1, true)]
 #[case::last_page(1, 1, true)]
@@ -57,7 +54,7 @@ fn page_size() -> u64 {
 #[case::across_end(1, 2, false)]
 fn dax_range(#[case] offset: u64, #[case] len: u64, #[case] valid: bool) {
     // A DAX window of 2 pages, with `len` pages at page `offset` to map.
-    let page = page_size();
+    let page = sys::host_page_size();
     let window = ArcMemPages::from_anonymous(2 * page as usize, Some(PROT_NONE), None).unwrap();
     let (offset, len) = (offset * page, len * page);
 
@@ -82,7 +79,7 @@ fn dax_range(#[case] offset: u64, #[case] len: u64, #[case] valid: bool) {
 
 #[test]
 fn dax_range_overflow() {
-    let page = page_size();
+    let page = sys::host_page_size();
     let window = ArcMemPages::from_anonymous(page as usize, Some(PROT_NONE), None).unwrap();
     assert_matches!(
         window.unmap(u64::MAX, page),
@@ -118,7 +115,7 @@ fn num_queues(
 
 #[test]
 fn dax_write_and_unaligned_error() {
-    let page = page_size();
+    let page = sys::host_page_size();
     let window = ArcMemPages::from_anonymous(page as usize, Some(PROT_NONE), None).unwrap();
     let mut file = tempfile::tempfile().unwrap();
     file.set_len(page).unwrap();
@@ -277,7 +274,7 @@ fn fuse_hdr(opcode: FuseOpcode, unique: u64, nodeid: u64) -> FuseInHeader {
 fn test_virtio_fs_worker_end_to_end() {
     let dir = TempDir::new().unwrap();
     fs::create_dir(dir.path().join("sub")).unwrap();
-    let page = page_size() as usize;
+    let page = sys::host_page_size() as usize;
 
     // Build via SharedDirSpec with tag longer than 36 bytes (truncation) and DAX window.
     let long_tag = "a_very_long_virtiofs_mount_tag_exceeding_36_bytes";

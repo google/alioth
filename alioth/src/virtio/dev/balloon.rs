@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use alioth_macros::Layout;
-use libc::{_SC_PAGESIZE, MADV_DONTNEED};
+use libc::MADV_DONTNEED;
 use mio::Registry;
 use mio::event::Event;
 use parking_lot::RwLock;
@@ -33,7 +33,7 @@ use crate::virtio::dev::{DevSpec, DeviceId, Virtio, WorkerParam};
 use crate::virtio::queue::{Status, VirtQueue};
 use crate::virtio::worker::mio::{ActiveMio, Mio, VirtioMio};
 use crate::virtio::{FEATURE_BUILT_IN, IrqSender, Result};
-use crate::{bitflags, consts, ffi, impl_mmio_for_zerocopy, mem};
+use crate::{bitflags, consts, ffi, impl_mmio_for_zerocopy, mem, sys};
 
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Default, FromBytes, IntoBytes, Immutable, Layout)]
@@ -157,7 +157,7 @@ impl Balloon {
     }
 
     pub fn new(spec: BalloonSpec, name: impl Into<Arc<str>>) -> Result<Self> {
-        if unsafe { libc::sysconf(_SC_PAGESIZE) } != 1 << 12 {
+        if sys::host_page_size() != 1 << 12 {
             Err(Error::from(ErrorKind::Unsupported))?;
         }
         Ok(Self::new_inner(spec, name.into()))
