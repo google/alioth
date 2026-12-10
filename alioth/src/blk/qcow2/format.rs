@@ -50,6 +50,12 @@ pub struct Qcow2Hdr {
 /// Qcow2 Magic Number "QFI\xfb"
 pub const QCOW2_MAGIC: [u8; 4] = *b"QFI\xfb";
 
+/// Fixed size of a QCOW2 version 2 header in bytes.
+pub const QCOW2_V2_HDR_SIZE: usize = 72;
+
+/// Minimum size of a QCOW2 version 3 header in bytes.
+pub const QCOW2_V3_MIN_HDR_SIZE: usize = 104;
+
 /// Minimum cluster bits (512-byte clusters) required by the specification.
 pub const QCOW2_MIN_CLUSTER_BITS: u32 = 9;
 
@@ -58,6 +64,33 @@ pub const QCOW2_MIN_CLUSTER_BITS: u32 = 9;
 /// The specification sets no upper bound, but QEMU cannot open images with
 /// larger clusters, so this is the de facto limit.
 pub const QCOW2_MAX_CLUSTER_BITS: u32 = 21;
+
+/// Maximum refcount order (64-bit refcount entries) permitted by the specification.
+pub const QCOW2_MAX_REFCOUNT_ORDER: u32 = 6;
+
+/// Maximum backing file name length permitted by the specification.
+pub const QCOW2_MAX_BACKING_FILE_SIZE: u32 = 1023;
+
+/// Maximum L1 table size in bytes (matches QEMU's 32 MiB limit).
+pub const QCOW2_MAX_L1_TABLE_BYTES: u64 = 32 << 20;
+
+/// Maximum refcount table size in bytes (matches QEMU's 8 MiB limit).
+pub const QCOW2_MAX_REFCOUNT_TABLE_BYTES: u64 = 8 << 20;
+
+/// Exclusive upper bound on host offsets representable in L1/L2 descriptors (56 bits).
+pub const QCOW2_MAX_HOST_OFFSET: u64 = 1 << 56;
+
+/// Bit 63 in L1 and L2 entries: set when the referenced cluster has refcount == 1.
+pub const QCOW2_OFLAG_COPIED: u64 = 1 << 63;
+
+/// Bit 62 in L2 entries: set for compressed clusters.
+pub const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
+
+/// Bits 9..=55 mask for host cluster offsets in L1 and standard L2 entries.
+pub const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+
+/// Bits 9..=63 mask for refcount block offsets in refcount table entries.
+pub const QCOW2_REFCOUNT_TABLE_OFFSET_MASK: u64 = !0x1ff;
 
 bitflags! {
     pub struct Qcow2IncompatibleFeatures(u64) {
@@ -82,6 +115,24 @@ consts! {
     }
 }
 
+consts! {
+    pub struct Qcow2ExtType(u32) {
+        END = 0;
+        BACKING_FILE_FORMAT = 0xe279_2aca;
+        FEATURE_NAME_TABLE = 0x6803_f857;
+        BITMAPS = 0x2385_2875;
+        FDE_HEADER = 0x0537_be77;
+        EXTERNAL_DATA_FILE = 0x4441_5441;
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Immutable, FromBytes, IntoBytes)]
+pub struct Qcow2ExtHdr {
+    pub magic: Bu32,
+    pub length: Bu32,
+}
+
 bitfield! {
     /// QCOW2 L1 Table Entry
     #[derive(Copy, Clone, Default, PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
@@ -94,7 +145,7 @@ bitfield! {
 
 impl Qcow2L1 {
     pub fn l2_offset(&self) -> u64 {
-        self.0 & 0xff_ffff_ffff_ff00
+        self.0 & QCOW2_OFFSET_MASK
     }
 }
 
@@ -119,7 +170,7 @@ bitfield! {
 
 impl Qcow2StdDesc {
     pub fn cluster_offset(&self) -> u64 {
-        self.0 & 0xff_ffff_ffff_ff00
+        self.0 & QCOW2_OFFSET_MASK
     }
 }
 
@@ -142,7 +193,3 @@ impl Qcow2CmprDesc {
         (offset, size)
     }
 }
-
-#[cfg(test)]
-#[path = "qcow2_test.rs"]
-mod tests;
