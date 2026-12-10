@@ -24,7 +24,6 @@ use std::sync::Arc;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::errors::BoxTrace;
-use crate::mem;
 use crate::mem::LayoutChanged;
 use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
@@ -40,6 +39,7 @@ use crate::vfio::user::bindings::{
 };
 use crate::vfio::user::conn::VfioUserSession;
 use crate::vfio::{Result, error};
+use crate::{mem, sys};
 
 fn parse_sparse_mmap_fds_cap(
     info: &VfioRegionInfo,
@@ -84,7 +84,7 @@ fn parse_sparse_mmap_fds_cap(
         .fail();
     }
 
-    let page_mask = device::host_page_size() - 1;
+    let page_mask = sys::host_page_size() - 1;
     let shared_fds: Vec<Arc<File>> = fds.into_iter().map(|fd| Arc::new(File::from(fd))).collect();
     let mut mmaps = Vec::with_capacity(cap.nr_areas as usize);
     for chunk in areas_bytes.chunks_exact(area_size) {

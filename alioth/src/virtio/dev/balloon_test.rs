@@ -19,12 +19,12 @@ use std::time::Duration;
 
 use assert_matches::assert_matches;
 use flume::Receiver;
-use libc::_SC_PAGESIZE;
 use mio::Poll;
 use parking_lot::RwLock;
 
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::{ArcMemPages, RamBus};
+use crate::sys;
 use crate::virtio::dev::balloon::{
     Balloon, BalloonConfig, BalloonConfigMmio, BalloonFeature, BalloonQueue, BalloonSpec,
 };
@@ -37,12 +37,6 @@ use crate::virtio::worker::mio::VirtioMio;
 use crate::virtio::{DeviceId, FEATURE_BUILT_IN, VirtioFeature};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-
-fn host_page_size() -> usize {
-    let size = unsafe { libc::sysconf(_SC_PAGESIZE) };
-    assert!(size > 0);
-    size as usize
-}
 
 struct BalloonWorker {
     config: Arc<BalloonConfigMmio>,
@@ -201,7 +195,7 @@ fn test_balloon_config_mmio() {
 
 #[test]
 fn test_balloon_free_reporting_with_page_poison_nonzero() {
-    let page_size = host_page_size();
+    let page_size = sys::host_page_size() as usize;
 
     // Direct check on Balloon::free_reporting.
     let mut dev = Balloon::new_inner(
@@ -244,7 +238,7 @@ fn test_balloon_free_reporting_with_page_poison_nonzero() {
 
 #[test]
 fn test_balloon_free_reporting_with_page_poison_zero() {
-    let page_size = host_page_size();
+    let page_size = sys::host_page_size() as usize;
 
     let mut dev = Balloon::new_inner(
         BalloonSpec {
@@ -291,7 +285,7 @@ fn test_balloon_free_reporting_with_page_poison_zero() {
 
 #[test]
 fn test_balloon_free_reporting_without_page_poison() {
-    let page_size = host_page_size();
+    let page_size = sys::host_page_size() as usize;
 
     let mut dev = Balloon::new_inner(
         BalloonSpec {
@@ -339,7 +333,7 @@ fn test_balloon_free_reporting_without_page_poison() {
 
 #[test]
 fn test_balloon_reset_clears_state() {
-    let page_size = host_page_size();
+    let page_size = sys::host_page_size() as usize;
 
     // Direct check on VirtioMio::reset.
     let mut dev = Balloon::new_inner(
@@ -467,7 +461,7 @@ fn test_balloon_spec_and_metadata() {
     );
 
     let build_res = BalloonSpec::default().build("balloon");
-    if host_page_size() == 1 << 12 {
+    if sys::host_page_size() == 1 << 12 {
         assert_matches!(build_res, Ok(_));
     } else {
         assert_matches!(build_res, Err(_));

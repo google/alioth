@@ -42,9 +42,9 @@ use crate::pci::{self, Pci, PciBar};
 use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfo, VfioRegionInfoFlag,
 };
-use crate::vfio::device::{self, Device, RegionInfo, RegionMmap, RegionNotifier};
+use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
 use crate::vfio::{Result, error};
-use crate::{align_down, align_up, mem};
+use crate::{align_down, align_up, mem, sys};
 
 fn round_up_range(range: Range<usize>, page_shift: u32, max_end: usize) -> Range<usize> {
     if range.is_empty() {
@@ -120,7 +120,7 @@ fn normalize_msix_excluded(
     pba_range: &Range<usize>,
     region_size: usize,
 ) -> Vec<Range<usize>> {
-    let page_shift = device::host_page_size().trailing_zeros();
+    let page_shift = sys::host_page_size().trailing_zeros();
     let mut ranges: Vec<Range<usize>> = [
         round_up_range(table_range.clone(), page_shift, region_size),
         round_up_range(pba_range.clone(), page_shift, region_size),

@@ -30,10 +30,11 @@ use crate::pci::config::{
     BAR_IO, BAR_MEM32, Command, CommonHeader, DeviceHeader, HeaderType, Status,
 };
 use crate::pci::{Pci, PciBar};
+use crate::sys;
 use crate::sys::vfio::{VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfoFlag};
 use crate::vfio::Error;
+use crate::vfio::device::RegionMmap;
 use crate::vfio::device::tests::MockVfioDevice;
-use crate::vfio::device::{self, RegionMmap};
 use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev};
 
 /// No hypervisor notifier support, i.e. everything is emulated.
@@ -648,7 +649,7 @@ fn test_vfio_pci_bar_notifiers_without_registry() {
 
 #[test]
 fn test_vfio_pci_sparse_multi_fd_bar_and_gaps() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let mock = Arc::new(MockVfioDevice::default());
     let mut config = create_mock_pci_config_space();
     // Clear MSI-X capability so only sparse mmap drives splitting.
@@ -723,7 +724,7 @@ fn test_vfio_pci_sparse_multi_fd_bar_and_gaps() {
 
 #[test]
 fn test_vfio_pci_sparse_bar_split_by_msix() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let mock = Arc::new(MockVfioDevice::default());
     let mut config = create_mock_pci_config_space();
     // Place MSI-X table and PBA in page 2 of BAR 0.
@@ -786,7 +787,7 @@ fn test_vfio_pci_sparse_bar_split_by_msix() {
 
 #[test]
 fn test_vfio_pci_io_bar_ignores_mmap() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let mock = Arc::new(MockVfioDevice::default());
     let mut config = create_mock_pci_config_space();
     let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();

@@ -26,6 +26,7 @@ use parking_lot::{Mutex, RwLock};
 use zerocopy::IntoBytes;
 
 use crate::sync::notifier::Notifier;
+use crate::sys;
 use crate::sys::vfio::{
     VfioDeviceInfo, VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqInfo, VfioPciRegion,
     VfioRegionInfo, VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionInfoFlag,
@@ -397,7 +398,7 @@ fn build_sparse_buf(
 
 #[test]
 fn test_kernel_region_info_sparse_mmap_sorted_and_chained() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let mut info = VfioRegionInfo {
         index: 0,
         flags: VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
@@ -436,7 +437,7 @@ fn test_kernel_region_info_sparse_mmap_sorted_and_chained() {
 
 #[test]
 fn test_kernel_region_info_sparse_mmap_empty_does_not_fallback() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let mut info = VfioRegionInfo {
         index: 0,
         flags: VfioRegionInfoFlag::READ | VfioRegionInfoFlag::MMAP,
@@ -453,7 +454,7 @@ fn test_kernel_region_info_sparse_mmap_empty_does_not_fallback() {
 
 #[test]
 fn test_kernel_region_info_sparse_mmap_errors() {
-    let page = device::host_page_size();
+    let page = sys::host_page_size();
     let fd = dummy_fd();
     let base_info = VfioRegionInfo {
         index: 2,

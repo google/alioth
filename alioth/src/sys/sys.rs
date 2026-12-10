@@ -19,7 +19,15 @@ mod linux;
 #[path = "macos/macos.rs"]
 mod macos;
 
+use libc::_SC_PAGESIZE;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+
+/// Returns the host page size in bytes.
+pub fn host_page_size() -> u64 {
+    let size = unsafe { libc::sysconf(_SC_PAGESIZE) };
+    assert!(size > 0 && (size as u64).is_power_of_two());
+    size as u64
+}
