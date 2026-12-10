@@ -758,6 +758,141 @@ impl PciCap for VirtioPciNotifyCap {
     }
 }
 
+/// VirtIO 1.2 §4.1.4.7 PCI Configuration Access Capability (`cfg_type = 5`).
+#[derive(Debug)]
+pub struct VirtioPciCfgCap {
+    cap: RwLock<VirtioPciCap>,
+    msix_table: Arc<MsixTableMmio>,
+    registers: Arc<VirtioPciRegisterMmio>,
+    registers_offset: usize,
+    device_config: Arc<VirtioDeviceConfigBytes>,
+    device_config_offset: usize,
+}
+
+impl VirtioPciCfgCap {
+    fn new(
+        msix_table: Arc<MsixTableMmio>,
+        registers: Arc<VirtioPciRegisterMmio>,
+        registers_offset: usize,
+        device_config: Arc<VirtioDeviceConfigBytes>,
+        device_config_offset: usize,
+    ) -> Self {
+        Self {
+            cap: RwLock::new(VirtioPciCap {
+                header: PciCapHdr {
+                    id: PciCapId::Vendor as u8,
+                    ..Default::default()
+                },
+                cap_len: (size_of::<VirtioPciCap>() + 4) as u8,
+                cfg_type: VirtioPciCfg::Pci as u8,
+                ..Default::default()
+            }),
+            msix_table,
+            registers,
+            registers_offset,
+            device_config,
+            device_config_offset,
+        }
+    }
+
+    fn bar_target(&self, bar_offset: usize) -> Option<(&dyn Mmio, usize)> {
+        let msix_size = self.msix_table.size();
+        if bar_offset < msix_size {
+            return Some((self.msix_table.as_ref(), bar_offset));
+        }
+        let reg_end = self.registers_offset + self.registers.size();
+        if bar_offset >= self.registers_offset && bar_offset < reg_end {
+            return Some((self.registers.as_ref(), bar_offset - self.registers_offset));
+        }
+        let dev_cfg_size = self.device_config.size();
+        let dev_cfg_end = self.device_config_offset + dev_cfg_size;
+        if dev_cfg_size > 0 && bar_offset >= self.device_config_offset && bar_offset < dev_cfg_end {
+            return Some((
+                self.device_config.as_ref(),
+                bar_offset - self.device_config_offset,
+            ));
+        }
+        None
+    }
+}
+
+impl PciCap for VirtioPciCfgCap {
+    fn set_next(&mut self, val: u8) {
+        self.cap.write().header.next = val;
+    }
+}
+
+impl Mmio for VirtioPciCfgCap {
+    fn size(&self) -> usize {
+        size_of::<VirtioPciCap>() + 4
+    }
+
+    fn read(&self, offset: usize, size: u8) -> mem::Result<u64> {
+        if offset >= 16 {
+            if offset >= 20 {
+                return Ok(0);
+            }
+            let (bar, cfg_off, cfg_len) = {
+                let c = self.cap.read();
+                (c.bar, c.offset as usize, c.length as usize)
+            };
+            if bar != 0 {
+                return Ok(0);
+            }
+            let bar_off = cfg_off.saturating_add(offset - 16);
+            let max_sz = size.min((20 - offset) as u8).min(4);
+            let eff_size = if offset == 16 && matches!(cfg_len, 1 | 2 | 4) {
+                max_sz.min(cfg_len as u8)
+            } else {
+                max_sz
+            };
+            return if let Some((mmio, rel)) = self.bar_target(bar_off) {
+                mmio.read(rel, eff_size)
+            } else {
+                Ok(0)
+            };
+        }
+        let cap = self.cap.read();
+        Mmio::read(&*cap, offset, size)
+    }
+
+    fn write(&self, offset: usize, size: u8, val: u64) -> mem::Result<()> {
+        if offset >= 16 {
+            if offset >= 20 {
+                return Ok(());
+            }
+            let (bar, cfg_off, cfg_len) = {
+                let c = self.cap.read();
+                (c.bar, c.offset as usize, c.length as usize)
+            };
+            if bar != 0 {
+                return Ok(());
+            }
+            let bar_off = cfg_off.saturating_add(offset - 16);
+            let max_sz = size.min((20 - offset) as u8).min(4);
+            let eff_size = if offset == 16 && matches!(cfg_len, 1 | 2 | 4) {
+                max_sz.min(cfg_len as u8)
+            } else {
+                max_sz
+            };
+            if let Some((mmio, rel)) = self.bar_target(bar_off) {
+                return mmio.write(rel, eff_size, val);
+            }
+            return Ok(());
+        }
+        let mut cap = self.cap.write();
+        let bytes = cap.as_bytes_mut();
+        let val_bytes = val.to_le_bytes();
+        for i in 0..(size as usize).min(8) {
+            let pos = offset + i;
+            if pos == 4 || (8..16).contains(&pos) {
+                bytes[pos] = val_bytes[i];
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct VirtioPciDevice {
     pub name: Arc<String>,
@@ -930,21 +1065,6 @@ impl VirtioPciDevice {
             Arc::new(move || irq_routing.sync_to_host())
         };
 
-        let mut caps: Vec<Box<dyn PciCap>> = vec![
-            Box::new(MsixCapMmio {
-                cap: RwLock::new(cap_msix),
-                on_change: Some(irq_routing_cap_cb),
-            }),
-            Box::new(cap_common),
-            Box::new(cap_isr),
-            Box::new(cap_notify),
-        ];
-        if device_config.size() > 0 {
-            caps.push(Box::new(cap_device_config));
-        }
-
-        let cap_list = PciCapList::try_from(caps)?;
-
         // VirtIO v1.2 §5.12.3.2: virtio-iommu MUST NOT offer `VIRTIO_F_ACCESS_PLATFORM`.
         let device_feature = if device_id == DeviceId::Iommu {
             (spec.device_features | VirtioFeature::VERSION_1.bits())
@@ -965,6 +1085,10 @@ impl VirtioPciDevice {
                 .collect::<Vec<_>>(),
         );
 
+        let msix_table = Arc::new(MsixTableMmio {
+            entries: msix_entries,
+            on_change: Some(irq_routing_tbl_cb),
+        });
         let registers = Arc::new(VirtioPciRegisterMmio {
             name: name.clone(),
             dev_id: spec.dev,
@@ -974,10 +1098,32 @@ impl VirtioPciDevice {
             doorbells,
             bridge,
         });
-        bar0.ranges.push(MemRange::Emulated(Arc::new(MsixTableMmio {
-            entries: msix_entries,
-            on_change: Some(irq_routing_tbl_cb),
-        })));
+
+        let cap_pci_cfg = VirtioPciCfgCap::new(
+            msix_table.clone(),
+            registers.clone(),
+            virtio_register_offset,
+            device_config.clone(),
+            device_config_offset,
+        );
+
+        let mut caps: Vec<Box<dyn PciCap>> = vec![
+            Box::new(MsixCapMmio {
+                cap: RwLock::new(cap_msix),
+                on_change: Some(irq_routing_cap_cb),
+            }),
+            Box::new(cap_common),
+            Box::new(cap_isr),
+            Box::new(cap_notify),
+        ];
+        if device_config.size() > 0 {
+            caps.push(Box::new(cap_device_config));
+        }
+        caps.push(Box::new(cap_pci_cfg));
+
+        let cap_list = PciCapList::try_from(caps)?;
+
+        bar0.ranges.push(MemRange::Emulated(msix_table));
         bar0.ranges
             .push(MemRange::Span((12 << 10) - msix_table_size as u64));
         bar0.ranges.push(MemRange::Emulated(registers.clone()));
@@ -1177,5 +1323,68 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(dev.reg.driver_feature.load(Ordering::Acquire), 0x3_0000_0029);
+    }
+
+    #[test]
+    fn test_virtio_pci_cfg_cap_discovery_and_bar0_access() {
+        let host = Arc::new(FakeHost::default());
+        let cfg_bytes = vec![0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x01, 0x00];
+        let spec = VirtioDeviceSpec {
+            dev: 1,
+            name: "virtio-net-cfg".to_string(),
+            device_id: DeviceId::Net as u16,
+            pci_bdf: 0x0018,
+            device_features: 0x29,
+            num_queues: 2,
+            config_bytes: cfg_bytes,
+        };
+        let dev = VirtioPciDevice::from_spec(spec, host, Arc::new(NoopBridge)).unwrap();
+
+        let mut next = dev.config.read(0x34, 1).unwrap() as usize;
+        let mut pci_cfg_cap_off = None;
+        while next != 0 {
+            let hdr = dev.config.read(next, 4).unwrap() as u32;
+            let cap_id = (hdr & 0xff) as u8;
+            let cap_next = ((hdr >> 8) & 0xff) as usize;
+            let cap_len = ((hdr >> 16) & 0xff) as u8;
+            let cfg_type = ((hdr >> 24) & 0xff) as u8;
+            if cap_id == PciCapId::Vendor as u8 && cfg_type == VirtioPciCfg::Pci as u8 {
+                assert_eq!(cap_len, 20);
+                pci_cfg_cap_off = Some(next);
+                break;
+            }
+            next = cap_next;
+        }
+        let cap_off = pci_cfg_cap_off.expect("VIRTIO_PCI_CAP_PCI_CFG missing from cap list");
+
+        // Write bar=0, offset=12KiB + device_status(0x14), length=1, then write/read pci_cfg_data(+16).
+        let common_off = 12usize << 10;
+        dev.config.write(cap_off + 4, 1, 0).unwrap();
+        dev.config
+            .write(
+                cap_off + 8,
+                4,
+                (common_off + VirtioCommonCfg::LAYOUT_DEVICE_STATUS.0) as u64,
+            )
+            .unwrap();
+        dev.config.write(cap_off + 12, 4, 1).unwrap();
+        dev.config
+            .write(cap_off + 16, 1, DevStatus::ACK.bits() as u64)
+            .unwrap();
+        assert_eq!(
+            dev.config.read(cap_off + 16, 1).unwrap(),
+            DevStatus::ACK.bits() as u64
+        );
+        assert_eq!(dev.reg.status.load(Ordering::Acquire), DevStatus::ACK.bits());
+
+        // Read device_config MAC bytes via BAR0 offset through pci_cfg_data.
+        let dev_cfg_off = common_off + dev.registers.size();
+        dev.config.write(cap_off + 8, 4, dev_cfg_off as u64).unwrap();
+        dev.config.write(cap_off + 12, 4, 4).unwrap();
+        assert_eq!(dev.config.read(cap_off + 16, 4).unwrap(), 0x1200_5452);
+
+        // Non-zero BAR returns 0 and ignores writes cleanly.
+        dev.config.write(cap_off + 4, 1, 1).unwrap();
+        assert_eq!(dev.config.read(cap_off + 16, 4).unwrap(), 0);
     }
 }
