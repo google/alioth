@@ -17,6 +17,7 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use alioth::blk::ImageFormat;
 use alioth::blk::qcow2::{
     QCOW2_MAGIC, QCOW2_MAX_CLUSTER_BITS, QCOW2_MIN_CLUSTER_BITS, Qcow2CmprDesc, Qcow2Hdr,
     Qcow2IncompatibleFeatures, Qcow2L1, Qcow2L2, Qcow2StdDesc,
@@ -27,17 +28,8 @@ use clap::{Args, Subcommand};
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
-use serde::Deserialize;
 use snafu::{ResultExt, Snafu};
 use zerocopy::{FromZeros, IntoBytes};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum ImageFormat {
-    #[serde(alias = "qcow2")]
-    Qcow2,
-    #[serde(alias = "raw")]
-    Raw,
-}
 
 #[derive(Args, Debug)]
 pub struct ImgArgs {

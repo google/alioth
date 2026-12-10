@@ -12,4 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "qcow2/qcow2.rs"]
 pub mod qcow2;
+
+use serde::Deserialize;
+use serde_aco::Help;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Help)]
+pub enum ImageFormat {
+    /// Raw disk image.
+    #[default]
+    #[serde(alias = "raw")]
+    Raw,
+    /// QEMU Copy-On-Write v2/v3 disk image.
+    #[serde(alias = "qcow2")]
+    Qcow2,
+}
