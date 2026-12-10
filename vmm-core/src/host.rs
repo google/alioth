@@ -1925,96 +1925,120 @@ pub mod abi {
         lock.store(0, Ordering::Release);
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PushOutcome {
+        Pushed { should_wake: bool },
+        Coalesced,
+        Full,
+        LockTimeout,
+    }
+
     impl BridgeShm {
+        /// Single-attempt push from `vmm-core-host` to `vmm-io-host`.
+        /// Distinguishes ring saturation (`Full`), poisoned/contended lock (`LockTimeout`),
+        /// and coalescing into an existing pending slot (`Coalesced`) so callers never duplicate
+        /// coalesced bytes when retrying `Full` or multiply lock spins on a poisoned lock.
+        pub unsafe fn try_push_core_to_io(shm: *mut BridgeShm, entry: CoreToIoEntry) -> PushOutcome {
+            let lock = unsafe { &(*shm).c2i_lock };
+            if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
+                return PushOutcome::LockTimeout;
+            }
+            let head = unsafe { (*shm).c2i_head.load(Ordering::Relaxed) };
+            let tail = unsafe { (*shm).c2i_tail.load(Ordering::Acquire) };
+            let used = head.wrapping_sub(tail) as usize;
+
+            if used < RING_CAPACITY {
+                if entry.msg_type == CORE_MSG_VIRTIO_NOTIFY {
+                    for off in 0..used {
+                        let slot =
+                            (tail.wrapping_add(off as u32) as usize) & (RING_CAPACITY - 1);
+                        let existing = unsafe {
+                            core::ptr::read_volatile(core::ptr::addr_of!(
+                                (*shm).c2i_entries[slot]
+                            ))
+                        };
+                        if existing.msg_type == CORE_MSG_VIRTIO_NOTIFY
+                            && existing.dev == entry.dev
+                            && existing.aux_u16 == entry.aux_u16
+                        {
+                            spin_unlock(lock);
+                            return PushOutcome::Coalesced;
+                        }
+                    }
+                } else if entry.msg_type == CORE_MSG_SERIAL_TX && used > 0 {
+                    let last_slot = (head.wrapping_sub(1) as usize) & (RING_CAPACITY - 1);
+                    let last_type = unsafe {
+                        core::ptr::read_volatile(core::ptr::addr_of!(
+                            (*shm).c2i_entries[last_slot].msg_type
+                        ))
+                    };
+                    let cur_len = unsafe {
+                        core::ptr::read_volatile(core::ptr::addr_of!(
+                            (*shm).c2i_entries[last_slot].aux_u16
+                        ))
+                    } as usize;
+                    let add_len = entry.aux_u16 as usize;
+                    let last_len = entry.data.len();
+                    if last_type == CORE_MSG_SERIAL_TX
+                        && add_len <= last_len
+                        && cur_len <= last_len
+                        && add_len <= last_len - cur_len
+                    {
+                        unsafe {
+                            let dst = core::ptr::addr_of_mut!(
+                                (*shm).c2i_entries[last_slot].data
+                            )
+                            .cast::<u8>()
+                            .add(cur_len);
+                            core::ptr::copy_nonoverlapping(entry.data.as_ptr(), dst, add_len);
+                            core::ptr::write_volatile(
+                                core::ptr::addr_of_mut!(
+                                    (*shm).c2i_entries[last_slot].aux_u16
+                                ),
+                                (cur_len + add_len) as u16,
+                            );
+                        }
+                        spin_unlock(lock);
+                        return PushOutcome::Coalesced;
+                    }
+                }
+
+                let was_empty = used == 0;
+                let slot = (head as usize) & (RING_CAPACITY - 1);
+                unsafe {
+                    (*shm).c2i_entries[slot] = entry;
+                    (*shm).c2i_head.store(head.wrapping_add(1), Ordering::Release);
+                }
+                spin_unlock(lock);
+                return PushOutcome::Pushed {
+                    should_wake: was_empty || entry.msg_type != CORE_MSG_VIRTIO_NOTIFY,
+                };
+            }
+
+            spin_unlock(lock);
+            PushOutcome::Full
+        }
+
         /// Push an entry from `vmm-core-host` to `vmm-io-host`.
         /// Coalesces duplicate pending `CORE_MSG_VIRTIO_NOTIFY` entries for `(dev, queue_index)`
         /// and consecutive `CORE_MSG_SERIAL_TX` bytes (up to 40 bytes per entry).
         /// Returns `true` if the consumer (`vmm-io-host`) should be woken.
         pub unsafe fn push_core_to_io(shm: *mut BridgeShm, entry: CoreToIoEntry) -> bool {
-            let lock = unsafe { &(*shm).c2i_lock };
             let mut full_spins = 0u32;
             loop {
-                if !try_spin_lock(lock, BRIDGE_SHM_MAX_LOCK_SPINS) {
-                    return false;
-                }
-                let head = unsafe { (*shm).c2i_head.load(Ordering::Relaxed) };
-                let tail = unsafe { (*shm).c2i_tail.load(Ordering::Acquire) };
-                let used = head.wrapping_sub(tail) as usize;
-
-                if used < RING_CAPACITY {
-                    if entry.msg_type == CORE_MSG_VIRTIO_NOTIFY {
-                        for off in 0..used {
-                            let slot =
-                                (tail.wrapping_add(off as u32) as usize) & (RING_CAPACITY - 1);
-                            let existing = unsafe {
-                                core::ptr::read_volatile(core::ptr::addr_of!(
-                                    (*shm).c2i_entries[slot]
-                                ))
-                            };
-                            if existing.msg_type == CORE_MSG_VIRTIO_NOTIFY
-                                && existing.dev == entry.dev
-                                && existing.aux_u16 == entry.aux_u16
-                            {
-                                spin_unlock(lock);
-                                return false;
-                            }
-                        }
-                    } else if entry.msg_type == CORE_MSG_SERIAL_TX && used > 0 {
-                        let last_slot = (head.wrapping_sub(1) as usize) & (RING_CAPACITY - 1);
-                        let last_type = unsafe {
-                            core::ptr::read_volatile(core::ptr::addr_of!(
-                                (*shm).c2i_entries[last_slot].msg_type
-                            ))
-                        };
-                        let cur_len = unsafe {
-                            core::ptr::read_volatile(core::ptr::addr_of!(
-                                (*shm).c2i_entries[last_slot].aux_u16
-                            ))
-                        } as usize;
-                        let add_len = entry.aux_u16 as usize;
-                        let last_len = entry.data.len();
-                        if last_type == CORE_MSG_SERIAL_TX
-                            && add_len <= last_len
-                            && cur_len <= last_len
-                            && add_len <= last_len - cur_len
-                        {
-                            unsafe {
-                                let dst = core::ptr::addr_of_mut!(
-                                    (*shm).c2i_entries[last_slot].data
-                                )
-                                .cast::<u8>()
-                                .add(cur_len);
-                                core::ptr::copy_nonoverlapping(entry.data.as_ptr(), dst, add_len);
-                                core::ptr::write_volatile(
-                                    core::ptr::addr_of_mut!(
-                                        (*shm).c2i_entries[last_slot].aux_u16
-                                    ),
-                                    (cur_len + add_len) as u16,
-                                );
-                            }
-                            spin_unlock(lock);
+                match unsafe { Self::try_push_core_to_io(shm, entry) } {
+                    PushOutcome::Pushed { should_wake } => return should_wake,
+                    PushOutcome::Coalesced | PushOutcome::LockTimeout => return false,
+                    PushOutcome::Full => {
+                        let shutting_down =
+                            unsafe { (*shm).shutdown_requested.load(Ordering::Relaxed) != 0 };
+                        full_spins = full_spins.saturating_add(1);
+                        if shutting_down || full_spins >= BRIDGE_SHM_MAX_FULL_SPINS {
                             return false;
                         }
+                        core::hint::spin_loop();
                     }
-
-                    let was_empty = used == 0;
-                    let slot = (head as usize) & (RING_CAPACITY - 1);
-                    unsafe {
-                        (*shm).c2i_entries[slot] = entry;
-                        (*shm).c2i_head.store(head.wrapping_add(1), Ordering::Release);
-                    }
-                    spin_unlock(lock);
-                    return was_empty || entry.msg_type != CORE_MSG_VIRTIO_NOTIFY;
                 }
-
-                let shutting_down =
-                    unsafe { (*shm).shutdown_requested.load(Ordering::Relaxed) != 0 };
-                spin_unlock(lock);
-                full_spins = full_spins.saturating_add(1);
-                if shutting_down || full_spins >= BRIDGE_SHM_MAX_FULL_SPINS {
-                    return false;
-                }
-                core::hint::spin_loop();
             }
         }
 
@@ -2571,14 +2595,19 @@ pub mod test {
             assert_eq!(popped.aux_u16, 1);
             assert!(BridgeShm::pop_core_to_io(shm).is_none());
 
-            for &b in b"hello" {
+            for (idx, &b) in b"hello".iter().enumerate() {
                 let mut tx = CoreToIoEntry {
                     msg_type: CORE_MSG_SERIAL_TX,
                     aux_u16: 1,
                     ..Default::default()
                 };
                 tx.data[0] = b;
-                let _ = BridgeShm::push_core_to_io(shm, tx);
+                let out = BridgeShm::try_push_core_to_io(shm, tx);
+                if idx == 0 {
+                    assert_eq!(out, super::abi::PushOutcome::Pushed { should_wake: true });
+                } else {
+                    assert_eq!(out, super::abi::PushOutcome::Coalesced);
+                }
             }
             let popped_tx = BridgeShm::pop_core_to_io(shm).unwrap();
             assert_eq!(popped_tx.msg_type, CORE_MSG_SERIAL_TX);

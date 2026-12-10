@@ -29,6 +29,14 @@ pub enum FastExit {
         size: u8,
         insn_len: u8,
     },
+    /// Guest executed string `OUTS` / `REP OUTS`.
+    PioStringOut {
+        port: u16,
+        size: u8,
+        addr_size: u8,
+        rep: bool,
+        insn_len: u8,
+    },
     /// Guest triggered a Stage-2 EPT/NPT fault.
     MmioFault {
         gpa: u64,
@@ -79,6 +87,18 @@ impl ArchSharedTables {
             Self::Vmx(t) => t.uses_vapic(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct StringPioRegs {
+    pub cr0: u64,
+    pub cr3: u64,
+    pub cr4: u64,
+    pub efer: u64,
+    pub rflags: u64,
+    pub rsi: u64,
+    pub rcx: u64,
+    pub ds_base: u64,
 }
 
 pub enum ArchVcpu {
@@ -181,6 +201,34 @@ impl ArchVcpu {
         match self {
             Self::Svm(v) => v.inject_exception(vector, error_code),
             Self::Vmx(v) => v.inject_exception(vector, error_code),
+        }
+    }
+
+    pub fn inject_pf(&mut self, fault_gva: u64, error_code: u32) {
+        match self {
+            Self::Svm(v) => v.inject_pf(fault_gva, error_code),
+            Self::Vmx(v) => v.inject_pf(fault_gva, error_code),
+        }
+    }
+
+    pub fn string_pio_regs(&mut self) -> StringPioRegs {
+        match self {
+            Self::Svm(v) => v.string_pio_regs(),
+            Self::Vmx(v) => v.string_pio_regs(),
+        }
+    }
+
+    pub fn finish_string_pio(&mut self, rsi: u64, rcx: u64, insn_len: u8) {
+        match self {
+            Self::Svm(v) => v.finish_string_pio(rsi, rcx, insn_len),
+            Self::Vmx(v) => v.finish_string_pio(rsi, rcx, insn_len),
+        }
+    }
+
+    pub fn set_string_pio_progress(&mut self, rsi: u64, rcx: u64) {
+        match self {
+            Self::Svm(v) => v.set_string_pio_progress(rsi, rcx),
+            Self::Vmx(v) => v.set_string_pio_progress(rsi, rcx),
         }
     }
 

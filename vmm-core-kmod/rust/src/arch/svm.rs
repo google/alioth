@@ -20,7 +20,7 @@ use vmm_core::host::{
 };
 use vmm_core::hw::reg::SegAccess;
 
-use super::FastExit;
+use super::{FastExit, StringPioRegs};
 use crate::kapi::{
     airlock_kapi_guest_fpu_ctx_init, airlock_kapi_guest_fpu_ctx_invalidate,
     airlock_kapi_svm_asid_range, airlock_kapi_svm_run_slice, rdtsc_now, try_box,
@@ -951,6 +951,36 @@ impl SvmVcpu {
         }
     }
 
+    pub fn inject_pf(&mut self, fault_gva: u64, error_code: u32) {
+        self.vmcb_mut().save.cr2 = fault_gva;
+        self.inject_exception(14, Some(error_code));
+    }
+
+    pub fn string_pio_regs(&mut self) -> StringPioRegs {
+        let vmcb = self.vmcb();
+        StringPioRegs {
+            cr0: vmcb.save.cr0,
+            cr3: vmcb.save.cr3,
+            cr4: vmcb.save.cr4,
+            efer: self.guest_efer,
+            rflags: vmcb.save.rflags,
+            rsi: self.gprs[GPR_RSI],
+            rcx: self.gprs[GPR_RCX],
+            ds_base: vmcb.save.ds.base,
+        }
+    }
+
+    pub fn finish_string_pio(&mut self, rsi: u64, rcx: u64, insn_len: u8) {
+        self.gprs[GPR_RSI] = rsi;
+        self.gprs[GPR_RCX] = rcx;
+        self.advance_rip(insn_len);
+    }
+
+    pub fn set_string_pio_progress(&mut self, rsi: u64, rcx: u64) {
+        self.gprs[GPR_RSI] = rsi;
+        self.gprs[GPR_RCX] = rcx;
+    }
+
     pub fn mmio_insn_hint(&self) -> (u8, [u8; 16]) {
         let vmcb = self.vmcb();
         let mut insn = [0u8; 16];
@@ -1095,10 +1125,6 @@ impl SvmVcpu {
                 Ok(FastExit::Hlt)
             }
             VMEXIT_IOIO => {
-                if (info1 & (1 << 2)) != 0 {
-                    self.inject_gp0();
-                    return Ok(FastExit::EmulateHandled);
-                }
                 let is_in = (info1 & 1) != 0;
                 let size: u8 = if (info1 & (1 << 4)) != 0 {
                     1
@@ -1110,6 +1136,27 @@ impl SvmVcpu {
                 let port = ((info1 >> 16) & 0xffff) as u16;
                 let rip = self.vmcb().save.rip;
                 let insn_len = info2.wrapping_sub(rip) as u8;
+                if (info1 & (1 << 2)) != 0 {
+                    if is_in {
+                        self.inject_gp0();
+                        return Ok(FastExit::EmulateHandled);
+                    }
+                    let addr_size = if (info1 & (1 << 7)) != 0 {
+                        2
+                    } else if (info1 & (1 << 8)) != 0 {
+                        4
+                    } else {
+                        8
+                    };
+                    let rep = (info1 & (1 << 3)) != 0;
+                    return Ok(FastExit::PioStringOut {
+                        port,
+                        size,
+                        addr_size,
+                        rep,
+                        insn_len,
+                    });
+                }
                 let write = if is_in {
                     None
                 } else {

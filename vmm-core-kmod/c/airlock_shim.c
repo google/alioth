@@ -3220,6 +3220,7 @@ lazy_insn_rip:
                 this_cpu_inc(airlock_vmx_exits.io);
                 st->exit_qual = airlock_vmread(AIRLOCK_VMCS_EXIT_QUAL);
                 st->exit_insn_len = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INSN_LEN);
+                st->exit_insn_info = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INSN_INFO);
                 st->rip = airlock_vmread(AIRLOCK_VMCS_GUEST_RIP);
                 st->interruptibility_state = (u32)airlock_vmread(AIRLOCK_VMCS_GUEST_INTR_STATE);
                 stale &= ~(AIRLOCK_VMX_STALE_RIP | AIRLOCK_VMX_STALE_INTR_STATE);
@@ -3284,6 +3285,7 @@ lazy_insn_rip:
                 this_cpu_inc(airlock_vmx_exits.cr);
             } else if (basic_reason == AIRLOCK_EXIT_REASON_IO_INSTRUCTION) {
                 this_cpu_inc(airlock_vmx_exits.io);
+                st->exit_insn_info = (u32)airlock_vmread(AIRLOCK_VMCS_EXIT_INSN_INFO);
             } else if (basic_reason == AIRLOCK_EXIT_REASON_MSR_READ) {
                 this_cpu_inc(airlock_vmx_exits.rdmsr);
             } else if (basic_reason == AIRLOCK_EXIT_REASON_MSR_WRITE) {

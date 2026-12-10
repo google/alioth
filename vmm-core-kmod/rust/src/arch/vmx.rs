@@ -19,7 +19,7 @@ use vmm_core::host::{
 };
 use vmm_core::hw::reg::SegAccess;
 
-use super::FastExit;
+use super::{FastExit, StringPioRegs};
 use crate::kapi::{
     airlock_kapi_guest_fpu_ctx_init, airlock_kapi_guest_fpu_ctx_invalidate,
     airlock_kapi_vmx_alloc_vpid, airlock_kapi_vmx_free_vpid, airlock_kapi_vmx_hoist_flush,
@@ -778,6 +778,38 @@ impl VmxVcpu {
         self.state.entry_insn_len = 0;
     }
 
+    pub fn inject_pf(&mut self, fault_gva: u64, error_code: u32) {
+        self.state.cr2 = fault_gva;
+        self.inject_exception(14, Some(error_code));
+    }
+
+    pub fn string_pio_regs(&mut self) -> StringPioRegs {
+        self.sync_guest_state(
+            AIRLOCK_VMX_STALE_CRS | AIRLOCK_VMX_STALE_RFLAGS | AIRLOCK_VMX_STALE_SEGS,
+        );
+        StringPioRegs {
+            cr0: self.state.cr0,
+            cr3: self.state.cr3,
+            cr4: self.state.cr4,
+            efer: self.state.efer,
+            rflags: self.state.rflags,
+            rsi: self.state.gprs[GPR_RSI],
+            rcx: self.state.gprs[GPR_RCX],
+            ds_base: self.state.ds.base,
+        }
+    }
+
+    pub fn finish_string_pio(&mut self, rsi: u64, rcx: u64, insn_len: u8) {
+        self.state.gprs[GPR_RSI] = rsi;
+        self.state.gprs[GPR_RCX] = rcx;
+        self.advance_rip(insn_len);
+    }
+
+    pub fn set_string_pio_progress(&mut self, rsi: u64, rcx: u64) {
+        self.state.gprs[GPR_RSI] = rsi;
+        self.state.gprs[GPR_RCX] = rcx;
+    }
+
     fn gpr_idx(reg: Reg) -> Option<usize> {
         match reg {
             Reg::Rax => Some(GPR_RAX),
@@ -1367,14 +1399,29 @@ impl VmxVcpu {
                 Ok(FastExit::EmulateHandled)
             }
             EXIT_REASON_IO_INSTRUCTION => {
-                // Bit 4 = string I/O (`INS`/`OUTS`)
-                if (qual & (1 << 4)) != 0 {
-                    self.inject_gp0();
-                    return Ok(FastExit::EmulateHandled);
-                }
                 let size = ((qual & 0x7) as u8) + 1;
                 let is_in = (qual & (1 << 3)) != 0;
                 let port = ((qual >> 16) & 0xffff) as u16;
+                // Bit 4 = string I/O (`INS`/`OUTS`)
+                if (qual & (1 << 4)) != 0 {
+                    if is_in {
+                        self.inject_gp0();
+                        return Ok(FastExit::EmulateHandled);
+                    }
+                    let addr_size = match (self.state.exit_insn_info >> 7) & 0x7 {
+                        0 => 2,
+                        1 => 4,
+                        _ => 8,
+                    };
+                    let rep = (qual & (1 << 5)) != 0;
+                    return Ok(FastExit::PioStringOut {
+                        port,
+                        size,
+                        addr_size,
+                        rep,
+                        insn_len,
+                    });
+                }
                 let write = if is_in {
                     None
                 } else {
