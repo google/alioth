@@ -244,6 +244,9 @@ impl VirtQueue for PackedQueue {
     fn interrupt_enabled(&self, index: Self::Index, delta: u16) -> bool {
         let flag = EventFlag(unsafe { &*self.interrupt }.flag.load(Ordering::Acquire));
         if self.enable_event_idx && flag == EventFlag::DESC {
+            if delta >= self.size {
+                return true;
+            }
             let event_index =
                 WrappedIndex(unsafe { &*self.interrupt }.index.load(Ordering::Relaxed));
             let prev_used_index = index.wrapping_sub(delta, self.size);

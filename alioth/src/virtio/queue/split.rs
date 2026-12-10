@@ -286,9 +286,9 @@ impl VirtQueue for SplitQueue {
         }
     }
 
-    fn interrupt_enabled(&self, index: Self::Index, _: u16) -> bool {
+    fn interrupt_enabled(&self, index: Self::Index, delta: u16) -> bool {
         match self.used_event() {
-            Some(used_event) => used_event == index.wrapping_sub(1),
+            Some(used_event) => index.wrapping_sub(used_event).wrapping_sub(1) < delta,
             None => self.flag_interrupt_enabled(),
         }
     }
