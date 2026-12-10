@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::mem;
 use std::path::{Path, PathBuf};
 
+use alioth::blk::ImageFormat;
 #[cfg(target_arch = "aarch64")]
 use alioth::board::PlatformSpec;
 use alioth::board::{BoardSpec, CpuSpec};
@@ -222,7 +223,9 @@ fn parse_blk_arg(arg: &str, objects: &HashMap<&str, &str>) -> BlkSpec {
         eprintln!("Please update the cmd line to --blk file,path={arg}");
         BlkSpec::File(BlkFileSpec {
             path: PathBuf::from(arg).into(),
+            format: ImageFormat::Raw,
             readonly: false,
+            backing_files: false,
             api: WorkerApi::Mio,
         })
     }
