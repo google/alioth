@@ -25,7 +25,7 @@ use crate::hw::reg::{Cr0, Rflags, SegAccess};
 use crate::host::arch::{DtReg, DtRegVal, Reg, SReg, SegReg, SegRegVal};
 use crate::loader::elf::{
     ELF_HEADER_MAGIC, ELF_IDENT_CLASS_64, ELF_IDENT_LITTLE_ENDIAN, Elf64Header, Elf64Note,
-    Elf64ProgramHeader, Elf64SectionHeader, PT_NOTE, SHT_NOTE,
+    Elf64ProgramHeader, Elf64SectionHeader, PT_LOAD, PT_NOTE, SHT_NOTE,
 };
 use crate::loader::{Error, InitState, PayloadReader, Result, search_initramfs_address};
 use crate::mem::mapped::{ByteRead, RamBus};
@@ -157,7 +157,7 @@ pub fn load(
                 program_header.align,
             )?;
         }
-        if program_header.file_sz > 0 {
+        if program_header.type_ == PT_LOAD && program_header.file_sz > 0 {
             let addr = program_header.paddr;
             let size = program_header.file_sz as usize;
             kernel_file.seek_to(program_header.offset);
@@ -204,10 +204,14 @@ pub fn load(
 
     // load cmd line
     if let Some(cmd_line) = cmd_line {
-        if cmd_line.len() > KERNEL_CMD_LINE_LIMIT {
-            return Err(Error::CmdLineTooLong(cmd_line.len(), KERNEL_CMD_LINE_LIMIT));
+        if cmd_line.len() >= KERNEL_CMD_LINE_LIMIT {
+            return Err(Error::CmdLineTooLong(
+                cmd_line.len() + 1,
+                KERNEL_CMD_LINE_LIMIT,
+            ));
         }
         memory.write_range(KERNEL_CMD_LINE_START, cmd_line.len(), cmd_line.as_bytes())?;
+        memory.write(KERNEL_CMD_LINE_START + cmd_line.len() as u64, &0u8)?;
         start_info_page.start_info.cmdline_paddr = KERNEL_CMD_LINE_START;
     }
 
@@ -262,13 +266,13 @@ pub fn load(
     let boot_cs = SegRegVal {
         selector: 0x10,
         base: 0,
-        limit: 0xfff_ffff,
+        limit: 0xffff_ffff,
         access: SegAccess(0xc09b),
     };
     let boot_ds = SegRegVal {
         selector: 0x18,
         base: 0,
-        limit: 0xfff_ffff,
+        limit: 0xffff_ffff,
         access: SegAccess(0xc093),
     };
     let boot_tr = SegRegVal {
@@ -328,14 +332,153 @@ pub fn load(
 
 #[cfg(test)]
 mod test {
+    use alloc::sync::Arc;
+    use alloc::vec;
     use core::mem::size_of;
 
-    use super::{HvmMemmapTableEntry, HvmModlistEntry, HvmStartInfo};
+    use zerocopy::AsBytes;
+
+    use super::{
+        HvmMemmapTableEntry, HvmModlistEntry, HvmStartInfo, XEN_ELFNOTE_PHYS32_ENTRY, load,
+    };
+    use crate::host::abi::{CoreToIoEntry, IoToCoreEntry, ShmBootInfo, ShmDeviceMsixRouting,
+        ShmVirtioDeviceSpec, ShmVirtioQueueConfig};
+    use crate::host::{HvResult, PayloadKind, SegReg, VmmCoreBridge, test::FakeHost};
+    use crate::hw::layout::KERNEL_CMD_LINE_START;
+    use crate::loader::PayloadReader;
+    use crate::loader::elf::{
+        ELF_HEADER_MAGIC, ELF_IDENT_CLASS_64, ELF_IDENT_LITTLE_ENDIAN, Elf64Header, Elf64Note,
+        Elf64ProgramHeader, PT_LOAD, PT_NOTE,
+    };
+    use crate::mem::mapped::RamBus;
+    use crate::mem::{MemRegionEntry, MemRegionType};
+
+    struct VecBridge(alloc::vec::Vec<u8>);
+
+    impl VmmCoreBridge for VecBridge {
+        fn boot_info(&self, _: &mut ShmBootInfo, _: &mut [ShmVirtioDeviceSpec]) -> HvResult<usize> {
+            Ok(0)
+        }
+        fn read_payload(&self, _kind: PayloadKind, offset: u64, dst: &mut [u8]) -> HvResult<usize> {
+            let start = offset as usize;
+            if start >= self.0.len() {
+                return Ok(0);
+            }
+            let n = dst.len().min(self.0.len() - start);
+            dst[..n].copy_from_slice(&self.0[start..start + n]);
+            Ok(n)
+        }
+        fn configure_device_queues(&self, _: u32, _: &[ShmVirtioQueueConfig]) -> HvResult<()> {
+            Ok(())
+        }
+        fn update_irq_route(&self, _: u32, _: &ShmDeviceMsixRouting) -> HvResult<()> {
+            Ok(())
+        }
+        fn send_io_cmd(&self, _: &CoreToIoEntry) -> HvResult<()> {
+            Ok(())
+        }
+        fn recv_io_cmd(&self, _: &mut IoToCoreEntry) -> HvResult<bool> {
+            Ok(false)
+        }
+    }
 
     #[test]
     fn test_size() {
         assert_eq!(size_of::<HvmStartInfo>(), 0x38);
         assert_eq!(size_of::<HvmModlistEntry>(), 0x20);
         assert_eq!(size_of::<HvmMemmapTableEntry>(), 0x18);
+    }
+
+    #[test]
+    fn test_pvh_flat_limits_pt_load_and_cmdline_nul() {
+        let mut elf = vec![0u8; 0x1000];
+        let eh = Elf64Header {
+            ident_magic: ELF_HEADER_MAGIC,
+            ident_class: ELF_IDENT_CLASS_64,
+            ident_data: ELF_IDENT_LITTLE_ENDIAN,
+            ident_version: 1,
+            type_: 2,
+            machine: 0x3e,
+            version: 1,
+            eh_sz: size_of::<Elf64Header>() as u16,
+            ph_off: 0x40,
+            ph_ent_sz: size_of::<Elf64ProgramHeader>() as u16,
+            ph_num: 2,
+            ..Default::default()
+        };
+        elf[..size_of::<Elf64Header>()].copy_from_slice(eh.as_bytes());
+
+        // PH 0: PT_NOTE with paddr=0x20000 (must NOT be copied as RAM because type != PT_LOAD)
+        let note_off = 0x200u64;
+        let note = Elf64Note {
+            name_sz: 4,
+            desc_sz: 4,
+            type_: XEN_ELFNOTE_PHYS32_ENTRY,
+        };
+        elf[note_off as usize..note_off as usize + size_of::<Elf64Note>()]
+            .copy_from_slice(note.as_bytes());
+        elf[note_off as usize + 12..note_off as usize + 16].copy_from_slice(b"Xen\0");
+        elf[note_off as usize + 16..note_off as usize + 20]
+            .copy_from_slice(&0x10_0000u32.to_le_bytes());
+
+        let ph_note = Elf64ProgramHeader {
+            type_: PT_NOTE,
+            offset: note_off,
+            paddr: 0x2_0000,
+            file_sz: 20,
+            mem_sz: 20,
+            align: 4,
+            ..Default::default()
+        };
+        // PH 1: PT_LOAD at paddr=0x10_0000
+        let ph_load = Elf64ProgramHeader {
+            type_: PT_LOAD,
+            offset: 0x400,
+            paddr: 0x10_0000,
+            file_sz: 4,
+            mem_sz: 4,
+            align: 0x1000,
+            ..Default::default()
+        };
+        elf[0x400..0x404].copy_from_slice(&[0xf4, 0xf4, 0xf4, 0xf4]);
+        let ph_sz = size_of::<Elf64ProgramHeader>();
+        elf[0x40..0x40 + ph_sz].copy_from_slice(ph_note.as_bytes());
+        elf[0x40 + ph_sz..0x40 + 2 * ph_sz].copy_from_slice(ph_load.as_bytes());
+
+        let hv = Arc::new(FakeHost::default());
+        let ram = RamBus::new(hv);
+        let pages = ram.alloc_anon_mem(2 << 20).unwrap();
+        ram.add(0, pages).unwrap();
+        // Pre-fill cmdline area with non-zero byte to ensure explicit NUL write.
+        ram.write_range(KERNEL_CMD_LINE_START, 16, &[0x55u8; 16][..])
+            .unwrap();
+
+        let bridge = VecBridge(elf);
+        let mut reader = PayloadReader::new(&bridge, PayloadKind::Kernel, bridge.0.len() as u64);
+        let regions = [(
+            0u64,
+            MemRegionEntry {
+                size: 2 << 20,
+                type_: MemRegionType::Ram,
+            },
+        )];
+        let init = load(&ram, &regions, &mut reader, Some("console=debug"), None).unwrap();
+
+        for (seg, val) in &init.seg_regs {
+            if matches!(
+                seg,
+                SegReg::Cs | SegReg::Ds | SegReg::Es | SegReg::Fs | SegReg::Gs | SegReg::Ss
+            ) {
+                assert_eq!(val.limit, 0xffff_ffff);
+            }
+        }
+        // PT_LOAD loaded, PT_NOTE skipped (0x2_0000 kept 0).
+        let word: [u8; 4] = ram.read(0x10_0000).unwrap();
+        assert_eq!(word, [0xf4, 0xf4, 0xf4, 0xf4]);
+        let skipped: [u8; 4] = ram.read(0x2_0000).unwrap();
+        assert_eq!(skipped, [0, 0, 0, 0]);
+        // Trailing NUL byte written after cmdline.
+        let nul: u8 = ram.read(KERNEL_CMD_LINE_START + "console=debug".len() as u64).unwrap();
+        assert_eq!(nul, 0);
     }
 }
