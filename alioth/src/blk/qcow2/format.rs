@@ -89,6 +89,13 @@ pub const QCOW2_OFLAG_COMPRESSED: u64 = 1 << 62;
 /// Bits 9..=55 mask for host cluster offsets in L1 and standard L2 entries.
 pub const QCOW2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 
+/// Reserved bits in L1 table entries (bits 0..=8 and 56..=62; must be zero).
+pub const QCOW2_L1_RESERVED_MASK: u64 = !(QCOW2_OFLAG_COPIED | QCOW2_OFFSET_MASK);
+
+/// Reserved bits in standard (uncompressed) L2 table entries (bits 1..=8 and 56..=61; must be zero).
+pub const QCOW2_L2_STD_RESERVED_MASK: u64 =
+    !(QCOW2_OFLAG_COPIED | QCOW2_OFLAG_COMPRESSED | QCOW2_OFFSET_MASK | 1);
+
 /// Bits 9..=63 mask for refcount block offsets in refcount table entries.
 pub const QCOW2_REFCOUNT_TABLE_OFFSET_MASK: u64 = !0x1ff;
 
@@ -185,6 +192,7 @@ impl Qcow2CmprDesc {
     /// `cluster_bits` must be within
     /// [`QCOW2_MIN_CLUSTER_BITS`]..=[`QCOW2_MAX_CLUSTER_BITS`].
     pub fn offset_size(&self, cluster_bits: u32) -> (u64, u64) {
+        debug_assert!((QCOW2_MIN_CLUSTER_BITS..=QCOW2_MAX_CLUSTER_BITS).contains(&cluster_bits));
         let size_bits = cluster_bits - 8;
         let offset_bits = 62 - size_bits;
         let offset = self.0 & ((1 << offset_bits) - 1);

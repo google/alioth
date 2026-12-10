@@ -14,6 +14,7 @@ flume.workspace = true
 jiff = { version = "1", default-features = false }
 libc = "0.2.186"
 log = "0.4"
+miniz_oxide.workspace = true
 mio = { version = "1", features = ["net", "os-ext", "os-poll"] }
 parking_lot.workspace = true
 serde.workspace = true

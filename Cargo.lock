@@ -32,6 +32,7 @@ dependencies = [
  "jiff",
  "libc",
  "log",
+ "miniz_oxide",
  "mio",
  "parking_lot",
  "rstest",
