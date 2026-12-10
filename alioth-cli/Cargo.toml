@@ -16,7 +16,7 @@ alioth.workspace = true
 clap = { version = "4", features = ["derive"] }
 flexi_logger.workspace = true
 log = "0.4"
-miniz_oxide = { version = "0.9", features = ["simd"] }
+miniz_oxide.workspace = true
 serde.workspace = true
 serde-aco.workspace = true
 snafu.workspace = true
