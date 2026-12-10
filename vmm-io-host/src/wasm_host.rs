@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vmm_io::host::abi::{
-    ERR_EOF, ERR_GENERIC, ERR_INTERRUPTED, ERR_WOULD_BLOCK, EXEC_TYPE_LINUX, EXEC_TYPE_PVH,
+    BOOT_FLAG_NO_SERIAL, ERR_EOF, ERR_GENERIC, ERR_INTERRUPTED, ERR_WOULD_BLOCK, EXEC_TYPE_LINUX,
+    EXEC_TYPE_PVH,
     IO_BRIDGE_EVENT_POLL, IO_BRIDGE_EVENT_SERIAL_INPUT, IO_BRIDGE_EVENT_SERIAL_TX,
     IO_BRIDGE_EVENT_SHUTDOWN, IO_BRIDGE_EVENT_VIRTIO_CONFIG_WRITE, IO_BRIDGE_EVENT_VIRTIO_NOTIFY,
     IO_BRIDGE_EVENT_VIRTIO_RESET, IO_BRIDGE_EVENT_VIRTIO_START, IRQ_KIND_CONFIG,
@@ -528,7 +529,7 @@ where
             let boot_cfg = IoBootConfig {
                 num_cpus: raw_boot.num_cpus,
                 mem_size: raw_boot.mem_size as usize,
-                exec_kind: match raw_boot.exec_type {
+                exec_kind: match raw_boot.exec_type & !BOOT_FLAG_NO_SERIAL {
                     EXEC_TYPE_LINUX => Some(ExecKind::Linux),
                     EXEC_TYPE_PVH => Some(ExecKind::Pvh),
                     _ => None,
@@ -537,6 +538,7 @@ where
                 initramfs_path,
                 cmd_line,
                 pci_devs,
+                enable_serial: (raw_boot.exec_type & BOOT_FLAG_NO_SERIAL) == 0,
             };
             let specs: Vec<VirtioDeviceSpec> = raw_devs
                 .into_iter()

@@ -379,3 +379,108 @@ impl Serial {
         }
     }
 }
+
+/// QEMU/Cloud-Hypervisor style PIO `0xe9` debug console device.
+pub struct DebugCon {
+    bridge: Arc<dyn VmmCoreBridge>,
+}
+
+impl Debug for DebugCon {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DebugCon").finish()
+    }
+}
+
+impl DebugCon {
+    pub fn new(bridge: Arc<dyn VmmCoreBridge>) -> Self {
+        Self { bridge }
+    }
+}
+
+impl Mmio for DebugCon {
+    fn size(&self) -> usize {
+        1
+    }
+
+    fn read(&self, _offset: usize, _size: u8) -> Result<u64, mem::Error> {
+        Ok(0xe9)
+    }
+
+    fn write(&self, _offset: usize, _size: u8, val: u64) -> Result<(), mem::Error> {
+        let mut entry = CoreToIoEntry {
+            msg_type: CORE_MSG_SERIAL_TX,
+            aux_u16: 1,
+            ..Default::default()
+        };
+        entry.data[0] = val as u8;
+        if let Err(e) = self.bridge.send_io_cmd(&entry) {
+            log::error!(
+                "DebugCon 0xe9: cannot write byte {:#02x}: {:?}",
+                val as u8,
+                e
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    use super::DebugCon;
+    use crate::host::HvResult;
+    use crate::host::abi::{
+        CORE_MSG_SERIAL_TX, CoreToIoEntry, IoToCoreEntry, ShmBootInfo, ShmDeviceMsixRouting,
+        ShmVirtioDeviceSpec, ShmVirtioQueueConfig,
+    };
+    use crate::host::{PayloadKind, VmmCoreBridge};
+    use crate::mem::mmio::Mmio;
+    use crate::sync::Mutex;
+
+    #[derive(Default)]
+    struct TestBridge {
+        tx: Mutex<Vec<CoreToIoEntry>>,
+    }
+
+    impl VmmCoreBridge for TestBridge {
+        fn boot_info(&self, _: &mut ShmBootInfo, _: &mut [ShmVirtioDeviceSpec]) -> HvResult<usize> {
+            Ok(0)
+        }
+        fn read_payload(&self, _: PayloadKind, _: u64, _: &mut [u8]) -> HvResult<usize> {
+            Ok(0)
+        }
+        fn configure_device_queues(&self, _: u32, _: &[ShmVirtioQueueConfig]) -> HvResult<()> {
+            Ok(())
+        }
+        fn update_irq_route(&self, _: u32, _: &ShmDeviceMsixRouting) -> HvResult<()> {
+            Ok(())
+        }
+        fn send_io_cmd(&self, entry: &CoreToIoEntry) -> HvResult<()> {
+            self.tx.lock().push(*entry);
+            Ok(())
+        }
+        fn recv_io_cmd(&self, _: &mut IoToCoreEntry) -> HvResult<bool> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn test_debugcon_e9_read_write() {
+        let bridge = Arc::new(TestBridge::default());
+        let dev = DebugCon::new(bridge.clone());
+        assert_eq!(dev.size(), 1);
+        assert_eq!(dev.read(0, 1).unwrap(), 0xe9);
+        dev.write(0, 1, b'H' as u64).unwrap();
+        dev.write(0, 1, b'i' as u64).unwrap();
+        let tx = bridge.tx.lock();
+        assert_eq!(tx.len(), 2);
+        assert_eq!(tx[0].msg_type, CORE_MSG_SERIAL_TX);
+        assert_eq!(tx[0].aux_u16, 1);
+        assert_eq!(tx[0].data[0], b'H');
+        assert_eq!(tx[1].msg_type, CORE_MSG_SERIAL_TX);
+        assert_eq!(tx[1].aux_u16, 1);
+        assert_eq!(tx[1].data[0], b'i');
+    }
+}

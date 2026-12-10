@@ -558,6 +558,7 @@ pub struct CoreBootInfo {
     pub initramfs_size: Option<u64>,
     pub cmd_line: Option<String>,
     pub pci_devs: Vec<u16>,
+    pub enable_serial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -825,6 +826,7 @@ pub mod abi {
     pub const EXEC_TYPE_LINUX: u32 = 1;
     pub const EXEC_TYPE_PVH: u32 = 2;
     pub const EXEC_TYPE_LINUX_ARM64: u32 = 3;
+    pub const BOOT_FLAG_NO_SERIAL: u32 = 1 << 31;
 
     pub const REG_CLASS_GPR: u32 = 0;
     pub const REG_CLASS_SREG: u32 = 1;

@@ -74,6 +74,7 @@ pub struct IoBootConfig {
     pub initramfs_path: Option<PathBuf>,
     pub cmd_line: Option<String>,
     pub pci_devs: Vec<u16>,
+    pub enable_serial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +222,7 @@ pub mod abi {
     pub const EXEC_TYPE_NONE: u32 = 0;
     pub const EXEC_TYPE_LINUX: u32 = 1;
     pub const EXEC_TYPE_PVH: u32 = 2;
+    pub const BOOT_FLAG_NO_SERIAL: u32 = 1 << 31;
 
     pub const MAX_VIRTIO_DEVS: usize = 16;
     pub const MAX_PASSTHROUGH_DEVS: usize = 8;

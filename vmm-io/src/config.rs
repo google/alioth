@@ -66,6 +66,7 @@ pub struct Config {
     pub log_level: log::LevelFilter,
     pub mem_size: usize,
     pub iommu: bool,
+    pub serial: bool,
     pub pci: Vec<u16>,
     pub net: BTreeMap<String, NetParam>,
     pub blk: Vec<PathBuf>,
@@ -189,6 +190,16 @@ struct PartialNetParam {
     if_name: Option<String>,
 }
 
+fn parse_bool(val: &str, line_no: usize, name: &str) -> Result<bool, String> {
+    match val {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!(
+            "line {line_no}: expected boolean for {name}, got '{val}'"
+        )),
+    }
+}
+
 pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Error>> {
     let toml_str = std::fs::read_to_string(toml_fname)?;
 
@@ -201,6 +212,7 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
     let mut log_level: Option<log::LevelFilter> = None;
     let mut mem_size: Option<usize> = None;
     let mut iommu = false;
+    let mut serial = true;
     let mut pci: Option<Vec<u16>> = None;
     let mut blk: Option<Vec<PathBuf>> = None;
     let mut net_partials: BTreeMap<String, PartialNetParam> = BTreeMap::new();
@@ -245,18 +257,8 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
                     log_level = Some(lvl);
                 }
                 "mem_size" => mem_size = Some(parse_bytes(val)?),
-                "iommu" => {
-                    iommu = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(format!(
-                                "line {line_no}: expected boolean for iommu, got '{val}'"
-                            )
-                            .into());
-                        }
-                    };
-                }
+                "iommu" => iommu = parse_bool(val, line_no, "iommu")?,
+                "serial" => serial = parse_bool(val, line_no, "serial")?,
                 "pci" => pci = Some(parse_bdf_array(val)?),
                 "blk" => blk = Some(parse_string_array(val)?),
                 other => {
@@ -327,6 +329,7 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
         log_level: log_level.ok_or("missing log_level in config")?,
         mem_size: mem_size.ok_or("missing mem_size in config")?,
         iommu,
+        serial,
         pci: pci.unwrap_or_default(),
         net,
         blk: blk.unwrap_or_default(),

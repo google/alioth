@@ -117,6 +117,7 @@ pub fn run(
         initramfs_path: config.initramfs,
         cmd_line: config.cmd_line,
         pci_devs: config.pci,
+        enable_serial: config.serial,
     };
 
     let serial = host.create_serial_console()?;

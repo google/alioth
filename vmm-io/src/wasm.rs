@@ -17,7 +17,8 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::path::Path;
 
 use crate::host::abi::{
-    ERR_EOF, ERR_INTERRUPTED, ERR_WOULD_BLOCK, EXEC_TYPE_LINUX, EXEC_TYPE_NONE, EXEC_TYPE_PVH,
+    ERR_EOF, ERR_INTERRUPTED, ERR_WOULD_BLOCK, BOOT_FLAG_NO_SERIAL, EXEC_TYPE_LINUX,
+    EXEC_TYPE_NONE, EXEC_TYPE_PVH,
     IO_BRIDGE_EVENT_POLL, IO_BRIDGE_EVENT_SERIAL_INPUT, IO_BRIDGE_EVENT_SERIAL_TX,
     IO_BRIDGE_EVENT_SHUTDOWN, IO_BRIDGE_EVENT_VIRTIO_CONFIG_WRITE, IO_BRIDGE_EVENT_VIRTIO_NOTIFY,
     IO_BRIDGE_EVENT_VIRTIO_RESET, IO_BRIDGE_EVENT_VIRTIO_START, IRQ_KIND_CONFIG, IRQ_KIND_QUEUE,
@@ -292,13 +293,17 @@ impl IoHost for WasmIoHost {
         boot_cfg: &IoBootConfig,
         virtio_devs: &[VirtioDeviceSpec],
     ) -> io::Result<()> {
+        let mut exec_type = match boot_cfg.exec_kind {
+            Some(ExecKind::Linux) => EXEC_TYPE_LINUX,
+            Some(ExecKind::Pvh) => EXEC_TYPE_PVH,
+            None => EXEC_TYPE_NONE,
+        };
+        if !boot_cfg.enable_serial {
+            exec_type |= BOOT_FLAG_NO_SERIAL;
+        }
         let mut raw_boot = RawIoBootConfig {
             num_cpus: boot_cfg.num_cpus,
-            exec_type: match boot_cfg.exec_kind {
-                Some(ExecKind::Linux) => EXEC_TYPE_LINUX,
-                Some(ExecKind::Pvh) => EXEC_TYPE_PVH,
-                None => EXEC_TYPE_NONE,
-            },
+            exec_type,
             mem_size: boot_cfg.mem_size as u64,
             ..Default::default()
         };

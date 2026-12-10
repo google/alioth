@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 use zerocopy::FromZeroes;
 
 use crate::host::abi::{
-    ARCH_AARCH64, ARCH_X86_64, EXEC_TYPE_LINUX, EXEC_TYPE_LINUX_ARM64, EXEC_TYPE_PVH,
-    MAX_PASSTHROUGH_DEVS, MAX_VIRTIO_DEVS, ShmBootInfo, ShmVirtioDeviceSpec,
+    ARCH_AARCH64, ARCH_X86_64, BOOT_FLAG_NO_SERIAL, EXEC_TYPE_LINUX, EXEC_TYPE_LINUX_ARM64,
+    EXEC_TYPE_PVH, MAX_PASSTHROUGH_DEVS, MAX_VIRTIO_DEVS, ShmBootInfo, ShmVirtioDeviceSpec,
 };
 use crate::host::{CoreBootInfo, VirtioDeviceSpec, VmmCoreBridge, VmmHostCore};
 use crate::hw::BoardConfig;
@@ -57,7 +57,8 @@ pub fn read_boot_config(
     let num_devs = bridge.boot_info(&mut raw_boot, &mut raw_devs)?;
     raw_devs.truncate(num_devs);
 
-    let exec_type = match raw_boot.exec_type {
+    let enable_serial = (raw_boot.exec_type & BOOT_FLAG_NO_SERIAL) == 0;
+    let exec_type = match raw_boot.exec_type & !BOOT_FLAG_NO_SERIAL {
         EXEC_TYPE_LINUX => Some(ExecType::Linux),
         EXEC_TYPE_PVH => Some(ExecType::Pvh),
         EXEC_TYPE_LINUX_ARM64 => Some(ExecType::LinuxArm64),
@@ -92,6 +93,7 @@ pub fn read_boot_config(
         initramfs_size,
         cmd_line,
         pci_devs,
+        enable_serial,
     };
 
     let mut specs = Vec::with_capacity(raw_devs.len());
@@ -137,7 +139,11 @@ pub fn init_machine(
         },
     )?;
     if boot_info.guest_arch != ARCH_AARCH64 {
-        vm.add_com1()?;
+        if boot_info.enable_serial {
+            vm.add_com1()?;
+        } else {
+            vm.add_debugcon()?;
+        }
     }
 
     if let Some(payload) = payload {

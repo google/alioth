@@ -26,7 +26,7 @@ use crate::hw::iommu::CoreIommu;
 use crate::hw::pci::bus::PciBus;
 use crate::hw::pci::passthrough::PassthroughPciDev;
 use crate::hw::pci::{self, PciDevice};
-use crate::hw::serial::Serial;
+use crate::hw::serial::{DebugCon, Serial};
 use crate::hw::{
     self, ArchBoard, Board, BoardConfig, STATE_CREATED, StackAlign16, VcpuCommSlot,
     WORKER_STACK_SIZE,
@@ -153,6 +153,14 @@ impl Machine {
         })
     }
 
+    pub fn add_debugcon(&self) -> Result<(), Error> {
+        self.board
+            .io_devs
+            .write()
+            .push((0xe9, Arc::new(DebugCon::new(self.board.bridge.clone()))));
+        Ok(())
+    }
+
     pub fn add_com1(&self) -> Result<(), Error> {
         let com1 = Arc::new(Serial::new(
             0x3f8,
@@ -163,7 +171,7 @@ impl Machine {
         ));
         *self.board.com1.write() = Some(com1.clone());
         self.board.io_devs.write().push((0x3f8, com1));
-        Ok(())
+        self.add_debugcon()
     }
 
     pub fn add_pci_dev(&mut self, dev: PciDevice) -> Result<(), Error> {
