@@ -34,6 +34,7 @@ use crate::virtio::{IrqSender, Result};
 pub enum BufferAction {
     Sqe(Sqe),
     Written(u32),
+    Break,
 }
 
 pub trait VirtioIoUring: Virtio {
@@ -299,6 +300,7 @@ where
                     Ok(Status::Deferred)
                 }
                 BufferAction::Written(len) => Ok(Status::Done { len }),
+                BufferAction::Break => Ok(Status::Break),
             }
         })
     }
