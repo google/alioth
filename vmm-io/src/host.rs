@@ -207,6 +207,17 @@ pub trait IoHost: GuestMemAccess {
     fn io_request_shutdown(&self) -> io::Result<()>;
     fn io_virtio_irq(&self, dev: Handle, kind: VirtioIrqKind) -> io::Result<()>;
     fn io_serial_push_rx(&self, data: &[u8]) -> io::Result<()>;
+    fn io_register_vhost_user(
+        &self,
+        _dev: Handle,
+        _device_id: u16,
+        _socket_path: &Path,
+    ) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "vhost-user not supported by this host",
+        ))
+    }
 }
 
 pub mod abi {

@@ -30,10 +30,10 @@ use mio::unix::SourceFd;
 use parking_lot::{Mutex, RwLock};
 use vmm_core::host::abi::{
     BOOT_FLAG_NO_SERIAL, BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN,
-    CORE_MSG_VIRTIO_CONFIG_WRITE,
-    CORE_MSG_VIRTIO_NOTIFY, CORE_MSG_VIRTIO_RESET, CORE_MSG_VIRTIO_START, IO_MSG_REQUEST_SHUTDOWN,
-    IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ, IoToCoreEntry, MAX_QUEUES_PER_DEV, MAX_RAM_SLOTS,
-    MAX_VIRTIO_DEVS, ShmBootInfo, spin_lock, spin_unlock,
+    CORE_MSG_VIRTIO_CONFIG_WRITE, CORE_MSG_VIRTIO_NOTIFY, CORE_MSG_VIRTIO_RESET,
+    CORE_MSG_VIRTIO_START, IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ,
+    IoToCoreEntry, MAX_QUEUES_PER_DEV, MAX_RAM_SLOTS, MAX_VIRTIO_DEVS, ShmBootInfo, spin_lock,
+    spin_unlock,
 };
 use vmm_io::host::abi::{
     EXEC_TYPE_LINUX, EXEC_TYPE_NONE, EXEC_TYPE_PVH, IO_BRIDGE_EVENT_POLL,
@@ -50,11 +50,15 @@ use vmm_io::virtio::dev::net::NetFeature;
 
 use crate::serial::HostSerialConsole;
 use crate::tap::HostTap;
+use crate::vhost_user::VhostUserFrontend;
 use crate::wasm_host::VmmHostIo;
 
 const TOKEN_SHUTDOWN_POLLER: mio::Token = mio::Token(usize::MAX);
 const TOKEN_SERIAL_STDIN: mio::Token = mio::Token(usize::MAX - 1);
 const TOKEN_CORE_BRIDGE: mio::Token = mio::Token(usize::MAX - 2);
+const TOKEN_VHOST_CALL_BASE: usize = 0x1000_0000;
+const TOKEN_VHOST_CALL_END: usize =
+    TOKEN_VHOST_CALL_BASE + MAX_VIRTIO_DEVS * MAX_QUEUES_PER_DEV;
 
 struct ResourceTable<T: ?Sized> {
     next_id: AtomicU64,
@@ -154,6 +158,7 @@ pub struct LinuxIoHost {
     taps: ResourceTable<Mutex<Box<dyn Tap>>>,
     blocks: ResourceTable<File>,
     serials: ResourceTable<Box<dyn SerialConsole>>,
+    vhost_users: Mutex<HashMap<Handle, VhostUserFrontend>>,
 }
 
 unsafe impl Send for LinuxIoHost {}
@@ -211,6 +216,7 @@ impl LinuxIoHost {
             taps: ResourceTable::default(),
             blocks: ResourceTable::default(),
             serials: ResourceTable::default(),
+            vhost_users: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -223,6 +229,9 @@ impl LinuxIoHost {
         self.wake_core();
         // Close `airlock-vm` anonymous inode synchronously so Ring-0 kthreads stop and unpin pages.
         let _ = self.airlock_vm_fd.lock().take();
+        for (_, mut vu) in self.vhost_users.lock().drain() {
+            let _ = vu.reset(&self.registry);
+        }
         if let Some((addr, len)) = self.payload_mmap.lock().take() {
             unsafe {
                 let _ = munmap(addr as *mut c_void, len);
@@ -271,9 +280,45 @@ impl LinuxIoHost {
                             };
                         }
                     }
+                    let mut vu_guard = self.vhost_users.lock();
+                    if let Some(vu) = vu_guard.get_mut(&entry.dev) {
+                        let queues: Vec<VirtioQueueConfig> = raw_ev.queues[..nq]
+                            .iter()
+                            .copied()
+                            .map(VirtioQueueConfig::from)
+                            .collect();
+                        let lock = unsafe { &(*shm).ram_slots_lock };
+                        spin_lock(lock);
+                        let slots = unsafe { (*shm).ram_slots };
+                        spin_unlock(lock);
+                        let token_base =
+                            TOKEN_VHOST_CALL_BASE + (entry.dev as usize) * MAX_QUEUES_PER_DEV;
+                        if let Err(e) = vu.start(
+                            entry.features,
+                            &queues,
+                            &slots,
+                            self.ram_base.load(Ordering::Acquire),
+                            self.ram_len.load(Ordering::Acquire),
+                            self.ram_fd,
+                            &self.registry,
+                            token_base,
+                        ) {
+                            eprintln!("vhost-user dev {} start failed: {e}", entry.dev);
+                        }
+                        continue;
+                    }
                     pending.push_back(raw_ev);
                 }
                 CORE_MSG_VIRTIO_NOTIFY => {
+                    if let Some(vu) = self.vhost_users.lock().get(&entry.dev) {
+                        if let Err(e) = vu.notify_queue(entry.aux_u16) {
+                            eprintln!(
+                                "vhost-user dev {} queue {} notify failed: {e}",
+                                entry.dev, entry.aux_u16
+                            );
+                        }
+                        continue;
+                    }
                     pending.push_back(RawIoBridgeEvent {
                         kind: IO_BRIDGE_EVENT_VIRTIO_NOTIFY,
                         dev: entry.dev,
@@ -282,6 +327,12 @@ impl LinuxIoHost {
                     });
                 }
                 CORE_MSG_VIRTIO_RESET => {
+                    if let Some(vu) = self.vhost_users.lock().get_mut(&entry.dev) {
+                        if let Err(e) = vu.reset(&self.registry) {
+                            eprintln!("vhost-user dev {} reset failed: {e}", entry.dev);
+                        }
+                        continue;
+                    }
                     pending.push_back(RawIoBridgeEvent {
                         kind: IO_BRIDGE_EVENT_VIRTIO_RESET,
                         dev: entry.dev,
@@ -364,6 +415,26 @@ impl LinuxIoHost {
                         kind: IO_BRIDGE_EVENT_SERIAL_INPUT,
                         ..Default::default()
                     });
+                } else if (TOKEN_VHOST_CALL_BASE..TOKEN_VHOST_CALL_END).contains(&event.token().0) {
+                    let rel = event.token().0 - TOKEN_VHOST_CALL_BASE;
+                    let dev = (rel / MAX_QUEUES_PER_DEV) as Handle;
+                    let q = (rel % MAX_QUEUES_PER_DEV) as u16;
+                    let should_irq = {
+                        let guard = self.vhost_users.lock();
+                        guard.get(&dev).is_some_and(|vu| vu.drain_call_fd(q))
+                    };
+                    if should_irq {
+                        let entry = IoToCoreEntry {
+                            msg_type: IO_MSG_VIRTIO_IRQ,
+                            irq_kind: IRQ_KIND_QUEUE as u16,
+                            queue_index: q,
+                            dev,
+                            data: [0; 48],
+                        };
+                        if unsafe { BridgeShm::push_io_to_core(self.shm, entry) } {
+                            self.wake_core();
+                        }
+                    }
                 } else {
                     pending.push_back(RawIoBridgeEvent {
                         kind: IO_BRIDGE_EVENT_POLL,
@@ -655,6 +726,10 @@ impl VmmHostIo for LinuxIoHost {
                 Some(ExecKind::Linux) => EXEC_TYPE_LINUX,
                 Some(ExecKind::Pvh) => EXEC_TYPE_PVH,
                 None => EXEC_TYPE_NONE,
+            } | if boot_cfg.enable_serial {
+                0
+            } else {
+                BOOT_FLAG_NO_SERIAL
             },
             mem_size: boot_cfg.mem_size as u64,
             kernel_size,
@@ -854,5 +929,25 @@ impl VmmHostIo for LinuxIoHost {
         }
         let _ = Write::flush(&mut io::stdout());
         Ok(())
+    }
+
+    fn io_register_vhost_user(
+        &self,
+        dev: Handle,
+        device_id: u16,
+        socket_path: &Path,
+    ) -> io::Result<u64> {
+        let frontend = VhostUserFrontend::connect(dev, device_id, socket_path)?;
+        let feats = frontend.backend_features();
+        self.vhost_users.lock().insert(dev, frontend);
+        Ok(feats)
+    }
+}
+
+impl Drop for LinuxIoHost {
+    fn drop(&mut self) {
+        for (_, mut vu) in self.vhost_users.lock().drain() {
+            vu.deregister_queues(&self.registry);
+        }
     }
 }

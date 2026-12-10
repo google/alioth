@@ -26,6 +26,7 @@ pub mod linux_host;
 pub mod serial;
 pub mod tap;
 pub mod verify_no_fp;
+pub mod vhost_user;
 pub mod wasm_host;
 
 #[cfg(feature = "compiler")]

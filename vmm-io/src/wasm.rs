@@ -18,11 +18,10 @@ use std::path::Path;
 
 use crate::host::abi::{
     ERR_EOF, ERR_INTERRUPTED, ERR_WOULD_BLOCK, BOOT_FLAG_NO_SERIAL, EXEC_TYPE_LINUX,
-    EXEC_TYPE_NONE, EXEC_TYPE_PVH,
-    IO_BRIDGE_EVENT_POLL, IO_BRIDGE_EVENT_SERIAL_INPUT, IO_BRIDGE_EVENT_SERIAL_TX,
-    IO_BRIDGE_EVENT_SHUTDOWN, IO_BRIDGE_EVENT_VIRTIO_CONFIG_WRITE, IO_BRIDGE_EVENT_VIRTIO_NOTIFY,
-    IO_BRIDGE_EVENT_VIRTIO_RESET, IO_BRIDGE_EVENT_VIRTIO_START, IRQ_KIND_CONFIG, IRQ_KIND_QUEUE,
-    RawIoBootConfig, RawIoBridgeEvent, ShmVirtioDeviceSpec,
+    EXEC_TYPE_NONE, EXEC_TYPE_PVH, IO_BRIDGE_EVENT_POLL, IO_BRIDGE_EVENT_SERIAL_INPUT,
+    IO_BRIDGE_EVENT_SERIAL_TX, IO_BRIDGE_EVENT_SHUTDOWN, IO_BRIDGE_EVENT_VIRTIO_CONFIG_WRITE,
+    IO_BRIDGE_EVENT_VIRTIO_NOTIFY, IO_BRIDGE_EVENT_VIRTIO_RESET, IO_BRIDGE_EVENT_VIRTIO_START,
+    IRQ_KIND_CONFIG, IRQ_KIND_QUEUE, RawIoBootConfig, RawIoBridgeEvent, ShmVirtioDeviceSpec,
 };
 use crate::host::{
     BlockBackend, ExecKind, GuestMemAccess, Handle, Interest, IoBootConfig, IoBridgeEvent, IoHost,
@@ -63,6 +62,7 @@ unsafe extern "C" {
     fn io_guest_mem_write(gpa: u64, src_ptr: u32, len: u32) -> i32;
     fn io_virtio_irq(dev: u64, irq_kind: u32, queue_index: u32) -> i32;
     fn io_serial_push_rx(src_ptr: u32, len: u32) -> i32;
+    fn io_register_vhost_user(dev: u32, device_id: u32, socket_ptr: u32, socket_len: u32) -> u64;
 }
 
 fn fetch_last_error() -> String {
@@ -420,6 +420,29 @@ impl IoHost for WasmIoHost {
 
     fn io_serial_push_rx(&self, data: &[u8]) -> io::Result<()> {
         check_io_unit(unsafe { io_serial_push_rx(data.as_ptr() as u32, data.len() as u32) })
+    }
+
+    fn io_register_vhost_user(
+        &self,
+        dev: Handle,
+        device_id: u16,
+        socket_path: &Path,
+    ) -> io::Result<u64> {
+        let s = socket_path.to_string_lossy();
+        let b = s.as_bytes();
+        let feats = unsafe {
+            io_register_vhost_user(
+                dev as u32,
+                device_id as u32,
+                b.as_ptr() as u32,
+                b.len() as u32,
+            )
+        };
+        if feats == u64::MAX {
+            Err(io::Error::other(fetch_last_error()))
+        } else {
+            Ok(feats)
+        }
     }
 }
 

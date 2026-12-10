@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -6,7 +6,7 @@ use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 #[derive(Debug, Default, FromBytes, FromZeroes, AsBytes, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct MacAddr([u8; 6]);
+pub struct MacAddr(pub [u8; 6]);
 
 fn ox_char_to_byte(b: u8) -> Result<u8, String> {
     if b.is_ascii_digit() {
@@ -55,6 +55,24 @@ pub struct NetParam {
     pub if_name: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct VhostUserFsParam {
+    pub socket: String,
+    pub tag: Option<String>,
+    pub num_queues: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VhostUserNetParam {
+    pub socket: String,
+    pub mac: String,
+    pub mtu: Option<u16>,
+    pub num_queues: Option<u16>,
+    pub offload_tso: Option<bool>,
+    pub offload_ufo: Option<bool>,
+    pub offload_csum: Option<bool>,
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub kernel: Option<PathBuf>,
@@ -70,6 +88,8 @@ pub struct Config {
     pub pci: Vec<u16>,
     pub net: BTreeMap<String, NetParam>,
     pub blk: Vec<PathBuf>,
+    pub vhost_user_fs: HashMap<String, VhostUserFsParam>,
+    pub vhost_user_net: HashMap<String, VhostUserNetParam>,
 }
 
 /// Parse `[domain:]bus:dev.func` (e.g. `"00:03.0"` or `"0000:00:03.0"`) into `u16` BDF.
@@ -190,6 +210,24 @@ struct PartialNetParam {
     if_name: Option<String>,
 }
 
+#[derive(Default)]
+struct PartialVhostUserFsParam {
+    socket: Option<String>,
+    tag: Option<String>,
+    num_queues: Option<u16>,
+}
+
+#[derive(Default)]
+struct PartialVhostUserNetParam {
+    socket: Option<String>,
+    mac: Option<String>,
+    mtu: Option<u16>,
+    num_queues: Option<u16>,
+    offload_tso: Option<bool>,
+    offload_ufo: Option<bool>,
+    offload_csum: Option<bool>,
+}
+
 fn parse_bool(val: &str, line_no: usize, name: &str) -> Result<bool, String> {
     match val {
         "true" => Ok(true),
@@ -216,6 +254,8 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
     let mut pci: Option<Vec<u16>> = None;
     let mut blk: Option<Vec<PathBuf>> = None;
     let mut net_partials: BTreeMap<String, PartialNetParam> = BTreeMap::new();
+    let mut vhost_fs_partials: BTreeMap<String, PartialVhostUserFsParam> = BTreeMap::new();
+    let mut vhost_net_partials: BTreeMap<String, PartialVhostUserNetParam> = BTreeMap::new();
 
     let mut current_section = String::new();
 
@@ -265,6 +305,79 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
                     return Err(format!("line {line_no}: unknown config key '{other}'").into());
                 }
             }
+        } else if let Some(dev_name) = current_section.strip_prefix("vhost_user_fs.") {
+            let entry = vhost_fs_partials
+                .entry(dev_name.trim().to_owned())
+                .or_default();
+            match key {
+                "socket" => entry.socket = Some(parse_string(val)?),
+                "tag" => entry.tag = Some(parse_string(val)?),
+                "num_queues" => {
+                    let n: u16 = val
+                        .parse()
+                        .map_err(|e| format!("line {line_no}: invalid num_queues: {e}"))?;
+                    if n == 0 {
+                        return Err(
+                            format!("line {line_no}: [vhost_user_fs.{dev_name}] num_queues must be > 0")
+                                .into(),
+                        );
+                    }
+                    entry.num_queues = Some(n);
+                }
+                other => {
+                    return Err(format!(
+                        "line {line_no}: unknown [vhost_user_fs.{dev_name}] key '{other}'"
+                    )
+                    .into());
+                }
+            }
+        } else if current_section == "vhost_user_fs" {
+            return Err(format!(
+                "line {line_no}: unexpected key '{key}' under [vhost_user_fs]; use [vhost_user_fs.<dev>]"
+            )
+            .into());
+        } else if let Some(dev_name) = current_section.strip_prefix("vhost_user_net.") {
+            let entry = vhost_net_partials
+                .entry(dev_name.trim().to_owned())
+                .or_default();
+            match key {
+                "socket" => entry.socket = Some(parse_string(val)?),
+                "mac" => entry.mac = Some(parse_string(val)?),
+                "mtu" => {
+                    entry.mtu = Some(
+                        val.parse()
+                            .map_err(|e| format!("line {line_no}: invalid mtu: {e}"))?,
+                    );
+                }
+                "num_queues" => {
+                    let n: u16 = val
+                        .parse()
+                        .map_err(|e| format!("line {line_no}: invalid num_queues: {e}"))?;
+                    if n == 0 {
+                        return Err(
+                            format!("line {line_no}: [vhost_user_net.{dev_name}] num_queues must be > 0")
+                                .into(),
+                        );
+                    }
+                    entry.num_queues = Some(n);
+                }
+                "offload_tso" => entry.offload_tso = Some(parse_bool(val, line_no, "offload_tso")?),
+                "offload_ufo" => entry.offload_ufo = Some(parse_bool(val, line_no, "offload_ufo")?),
+                "offload_csum" => {
+                    entry.offload_csum = Some(parse_bool(val, line_no, "offload_csum")?)
+                }
+                other => {
+                    return Err(format!(
+                        "line {line_no}: unknown [vhost_user_net.{dev_name}] key '{other}'"
+                    )
+                    .into());
+                }
+            }
+        } else if current_section == "vhost_user_net" {
+            return Err(format!(
+                "line {line_no}: unexpected key '{key}' under [vhost_user_net]; use [vhost_user_net.<dev>]"
+            )
+            .into());
         } else if let Some(dev_name) = current_section.strip_prefix("net.") {
             let entry = net_partials.entry(dev_name.trim().to_owned()).or_default();
             match key {
@@ -319,6 +432,40 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
         );
     }
 
+    let mut vhost_user_fs = HashMap::new();
+    for (name, p) in vhost_fs_partials {
+        vhost_user_fs.insert(
+            name.clone(),
+            VhostUserFsParam {
+                socket: p
+                    .socket
+                    .ok_or_else(|| format!("missing socket in [vhost_user_fs.{name}]"))?,
+                tag: p.tag,
+                num_queues: p.num_queues,
+            },
+        );
+    }
+
+    let mut vhost_user_net = HashMap::new();
+    for (name, p) in vhost_net_partials {
+        vhost_user_net.insert(
+            name.clone(),
+            VhostUserNetParam {
+                socket: p
+                    .socket
+                    .ok_or_else(|| format!("missing socket in [vhost_user_net.{name}]"))?,
+                mac: p
+                    .mac
+                    .ok_or_else(|| format!("missing mac in [vhost_user_net.{name}]"))?,
+                mtu: p.mtu,
+                num_queues: p.num_queues,
+                offload_tso: p.offload_tso,
+                offload_ufo: p.offload_ufo,
+                offload_csum: p.offload_csum,
+            },
+        );
+    }
+
     Ok(Config {
         kernel,
         pvh,
@@ -333,5 +480,7 @@ pub fn parse_config(toml_fname: &str) -> Result<Config, Box<dyn std::error::Erro
         pci: pci.unwrap_or_default(),
         net,
         blk: blk.unwrap_or_default(),
+        vhost_user_fs,
+        vhost_user_net,
     })
 }

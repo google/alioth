@@ -18,8 +18,7 @@ use std::sync::Arc;
 
 use vmm_io::host::abi::{
     BOOT_FLAG_NO_SERIAL, ERR_EOF, ERR_GENERIC, ERR_INTERRUPTED, ERR_WOULD_BLOCK, EXEC_TYPE_LINUX,
-    EXEC_TYPE_PVH,
-    IO_BRIDGE_EVENT_POLL, IO_BRIDGE_EVENT_SERIAL_INPUT, IO_BRIDGE_EVENT_SERIAL_TX,
+    EXEC_TYPE_PVH, IO_BRIDGE_EVENT_POLL, IO_BRIDGE_EVENT_SERIAL_INPUT, IO_BRIDGE_EVENT_SERIAL_TX,
     IO_BRIDGE_EVENT_SHUTDOWN, IO_BRIDGE_EVENT_VIRTIO_CONFIG_WRITE, IO_BRIDGE_EVENT_VIRTIO_NOTIFY,
     IO_BRIDGE_EVENT_VIRTIO_RESET, IO_BRIDGE_EVENT_VIRTIO_START, IRQ_KIND_CONFIG,
     MAX_QUEUES_PER_DEV, RawIoBootConfig, RawIoBridgeEvent, ShmVirtioDeviceSpec,
@@ -72,6 +71,12 @@ pub trait VmmHostIo: Send + Sync + 'static {
     fn io_guest_mem_write(&self, gpa: u64, src: &[u8]) -> io::Result<()>;
     fn io_virtio_irq(&self, dev: Handle, kind: VirtioIrqKind) -> io::Result<()>;
     fn io_serial_push_rx(&self, data: &[u8]) -> io::Result<()>;
+    fn io_register_vhost_user(
+        &self,
+        dev: Handle,
+        device_id: u16,
+        socket_path: &Path,
+    ) -> io::Result<u64>;
 }
 
 /// ABI context binding a [`VmmHostIo`] implementation and `vmm-io` exported `Memory` to a store.
@@ -560,6 +565,45 @@ where
             match ctx.host.io_register_vm_config(&boot_cfg, &specs) {
                 Ok(()) => 0,
                 Err(e) => ctx.set_io_err(e),
+            }
+        },
+    )?;
+
+    linker.func_wrap(
+        "vmm",
+        "io_register_vhost_user",
+        move |mut caller: Caller<'_, T>,
+              dev: u32,
+              device_id: u32,
+              socket_ptr: u32,
+              socket_len: u32|
+              -> u64 {
+            let Some((mem, ctx)) = mem_and_ctx(&mut caller, get_ctx) else {
+                let _ = get_ctx(caller.data_mut()).set_err("guest memory not initialized");
+                return u64::MAX;
+            };
+            let mut buf = vec![0u8; socket_len as usize];
+            if let Err(e) = read_bytes(mem, socket_ptr, &mut buf) {
+                let _ = ctx.set_err(e);
+                return u64::MAX;
+            }
+            let socket_str = match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = ctx.set_err(e.to_string());
+                    return u64::MAX;
+                }
+            };
+            match ctx.host.io_register_vhost_user(
+                dev as Handle,
+                device_id as u16,
+                Path::new(&socket_str),
+            ) {
+                Ok(feats) => feats,
+                Err(e) => {
+                    let _ = ctx.set_io_err(e);
+                    u64::MAX
+                }
             }
         },
     )?;

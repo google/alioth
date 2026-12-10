@@ -16,12 +16,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::thread::ThreadId;
 
+use crate::config::MacAddr;
 use crate::host::{
     ExecKind, GuestMemAccess, Handle, IoBootConfig, IoBridgeEvent, IoHost, Token,
+    VirtioDeviceSpec,
 };
 use crate::sync::RwLock;
 use crate::virtio::dev::blk::{Block, BlockParam};
@@ -185,6 +188,70 @@ pub fn run(
         };
         specs.push(vdev.spec());
         devices.push(Box::new(vdev));
+    }
+
+    let mut fs_entries: Vec<_> = config.vhost_user_fs.into_iter().collect();
+    fs_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, param) in fs_entries {
+        let dev_handle = specs.len() as Handle;
+        let num_req_queues = param.num_queues.unwrap_or(1).max(1);
+        let num_queues = 1u16.saturating_add(num_req_queues);
+        let tag = param.tag.unwrap_or_else(|| name.clone());
+        let backend_features =
+            host.io_register_vhost_user(dev_handle, 26, Path::new(&param.socket))?;
+        let mut cfg = [0u8; 40];
+        let tag_bytes = tag.as_bytes();
+        let copy_len = tag_bytes.len().min(36);
+        cfg[..copy_len].copy_from_slice(&tag_bytes[..copy_len]);
+        cfg[36..40].copy_from_slice(&(num_req_queues as u32).to_le_bytes());
+        let device_features = (backend_features & !(1u64 << 30)) | (1u64 << 32);
+        specs.push(VirtioDeviceSpec {
+            dev: dev_handle,
+            name: format!("vhost-user-fs-{name}"),
+            device_id: 26,
+            pci_bdf: 0,
+            device_features,
+            num_queues,
+            config_bytes: cfg.to_vec(),
+        });
+    }
+
+    let mut net_entries: Vec<_> = config.vhost_user_net.into_iter().collect();
+    net_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, param) in net_entries {
+        let dev_handle = specs.len() as Handle;
+        let mac = MacAddr::from_str(&param.mac)?;
+        let mtu = param.mtu.unwrap_or(1500);
+        let num_queues = param.num_queues.unwrap_or(2).max(2);
+        let backend_features =
+            host.io_register_vhost_user(dev_handle, 1, Path::new(&param.socket))?;
+        let mut cfg = [0u8; 12];
+        cfg[0..6].copy_from_slice(&mac.0);
+        cfg[6..8].copy_from_slice(&1u16.to_le_bytes());
+        let max_vq_pairs = (num_queues / 2).max(1);
+        cfg[8..10].copy_from_slice(&max_vq_pairs.to_le_bytes());
+        cfg[10..12].copy_from_slice(&mtu.to_le_bytes());
+        let mut disabled = 0u64;
+        if !param.offload_csum.unwrap_or(false) {
+            disabled |= (1 << 0) | (1 << 1);
+        }
+        if !param.offload_tso.unwrap_or(false) {
+            disabled |= (1 << 7) | (1 << 8) | (1 << 9) | (1 << 11) | (1 << 12) | (1 << 13);
+        }
+        if !param.offload_ufo.unwrap_or(false) {
+            disabled |= (1 << 10) | (1 << 14);
+        }
+        let device_features =
+            ((backend_features & !(1u64 << 30)) & !disabled) | (1u64 << 32) | (1u64 << 5) | (1 << 3) | (1 << 16);
+        specs.push(VirtioDeviceSpec {
+            dev: dev_handle,
+            name: format!("vhost-user-net-{name}"),
+            device_id: 1,
+            pci_bdf: 0,
+            device_features,
+            num_queues,
+            config_bytes: cfg.to_vec(),
+        });
     }
 
     host.io_register_vm_config(&boot_cfg, &specs)?;
