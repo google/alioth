@@ -8,7 +8,7 @@ MOTOR_OUT="$REPO_ROOT/target/motor"
 TEST_GUEST_DIR="$REPO_ROOT/target/test-guest"
 HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
 
-MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/../motor-dev/motor-os}"
+MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/.deps/motor-os}"
 MOTO_DIR="${MOTO_DIR:-$MOTO_ROOT/vm_images/release}"
 if [ ! -d "$MOTO_DIR" ]; then
     echo "run-nested-motor-os: Motor OS image directory '$MOTO_DIR' not found (override with MOTO_DIR)" >&2

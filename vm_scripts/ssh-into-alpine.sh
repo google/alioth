@@ -7,7 +7,7 @@ set -e
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 AIRLOCK_KEY="$REPO_ROOT/target/airlock/id_ed25519"
-FALLBACK_KEY="$REPO_ROOT/../motor-dev/motor-os/vm_images/release/test.key"
+FALLBACK_KEY="$REPO_ROOT/.deps/motor-os/vm_images/release/test.key"
 
 if [ -n "${LINUX_SSH_KEY:-}" ]; then
     if [ ! -f "$LINUX_SSH_KEY" ]; then

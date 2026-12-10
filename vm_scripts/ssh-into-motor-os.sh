@@ -7,7 +7,7 @@ set -e
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/../motor-dev/motor-os}"
+MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/.deps/motor-os}"
 MOTO_DIR="${MOTO_DIR:-$MOTO_ROOT/vm_images/release}"
 KEY="${MOTO_SSH_KEY:-$MOTO_DIR/test.key}"
 AIRLOCK_HOST_FILE="$REPO_ROOT/target/vm-runtime/airlock-linux-motor-os/ssh-host"

@@ -7,6 +7,7 @@ members = [
     "vmm-core-host",
     "vmm-io-host",
     "tests",
+    "xtask",
 ]
 exclude = [
     "tests/kernel",
@@ -16,6 +17,8 @@ exclude = [
     "tests/test-init",
     "vmm-core-kmod/rust",
     "fuzz",
+    ".deps",
+    "internal",
 ]
 
 [workspace.package]
@@ -48,6 +51,3 @@ codegen-units = 1
 opt-level = 3
 strip = true
 
-[patch."https://github.com/posk-io/wasmtime.git"]
-wasmtime = { path = "../wasmtime/crates/wasmtime" }
-wasmtime-wasi = { path = "../wasmtime/crates/wasi" }

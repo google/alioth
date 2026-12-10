@@ -23,16 +23,15 @@ bitflags = "2.4.0"
 log = "0.4.28"
 zerocopy = { version = "0.7.32", default-features = false, features = ["derive", "alloc"] }
 
-# Referenced read-only from ../motor-dev/motor-os;
-# see https://github.com/moturus/motor-os/blob/main/docs/build.md
+# Referenced read-only from .deps/motor-os (via `cargo xtask deps sync --profile motor`)
 [dependencies]
-elfloader = { path = "../../../motor-dev/motor-os/src/third_party/elfloader" }
-moto-rt   = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-rt" }
+elfloader = { path = "../../.deps/motor-os/src/third_party/elfloader" }
+moto-rt   = { path = "../../.deps/motor-os/src/sys/lib/moto-rt" }
 moto-sys  = { path = "../moto-sys" }
 vmm-core  = { path = "../../vmm-core" }
 
 [patch.crates-io]
-moto-rt  = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-rt" }
+moto-rt  = { path = "../../.deps/motor-os/src/sys/lib/moto-rt" }
 moto-sys = { path = "../moto-sys" }
 
 [profile.dev]

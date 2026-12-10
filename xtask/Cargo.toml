@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Keep xtask zero-dependency (`std` only) so it compiles fast and offline before
+# external dependencies or crates.io caches are touched.
+[dependencies]

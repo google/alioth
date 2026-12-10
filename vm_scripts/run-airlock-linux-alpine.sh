@@ -7,7 +7,7 @@ RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/airlock-linux-alpine"
 AIRLOCK_DIR="$REPO_ROOT/target/airlock"
 HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
 
-LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/../linux-blobs}"
+LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/.deps/guest-images}"
 if [ ! -d "$LINUX_BLOBS_DIR" ]; then
     echo "run-airlock-linux-alpine: Linux blobs directory '$LINUX_BLOBS_DIR' not found (override with LINUX_BLOBS_DIR)" >&2
     exit 1

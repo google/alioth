@@ -1,0 +1,27 @@
+# External upstream dependencies materialized into `.deps/` by `cargo xtask deps sync`.
+# An optional nested gitignored overlay at `internal/deps.toml` (or `$AIRLOCK_OVERLAY/deps.toml`)
+# is merged automatically using the same schema.
+
+[dep.wasmtime]
+profiles = ["core", "airlock", "motor"]
+repo = "https://github.com/bytecodealliance/wasmtime.git"
+rev = "964afb413a7ff0c1c6641cc68bb3f7416268bf44"
+patches = "patches/wasmtime"
+mirror_env = "WASMTIME_MIRROR"
+shallow = true
+
+[dep.linux-7.4]
+profiles = ["airlock"]
+repo = "git://git.kernel.org/pub/scm/linux/kernel/git/stable/linux-stable.git"
+rev = "2800868f63227c8237d70c41e70d441c919620d6"
+patches = "patches/linux-7.4"
+mirror_env = "LINUX_MIRROR"
+shallow = true
+
+[dep.motor-os]
+profiles = ["motor"]
+repo = "https://github.com/moturus/motor-os.git"
+rev = "a855bb99599dd8f10401efbb4e2a72a5d95c904b"
+patches = "patches/motor-os"
+mirror_env = "MOTOR_OS_MIRROR"
+shallow = true

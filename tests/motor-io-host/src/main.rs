@@ -26,11 +26,11 @@ pub mod verify_no_fp;
 pub mod wasm_host;
 
 #[cfg(target_os = "motor")]
-#[path = "../../../../motor-dev/motor-os/external-sources/wasmtime/src/motor_memory.rs"]
+#[path = "../../../.deps/motor-os/external-sources/wasmtime/src/motor_memory.rs"]
 mod motor_memory;
 
 #[cfg(target_os = "motor")]
-#[path = "../../../../motor-dev/motor-os/external-sources/wasmtime/src/motor_stack.rs"]
+#[path = "../../../.deps/motor-os/external-sources/wasmtime/src/motor_stack.rs"]
 mod motor_stack;
 
 #[cfg(target_os = "motor")]

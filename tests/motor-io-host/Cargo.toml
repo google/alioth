@@ -30,15 +30,15 @@ vmm-core = { path = "../../vmm-core" }
 vmm-io = { path = "../../vmm-io" }
 
 log = "0.4.28"
-moto-rt = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-rt" }
-moto-sdk = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-sdk" }
-moto-sys = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-sys" }
-wasmtime = { path = "../../../motor-dev/motor-os/external-sources/wasmtime/crates/wasmtime", default-features = false, features = ["std", "runtime", "component-model", "async"] }
-wasmtime-wasi = { path = "../../../motor-dev/motor-os/external-sources/wasmtime/crates/wasi", default-features = false, features = ["p1"] }
+moto-rt = { path = "../../.deps/motor-os/src/sys/lib/moto-rt" }
+moto-sdk = { path = "../../.deps/motor-os/src/sys/lib/moto-sdk" }
+moto-sys = { path = "../../.deps/motor-os/src/sys/lib/moto-sys" }
+wasmtime = { path = "../../.deps/motor-os/external-sources/wasmtime/crates/wasmtime", default-features = false, features = ["std", "runtime", "component-model", "async"] }
+wasmtime-wasi = { path = "../../.deps/motor-os/external-sources/wasmtime/crates/wasi", default-features = false, features = ["p1"] }
 zerocopy = { version = "0.7.32", features = ["derive", "alloc"] }
 
 [build-dependencies]
-wasmtime = { path = "../../../motor-dev/motor-os/external-sources/wasmtime/crates/wasmtime", default-features = false, features = ["std", "cranelift"] }
+wasmtime = { path = "../../.deps/motor-os/external-sources/wasmtime/crates/wasmtime", default-features = false, features = ["std", "cranelift"] }
 
 [patch.crates-io]
 target-lexicon = { git = "https://github.com/moturus/target-lexicon", branch = "motor-0.13.5" }

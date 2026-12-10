@@ -1,7 +1,7 @@
 // Self-bootstrapping vDSO loader for `test-init` (modeled on `sys-io/src/rt_vdso.rs`).
 //
-// `rt.vdso` is referenced read-only from `../motor-dev/motor-os`; see
-// https://github.com/moturus/motor-os/blob/main/docs/build.md.
+// `rt.vdso` is referenced read-only from `.deps/motor-os`; materialize via
+// `cargo xtask deps sync --profile motor`.
 
 use core::sync::atomic::Ordering;
 use elfloader::{
@@ -15,7 +15,7 @@ struct AlignedBytes<B: ?Sized> {
 }
 
 static VDSO_BIN: &AlignedBytes<[u8]> = &AlignedBytes {
-    bytes: *include_bytes!("../../../../motor-dev/motor-os/src/sys/lib/rt.vdso/rt.vdso"),
+    bytes: *include_bytes!("../../../.deps/motor-os/src/sys/lib/rt.vdso/rt.vdso"),
 };
 
 static VDSO_BYTES: &[u8] = &VDSO_BIN.bytes;

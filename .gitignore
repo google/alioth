@@ -1,3 +1,8 @@
 /target
 /local_test
-
+/.deps
+/internal
+/.overlay
+/.cargo/config.toml
+/vmm-core-kmod/rust/.cargo/config.toml
+/tests/kernel/.cargo/config.toml

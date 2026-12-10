@@ -7,7 +7,7 @@ RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/airlock-linux-motor-os"
 AIRLOCK_DIR="$REPO_ROOT/target/airlock"
 HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
 
-MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/../motor-dev/motor-os}"
+MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/.deps/motor-os}"
 MOTO_DIR="${MOTO_DIR:-$MOTO_ROOT/vm_images/release}"
 if [ ! -d "$MOTO_DIR" ]; then
     echo "run-airlock-linux-motor-os: Motor OS image directory '$MOTO_DIR' not found (override with MOTO_DIR)" >&2
@@ -16,7 +16,7 @@ fi
 MOTO_DIR=$(CDPATH= cd -- "$MOTO_DIR" && pwd)
 IMAGER="$MOTO_DIR/tools/imager"
 
-LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/../linux-blobs}"
+LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/.deps/guest-images}"
 if [ ! -d "$LINUX_BLOBS_DIR" ]; then
     echo "run-airlock-linux-motor-os: Linux blobs directory '$LINUX_BLOBS_DIR' not found (override with LINUX_BLOBS_DIR)" >&2
     exit 1

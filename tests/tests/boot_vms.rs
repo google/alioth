@@ -114,7 +114,7 @@ fn run_full_linux(mode: VmmMode) {
     );
 }
 
-/// Boots full Motor OS from `../motor-dev/motor-os/vm_images/release` (see
+/// Boots full Motor OS from `.deps/motor-os/vm_images/release` (see
 /// <https://github.com/moturus/motor-os/blob/main/docs/build.md>) and immediately shuts down.
 fn run_full_motor_os(mode: VmmMode) {
     let _lock = acquire_motor_os_lock();
@@ -144,7 +144,7 @@ fn run_full_motor_os(mode: VmmMode) {
 
     let net_section = if use_network_tap(
         "moto-tap",
-        "run ../motor-dev/motor-os/vm_images/release/create-tap.sh",
+        "run .deps/motor-os/vm_images/release/create-tap.sh",
     ) {
         "\n[net.dev0]\n\
          mac = \"a4:a1:c2:00:00:01\"\n\
@@ -339,7 +339,7 @@ fn run_nested_motor_os(mode: VmmMode) {
     let _lock = acquire_motor_os_lock();
     let has_tap = use_network_tap(
         "moto-tap",
-        "run ../motor-dev/motor-os/vm_images/release/create-tap.sh",
+        "run .deps/motor-os/vm_images/release/create-tap.sh",
     );
     let tmp = TempTestDir::new(&format!("nested-motor-os-{}", mode.as_str()));
     boot_nested_full_motor_os(mode, &tmp, has_tap);
@@ -349,7 +349,7 @@ fn run_nested_motor_os_chv(mode: VmmMode) {
     let _lock = acquire_motor_os_lock();
     let has_tap = use_network_tap(
         "moto-tap",
-        "run ../motor-dev/motor-os/vm_images/release/create-tap.sh",
+        "run .deps/motor-os/vm_images/release/create-tap.sh",
     );
     let tmp = TempTestDir::new(&format!("nested-motor-os-chv-{}", mode.as_str()));
     boot_nested_full_motor_os_with_l0(L0Engine::Chv, mode, &tmp, has_tap);
@@ -409,7 +409,7 @@ fn run_nested_alpine(mode: VmmMode) {
     let _lock = acquire_motor_os_lock();
     let has_tap = use_network_tap(
         "moto-tap",
-        "run ../motor-dev/motor-os/vm_images/release/create-tap.sh",
+        "run .deps/motor-os/vm_images/release/create-tap.sh",
     );
     let tmp = TempTestDir::new(&format!("nested-alpine-{}", mode.as_str()));
     boot_nested_full_alpine(mode, &tmp, has_tap);
@@ -419,7 +419,7 @@ fn run_nested_alpine_chv(mode: VmmMode) {
     let _lock = acquire_motor_os_lock();
     let has_tap = use_network_tap(
         "moto-tap",
-        "run ../motor-dev/motor-os/vm_images/release/create-tap.sh",
+        "run .deps/motor-os/vm_images/release/create-tap.sh",
     );
     let tmp = TempTestDir::new(&format!("nested-alpine-chv-{}", mode.as_str()));
     boot_nested_full_alpine_with_l0(L0Engine::Chv, mode, &tmp, has_tap);
@@ -750,7 +750,7 @@ fn run_airlock_linux_passthrough_all_motor_os_impl(l0: Option<L0Engine>, mode: V
     } else {
         let _ = use_network_tap(
             "moto-tap",
-            "run ../motor-dev/motor-os/vm_images/release/create-tap.sh",
+            "run .deps/motor-os/vm_images/release/create-tap.sh",
         );
         unreachable!();
     };

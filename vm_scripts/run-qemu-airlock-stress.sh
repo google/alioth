@@ -4,8 +4,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/../linux-stable}"
-LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/../linux-blobs}"
+LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/.deps/linux-7.4}"
+LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/.deps/guest-images}"
 QEMU_BIN="${QEMU_BIN:-$(command -v qemu-system-x86_64 2>/dev/null || echo /usr/bin/qemu-system-x86_64)}"
 HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
 RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/qemu-airlock-stress"

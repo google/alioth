@@ -7,18 +7,18 @@ edition = "2021"
 
 [dependencies]
 
-# internal dependencies (referenced read-only from ../motor-dev/motor-os;
-# see https://github.com/moturus/motor-os/blob/main/docs/build.md)
-moto-rt  = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-rt" , features = ["base"] }
+# internal dependencies (referenced read-only from .deps/motor-os;
+# materialized by `cargo xtask deps sync --profile motor`)
+moto-rt  = { path = "../../.deps/motor-os/src/sys/lib/moto-rt" , features = ["base"] }
 moto-sys = { path = "../moto-sys", default-features = false, features = ["base"] }
-frusa    = { path = "../../../motor-dev/motor-os/src/sys/lib/frusa" }
+frusa    = { path = "../../.deps/motor-os/src/sys/lib/frusa" }
 
 # external dependencies
-bitflags              = { path = "../../../motor-dev/motor-os/src/third_party/bitflags"     }
-elfloader             = { path = "../../../motor-dev/motor-os/src/third_party/elfloader"    }
-intrusive-collections = { path = "../../../motor-dev/motor-os/src/third_party/intrusive-rs" }
-x86                   = { path = "../../../motor-dev/motor-os/src/third_party/x86"          }
-x86_64                = { path = "../../../motor-dev/motor-os/src/third_party/x86_64"       }
+bitflags              = { path = "../../.deps/motor-os/src/third_party/bitflags"     }
+elfloader             = { path = "../../.deps/motor-os/src/third_party/elfloader"    }
+intrusive-collections = { path = "../../.deps/motor-os/src/third_party/intrusive-rs" }
+x86                   = { path = "../../.deps/motor-os/src/third_party/x86"          }
+x86_64                = { path = "../../.deps/motor-os/src/third_party/x86_64"       }
 
 log = "0.4.28"
 xsave = "2.0.2"
@@ -48,11 +48,8 @@ log = "0.4.28"
 zerocopy = { version = "0.7.32", default-features = false, features = ["derive", "alloc"] }
 
 [patch.crates-io]
-moto-rt  = { path = "../../../motor-dev/motor-os/src/sys/lib/moto-rt" }
+moto-rt  = { path = "../../.deps/motor-os/src/sys/lib/moto-rt" }
 moto-sys = { path = "../moto-sys" }
-
-[patch."https://github.com/posk-io/wasmtime.git"]
-wasmtime = { path = "../../../wasmtime/crates/wasmtime" }
 
 [profile.dev]
 panic = "abort"

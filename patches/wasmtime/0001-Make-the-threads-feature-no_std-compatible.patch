@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Oskolkov <posk@google.com>
+Date: Fri, 13 Nov 2026 23:24:39 -0800
+Subject: [PATCH] Make the `threads` feature `no_std`-compatible
+
+Currently the `threads` Cargo feature on the `wasmtime` crate implies
+`std` (`threads = ["std"]`). This prevents `#![no_std]` embedders (such
+as bare-metal or kernel hosts loading precompiled AOT modules with
+`custom-sync-primitives`) from enabling `WasmFeatures::THREADS`,
+executing WebAssembly atomic instructions, or sharing a `SharedMemory`
+across multiple `Store`s on separate host threads.
+
+This commit decouples `threads` from `std` with a minimal set of runtime
+changes and without expanding the `wasmtime-platform.h` C API:
+
+* Remove `"std"` from the `threads` feature in `crates/wasmtime/Cargo.toml`
+  and switch `SharedMemory` from `std` types to `core`/`alloc` plus
+  `crate::sync::RwLock` (which delegates to `std::sync::RwLock` when
+  `std` is enabled, host locks when `custom-sync-primitives` is enabled,
+  or panic-on-contention in single-threaded `no_std` builds).
+
+* Route `SharedMemory::new` through `Config::with_host_memory` (falling
+  back to `DefaultMemoryCreator`) instead of hardcoding `MmapMemory`.
+  Module-defined shared memories in `Memory::new_dynamic` already used
+  `MemoryCreator`, whereas `SharedMemory::new` directly called
+  `MmapMemory::new`, which is unavailable when `!cfg!(has_virtual_memory)`
+  and ignored custom `MemoryCreator`s. `LocalMemory` already enforces
+  `memory_may_move == false` for shared memories so growth never
+  relocates the base pointer beyond the initial allocation capacity.
+
+* Gate `ParkingSpot` behind `#[cfg(feature = "std")]`. In `no_std`
+  builds, `atomic_notify`, `atomic_wait32`, and `atomic_wait64` still
+  perform alignment and bounds checks; `atomic_notify` returns `Ok(0)`
+  and `atomic_wait32`/`64` handle value mismatches (`WaitResult::Mismatch`)
+  and zero-duration timeouts (`WaitResult::TimedOut`), panicking only if
+  a guest attempts a blocking `memory.atomic.wait` without `std`.
+
+* Guard `AtomicU64` usage on `cfg(target_has_atomic = "64")` and bail in
+  `SharedMemory::wrap` when 64-bit atomics are unavailable so 32-bit
+  `no_std` targets such as `riscv32imac-unknown-none-elf` continue to
+  build cleanly with `--features threads`.
+
+* Add a `shared_memory_uses_custom_creator` test, enable `threads` in
+  the `no_std` CI checks, and list `threads` in the `#![no_std]`
+  platform support documentation.
+
+diff --git a/.github/workflows/main.yml b/.github/workflows/main.yml
+index 046a300e85..414cdbd81a 100644
+--- a/.github/workflows/main.yml
++++ b/.github/workflows/main.yml
+@@ -384,6 +384,7 @@ jobs:
+               -p wasmtime --no-default-features --features runtime
+               -p wasmtime --no-default-features --features threads
+               -p wasmtime --no-default-features --features runtime,threads
++              -p wasmtime --no-default-features --features runtime,threads,custom-sync-primitives
+               -p wasmtime --no-default-features --features cranelift,threads
+               -p wasmtime --no-default-features --features stack-switching
+               -p wasmtime --no-default-features --features cranelift,stack-switching
+@@ -643,7 +644,7 @@ jobs:
+           os: ubuntu-latest
+           test: >
+             cargo check -p wasmtime --no-default-features --features runtime,component-model &&
+-            cargo check -p wasmtime --no-default-features --features runtime,gc,component-model-async,pulley,debug,debug-builtins,demangle,anyhow &&
++            cargo check -p wasmtime --no-default-features --features runtime,gc,component-model-async,pulley,debug,debug-builtins,demangle,anyhow,threads,custom-sync-primitives &&
+             cargo check -p cranelift-control --no-default-features &&
+             cargo check -p cranelift-assembler-x64 --lib &&
+             cargo check -p cranelift-codegen --no-default-features --features all-arch &&
+@@ -680,7 +681,7 @@ jobs:
+         # A no_std target without 64-bit atomics
+         - target: riscv32imac-unknown-none-elf
+           os: ubuntu-latest
+-          test: cargo check -p wasmtime --no-default-features --features runtime,gc,component-model,async
++          test: cargo check -p wasmtime --no-default-features --features runtime,gc,component-model,async,threads
+         - target: loongarch64-unknown-linux-gnu
+           os: ubuntu-latest
+           test: cargo build
+diff --git a/crates/wasmtime/Cargo.toml b/crates/wasmtime/Cargo.toml
+index d80eed9e5f..7c406de0ab 100644
+--- a/crates/wasmtime/Cargo.toml
++++ b/crates/wasmtime/Cargo.toml
+@@ -312,7 +312,7 @@ gc-null = ["gc", "wasmtime-environ/gc-null"]
+ gc-copying = ["gc", "wasmtime-environ/gc-copying"]
+ 
+ # Enable runtime support for the WebAssembly threads proposal.
+-threads = ["std"]
++threads = []
+ 
+ stack-switching = [
+   "runtime",
+diff --git a/crates/wasmtime/src/runtime/vm.rs b/crates/wasmtime/src/runtime/vm.rs
+index d1e43dd2a8..a492951e19 100644
+--- a/crates/wasmtime/src/runtime/vm.rs
++++ b/crates/wasmtime/src/runtime/vm.rs
+@@ -77,7 +77,7 @@ mod throw;
+ mod traphandlers;
+ mod vmcontext;
+ 
+-#[cfg(feature = "threads")]
++#[cfg(all(feature = "threads", feature = "std"))]
+ mod parking_spot;
+ 
+ // Note that `debug_builtins` here is disabled with a feature or a lack of a
+diff --git a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+index 4a93bb197c..fe867a2c21 100644
+--- a/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
++++ b/crates/wasmtime/src/runtime/vm/memory/shared_memory.rs
+@@ -1,14 +1,19 @@
+ use crate::Engine;
+ use crate::prelude::*;
+-use crate::runtime::vm::memory::{LocalMemory, MmapMemory, validate_atomic_addr};
++use crate::runtime::vm::memory::{DefaultMemoryCreator, LocalMemory, validate_atomic_addr};
++#[cfg(feature = "std")]
+ use crate::runtime::vm::parking_spot::{ParkingSpot, Waiter};
+ use crate::runtime::vm::{self, Memory, VMMemoryDefinition, WaitResult};
+-use std::cell::RefCell;
+-use std::ops::Range;
+-use std::ptr::NonNull;
+-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+-use std::sync::{Arc, RwLock};
+-use std::time::{Duration, Instant};
++use crate::sync::RwLock;
++use alloc::sync::Arc;
++use core::ops::Range;
++use core::ptr::NonNull;
++#[cfg(target_has_atomic = "64")]
++use core::sync::atomic::AtomicU64;
++use core::sync::atomic::{AtomicU32, Ordering};
++use core::time::Duration;
++#[cfg(feature = "std")]
++use std::{cell::RefCell, time::Instant};
+ use wasmtime_environ::Trap;
+ 
+ /// For shared memory (and only for shared memory), this lock-version restricts
+@@ -24,6 +29,7 @@ pub struct SharedMemory(Arc<SharedMemoryInner>);
+ 
+ struct SharedMemoryInner {
+     memory: RwLock<LocalMemory>,
++    #[cfg(feature = "std")]
+     spot: ParkingSpot,
+     ty: wasmtime_environ::Memory,
+     def: LongTermVMMemoryDefinition,
+@@ -40,8 +46,13 @@ impl SharedMemory {
+         // Note that without a limiter being passed to `limit_new` this
+         // `assert_ready` should never panic.
+         let (minimum_bytes, maximum_bytes) = vm::assert_ready(Memory::limit_new(ty, None))?;
+-        let mmap_memory = MmapMemory::new(ty, &memory_tunables, minimum_bytes, maximum_bytes)?;
+-        let boxed: Box<dyn crate::LinearMemory> = try_new::<Box<_>>(mmap_memory)?;
++        let request = crate::MemoryRequest::new(ty, &memory_tunables, minimum_bytes, maximum_bytes);
++        let creator = engine
++            .config()
++            .mem_creator
++            .as_deref()
++            .unwrap_or(&DefaultMemoryCreator);
++        let boxed = creator.new_memory(&request)?;
+         Self::wrap(
+             engine,
+             ty,
+@@ -63,8 +74,12 @@ impl SharedMemory {
+         if !ty.shared {
+             bail!("shared memory must have a `shared` memory type");
+         }
++        if !cfg!(target_has_atomic = "64") {
++            bail!("shared memory requires a target with 64-bit atomics");
++        }
+         Ok(Self(try_new::<Arc<_>>(SharedMemoryInner {
+             ty: *ty,
++            #[cfg(feature = "std")]
+             spot: ParkingSpot::default(),
+             def: LongTermVMMemoryDefinition(memory.vmmemory()),
+             memory: RwLock::new(memory),
+@@ -88,7 +103,7 @@ impl SharedMemory {
+ 
+     /// Same as `LocalMemory::grow`, except with `&self`.
+     pub fn grow(&self, delta_pages: u64) -> Result<Option<(usize, usize)>, Error> {
+-        let mut memory = self.0.memory.write().unwrap();
++        let mut memory = self.0.memory.write();
+         // Without a limiter being passed in this shouldn't have an await point,
+         // so it should be safe to assert that it's ready.
+         let result = vm::assert_ready(memory.grow(delta_pages, None))?;
+@@ -125,8 +140,16 @@ impl SharedMemory {
+     pub fn atomic_notify(&self, addr_index: u64, count: u32) -> Result<u32, Trap> {
+         let ptr = validate_atomic_addr(&self.0.def.0, addr_index, 4, 4)?;
+         log::trace!("memory.atomic.notify(addr={addr_index:#x}, count={count})");
+-        let ptr = unsafe { &*ptr };
+-        Ok(self.0.spot.notify(ptr, count))
++        #[cfg(feature = "std")]
++        {
++            let ptr = unsafe { &*ptr };
++            Ok(self.0.spot.notify(ptr, count))
++        }
++        #[cfg(not(feature = "std"))]
++        {
++            let _ = ptr;
++            Ok(0)
++        }
+     }
+ 
+     /// Implementation of `memory.atomic.wait32` for this shared memory.
+@@ -142,23 +165,32 @@ impl SharedMemory {
+         );
+ 
+         // SAFETY: `addr_index` was validated by `validate_atomic_addr` above.
+-        assert!(std::mem::size_of::<AtomicU32>() == 4);
+-        assert!(std::mem::align_of::<AtomicU32>() <= 4);
++        assert!(core::mem::size_of::<AtomicU32>() == 4);
++        assert!(core::mem::align_of::<AtomicU32>() <= 4);
+         let atomic = unsafe { AtomicU32::from_ptr(addr.cast()) };
+         // Wasm linear memory is always little-endian, but `AtomicU32` uses the
+         // host's native endianness.
+         let expected = expected.to_le();
+ 
+-        // Note that `checked_add` is used such that when `timeout` is too large
+-        // it'll cause there to be no timeout at all if we can't represent the
+-        // deadline. That effectively maps to the requested timeout since if we
+-        // can't represent the deadline we'll be here awhile.
+-        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+-
+-        WAITER.with(|waiter| {
+-            let mut waiter = waiter.borrow_mut();
+-            Ok(self.0.spot.wait32(atomic, expected, deadline, &mut waiter))
+-        })
++        #[cfg(feature = "std")]
++        {
++            // Note that `checked_add` is used such that when `timeout` is too large
++            // it'll cause there to be no timeout at all if we can't represent the
++            // deadline. That effectively maps to the requested timeout since if we
++            // can't represent the deadline we'll be here awhile.
++            let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
++            WAITER.with(|waiter| {
++                let mut waiter = waiter.borrow_mut();
++                Ok(self.0.spot.wait32(atomic, expected, deadline, &mut waiter))
++            })
++        }
++        #[cfg(not(feature = "std"))]
++        {
++            Ok(nonblocking_wait(
++                atomic.load(Ordering::SeqCst) == expected,
++                timeout,
++            ))
++        }
+     }
+ 
+     /// Implementation of `memory.atomic.wait64` for this shared memory.
+@@ -173,36 +205,65 @@ impl SharedMemory {
+             "memory.atomic.wait64(addr={addr_index:#x}, expected={expected}, timeout={timeout:?})"
+         );
+ 
+-        // SAFETY: `addr_index` was validated by `validate_atomic_addr` above.
+-        assert!(std::mem::size_of::<AtomicU64>() == 8);
+-        assert!(std::mem::align_of::<AtomicU64>() <= 8);
+-        let atomic = unsafe { AtomicU64::from_ptr(addr.cast()) };
+-        // Wasm linear memory is always little-endian, but `AtomicU64` uses the
+-        // host's native endianness.
+-        let expected = expected.to_le();
+-
+-        // See `atomic_wait32` for why this is using `checked_add`.
+-        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
++        #[cfg(target_has_atomic = "64")]
++        {
++            // SAFETY: `addr_index` was validated by `validate_atomic_addr` above.
++            assert!(core::mem::size_of::<AtomicU64>() == 8);
++            assert!(core::mem::align_of::<AtomicU64>() <= 8);
++            let atomic = unsafe { AtomicU64::from_ptr(addr.cast()) };
++            // Wasm linear memory is always little-endian, but `AtomicU64` uses the
++            // host's native endianness.
++            let expected = expected.to_le();
+ 
+-        WAITER.with(|waiter| {
+-            let mut waiter = waiter.borrow_mut();
+-            Ok(self.0.spot.wait64(atomic, expected, deadline, &mut waiter))
+-        })
++            #[cfg(feature = "std")]
++            {
++                // See `atomic_wait32` for why this is using `checked_add`.
++                let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
++                WAITER.with(|waiter| {
++                    let mut waiter = waiter.borrow_mut();
++                    Ok(self.0.spot.wait64(atomic, expected, deadline, &mut waiter))
++                })
++            }
++            #[cfg(not(feature = "std"))]
++            {
++                Ok(nonblocking_wait(
++                    atomic.load(Ordering::SeqCst) == expected,
++                    timeout,
++                ))
++            }
++        }
++        #[cfg(not(target_has_atomic = "64"))]
++        {
++            let _ = (addr, expected, timeout);
++            unreachable!("`SharedMemory` cannot be constructed without 64-bit atomics")
++        }
+     }
+ 
+     pub(crate) fn byte_size(&self) -> usize {
+-        self.0.memory.read().unwrap().byte_size()
++        self.0.memory.read().byte_size()
+     }
+ 
+     pub(crate) fn needs_init(&self) -> bool {
+-        self.0.memory.read().unwrap().needs_init()
++        self.0.memory.read().needs_init()
+     }
+ 
+     pub(crate) fn wasm_accessible(&self) -> Range<usize> {
+-        self.0.memory.read().unwrap().wasm_accessible()
++        self.0.memory.read().wasm_accessible()
++    }
++}
++
++#[cfg(not(feature = "std"))]
++fn nonblocking_wait(matches: bool, timeout: Option<Duration>) -> WaitResult {
++    if !matches {
++        WaitResult::Mismatch
++    } else if timeout == Some(Duration::ZERO) {
++        WaitResult::TimedOut
++    } else {
++        panic!("blocking `memory.atomic.wait` requires the `std` feature")
+     }
+ }
+ 
++#[cfg(feature = "std")]
+ thread_local! {
+     /// Structure used in conjunction with `ParkingSpot` to block the current
+     /// thread if necessary. Note that this is lazily initialized.
+diff --git a/docs/stability-platform-support.md b/docs/stability-platform-support.md
+index 6663b0fb74..1de79e1228 100644
+--- a/docs/stability-platform-support.md
++++ b/docs/stability-platform-support.md
+@@ -87,6 +87,7 @@ Cargo features are:
+ * `runtime`
+ * `gc`
+ * `component-model`
++* `threads`
+ * `pulley`
+ * `async`
+ * `debug`
+diff --git a/tests/all/memory_creator.rs b/tests/all/memory_creator.rs
+index 4cc9466e24..6be917def7 100644
+--- a/tests/all/memory_creator.rs
++++ b/tests/all/memory_creator.rs
+@@ -528,6 +528,29 @@ fn growth_within_capacity_that_moves_memory_panics() {
+     let _ = memory.grow(&mut store, 1);
+ }
+ 
++#[test]
++fn shared_memory_uses_custom_creator() -> Result<()> {
++    let creator = CustomMemoryCreator::new(ImageMode::ReturnFalse).with_capacity(4 * WASM_PAGE);
++    let (store, counters) = store(creator, |config| {
++        config.wasm_threads(true);
++        config.shared_memory(true);
++    });
++    assert_eq!(counters.num_memories_created.load(SeqCst), 0);
++
++    let shared = SharedMemory::new(store.engine(), MemoryType::shared(1, 3)?)?;
++    assert_eq!(counters.num_memories_created.load(SeqCst), 1);
++    assert_eq!(counters.num_bytes_accessible.load(SeqCst), WASM_PAGE);
++
++    assert_eq!(shared.grow(2)?, 1);
++    assert_eq!(counters.grow_to_calls.load(SeqCst), 1);
++    assert_eq!(counters.num_bytes_accessible.load(SeqCst), 3 * WASM_PAGE);
++    assert!(shared.grow(1).is_err());
++
++    drop(shared);
++    assert_eq!(counters.num_bytes_accessible.load(SeqCst), 0);
++    Ok(())
++}
++
+ // Mmap providers for unix and windows.
+ mod sys {
+     #[cfg(unix)]

@@ -11,8 +11,8 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/many-nested-vms"
 HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
 
-LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/../linux-stable}"
-LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/../linux-blobs}"
+LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/.deps/linux-7.4}"
+LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/.deps/guest-images}"
 CHV_BIN="${CHV_BIN:-$(command -v cloud-hypervisor-static 2>/dev/null || echo $HOME/bin/cloud-hypervisor-static)}"
 
 MODE=""

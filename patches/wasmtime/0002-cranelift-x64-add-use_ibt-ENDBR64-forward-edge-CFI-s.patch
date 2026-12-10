@@ -1,0 +1,338 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Oskolkov <posk@google.com>
+Date: Wed, 9 Dec 2026 10:31:50 -0800
+Subject: [PATCH] cranelift: x64: add use_ibt (ENDBR64) forward-edge CFI
+ support
+
+
+diff --git a/cranelift/codegen/meta/src/isa/x86.rs b/cranelift/codegen/meta/src/isa/x86.rs
+index 836338027f..1b496504ec 100644
+--- a/cranelift/codegen/meta/src/isa/x86.rs
++++ b/cranelift/codegen/meta/src/isa/x86.rs
+@@ -133,6 +133,13 @@ pub(crate) fn define() -> TargetIsa {
+         false,
+     );
+ 
++    settings.add_bool(
++        "use_ibt",
++        "Use Intel CET Indirect Branch Tracking (`endbr64`) instructions.",
++        "CET-IBT: CPUID.(EAX=07H, ECX=0H):EDX.CET_IBT[bit 20]",
++        false,
++    );
++
+     let sse3 = settings.add_preset("sse3", "SSE3 and earlier.", preset!(has_sse3));
+     let ssse3 = settings.add_preset("ssse3", "SSSE3 and earlier.", preset!(sse3 && has_ssse3));
+     let sse41 = settings.add_preset("sse41", "SSE4.1 and earlier.", preset!(ssse3 && has_sse41));
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index 618906239e..c36c61e096 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -69,7 +69,11 @@ impl X64ABIMachineSpec {
+     }
+ }
+ 
+-impl IsaFlags for x64_settings::Flags {}
++impl IsaFlags for x64_settings::Flags {
++    fn is_forward_edge_cfi_enabled(&self) -> bool {
++        self.use_ibt()
++    }
++}
+ 
+ impl ABIMachineSpec for X64ABIMachineSpec {
+     type I = Inst;
+@@ -550,13 +554,16 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+     fn gen_prologue_frame_setup(
+         _call_conv: isa::CallConv,
+         flags: &settings::Flags,
+-        _isa_flags: &x64_settings::Flags,
++        isa_flags: &x64_settings::Flags,
+         frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
+         let r_rsp = Gpr::RSP;
+         let r_rbp = Gpr::RBP;
+         let w_rbp = Writable::from_reg(r_rbp);
+         let mut insts = SmallVec::new();
++        if isa_flags.use_ibt() {
++            insts.push(Inst::Endbr64);
++        }
+         // `push %rbp`
+         // RSP before the call will be 0 % 16.  So here, it is 8 % 16.
+         insts.push(Inst::External {
+diff --git a/cranelift/codegen/src/isa/x64/inst.isle b/cranelift/codegen/src/isa/x64/inst.isle
+index d4748bc878..dbec2014ac 100644
+--- a/cranelift/codegen/src/isa/x64/inst.isle
++++ b/cranelift/codegen/src/isa/x64/inst.isle
+@@ -324,6 +324,9 @@
+        ;; A pseudoinstruction that serves as a sequence point.
+        (SequencePoint)
+ 
++       ;; Intel CET Indirect Branch Tracking landing pad (`endbr64`).
++       (Endbr64)
++
+        ;; An instruction assembled outside of cranelift-codegen.
+        (External (inst AssemblerInst))))
+ 
+diff --git a/cranelift/codegen/src/isa/x64/inst/emit.rs b/cranelift/codegen/src/isa/x64/inst/emit.rs
+index 053cedad85..b8c3d4fae9 100644
+--- a/cranelift/codegen/src/isa/x64/inst/emit.rs
++++ b/cranelift/codegen/src/isa/x64/inst/emit.rs
+@@ -645,6 +645,9 @@ pub(crate) fn emit(
+             asm::inst::jmpq_m::new(tmp1.to_reg()).emit(sink, info, state);
+ 
+             sink.bind_label(resume, state.ctrl_plane_mut());
++            if info.isa_flags.use_ibt() {
++                Inst::Endbr64.emit(sink, info, state);
++            }
+             if let Some(s) = stack_map {
+                 sink.push_user_stack_map(state, sink.cur_offset(), s);
+             }
+@@ -1865,6 +1868,10 @@ pub(crate) fn emit(
+             // Nothing.
+         }
+ 
++        Inst::Endbr64 => {
++            sink.put_data(&[0xf3, 0x0f, 0x1e, 0xfa]);
++        }
++
+         Inst::External { inst } => {
+             let frame = state.frame_layout();
+             emit_maybe_shrink(
+diff --git a/cranelift/codegen/src/isa/x64/inst/emit_tests.rs b/cranelift/codegen/src/isa/x64/inst/emit_tests.rs
+index 77d53ba384..e4eb9297a2 100644
+--- a/cranelift/codegen/src/isa/x64/inst/emit_tests.rs
++++ b/cranelift/codegen/src/isa/x64/inst/emit_tests.rs
+@@ -341,6 +341,12 @@ fn test_x64_emit() {
+         "%rax = coff_tls_get_addr User(userextname0)",
+     ));
+ 
++    insns.push((
++        Inst::Endbr64,
++        "F30F1EFA",
++        "endbr64",
++    ));
++
+     // ========================================================
+     // Actually run the tests!
+     let ctrl_plane = &mut Default::default();
+diff --git a/cranelift/codegen/src/isa/x64/inst/mod.rs b/cranelift/codegen/src/isa/x64/inst/mod.rs
+index 4019858c46..2e0542d9d6 100644
+--- a/cranelift/codegen/src/isa/x64/inst/mod.rs
++++ b/cranelift/codegen/src/isa/x64/inst/mod.rs
+@@ -110,7 +110,8 @@ impl Inst {
+             | Inst::Unwind { .. }
+             | Inst::DummyUse { .. }
+             | Inst::LabelAddress { .. }
+-            | Inst::SequencePoint => true,
++            | Inst::SequencePoint
++            | Inst::Endbr64 => true,
+ 
+             Inst::Atomic128RmwSeq { .. } | Inst::Atomic128XchgSeq { .. } => emit_info.cmpxchg16b(),
+ 
+@@ -858,6 +859,10 @@ impl PrettyPrint for Inst {
+                 format!("sequence_point")
+             }
+ 
++            Inst::Endbr64 {} => {
++                format!("endbr64")
++            }
++
+             Inst::External { inst } => {
+                 format!("{inst}")
+             }
+@@ -1263,7 +1268,7 @@ fn x64_get_operands(inst: &mut Inst, collector: &mut impl OperandVisitor) {
+             collector.reg_def(dst);
+         }
+ 
+-        Inst::SequencePoint { .. } => {}
++        Inst::SequencePoint { .. } | Inst::Endbr64 { .. } => {}
+ 
+         Inst::External { inst } => {
+             inst.visit(&mut external::RegallocVisitor { collector });
+@@ -1527,6 +1532,17 @@ impl MachInst for Inst {
+         }
+     }
+ 
++    fn gen_block_start(
++        is_indirect_branch_target: bool,
++        is_forward_edge_cfi_enabled: bool,
++    ) -> Option<Self> {
++        if is_indirect_branch_target && is_forward_edge_cfi_enabled {
++            Some(Inst::Endbr64)
++        } else {
++            None
++        }
++    }
++
+     fn function_alignment() -> FunctionAlignment {
+         FunctionAlignment {
+             minimum: 1,
+diff --git a/cranelift/codegen/src/isa/x64/mod.rs b/cranelift/codegen/src/isa/x64/mod.rs
+index 7dc8765a79..e123510302 100644
+--- a/cranelift/codegen/src/isa/x64/mod.rs
++++ b/cranelift/codegen/src/isa/x64/mod.rs
+@@ -126,6 +126,10 @@ impl TargetIsa for X64Backend {
+         IsaFlagsHashKey(self.x64_flags.hash_key())
+     }
+ 
++    fn is_branch_protection_enabled(&self) -> bool {
++        self.x64_flags.use_ibt()
++    }
++
+     fn dynamic_vector_bytes(&self, _dyn_ty: Type) -> u32 {
+         16
+     }
+@@ -284,3 +288,138 @@ fn isa_constructor(
+     let backend = X64Backend::new_with_flags(triple, shared_flags, isa_flags)?;
+     Ok(backend.wrapped())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::Context;
++    use crate::cursor::{Cursor, FuncCursor};
++    use crate::ir::{AbiParam, Function, InstBuilder, JumpTableData, Signature, UserFuncName};
++    use crate::isa::CallConv;
++    use crate::settings::Configurable;
++    use core::str::FromStr;
++
++    #[test]
++    fn use_ibt_emits_endbr64_at_entry_and_br_table_targets() {
++        let mut func = Function::with_name_signature(
++            UserFuncName::testcase("ibt_br_table"),
++            Signature {
++                params: alloc::vec![AbiParam::new(types::I32), AbiParam::new(types::I32)],
++                returns: alloc::vec![AbiParam::new(types::I32)],
++                call_conv: CallConv::SystemV,
++            },
++        );
++
++        let mut pos = FuncCursor::new(&mut func);
++        let entry = pos.func.dfg.make_block();
++        let b0 = pos.func.dfg.make_block();
++        let b1 = pos.func.dfg.make_block();
++        let b_default = pos.func.dfg.make_block();
++        let b_shared = pos.func.dfg.make_block();
++        pos.func.dfg.append_block_param(b_shared, types::I32);
++
++        pos.insert_block(entry);
++        let idx = pos.func.dfg.append_block_param(entry, types::I32);
++        let cond = pos.func.dfg.append_block_param(entry, types::I32);
++        let b_direct = pos.func.dfg.make_block();
++        pos.ins().brif(cond, b_direct, &[], b0, &[]);
++
++        // Direct predecessor to `b_shared` + `br_table` in `b0` creates critical edges to `b_shared`.
++        pos.insert_block(b_direct);
++        let c10 = pos.ins().iconst(types::I32, 10);
++        pos.ins().jump(b_shared, &[c10.into()]);
++
++        pos.insert_block(b0);
++        let jt_default = pos.func.dfg.block_call(b_default, &[]);
++        let jt_case0 = pos.func.dfg.block_call(b1, &[]);
++        let jt_case1 = pos.func.dfg.block_call(b_shared, &[cond.into()]);
++        let jt = pos.func.create_jump_table(JumpTableData::new(
++            jt_default,
++            &[jt_case0, jt_case1],
++        ));
++        pos.ins().br_table(idx, jt);
++
++        pos.insert_block(b1);
++        let v1 = pos.ins().iconst(types::I32, 1);
++        pos.ins().return_(&[v1]);
++
++        pos.insert_block(b_default);
++        let v2 = pos.ins().iconst(types::I32, 2);
++        pos.ins().return_(&[v2]);
++
++        pos.insert_block(b_shared);
++        let arg = pos.func.dfg.block_params(b_shared)[0];
++        let v3 = pos.ins().iadd_imm_s(arg, 3);
++        pos.ins().return_(&[v3]);
++
++        let compile_with_ibt = |use_ibt: bool| {
++            let mut flag_builder = shared_settings::builder();
++            flag_builder.enable("unwind_info").unwrap();
++            let shared_flags = shared_settings::Flags::new(flag_builder);
++
++            let mut isa_builder = isa_builder(Triple::from_str("x86_64-unknown-none").unwrap());
++            if use_ibt {
++                isa_builder.enable("use_ibt").unwrap();
++            }
++            let isa = isa_builder.finish(shared_flags).unwrap();
++            assert_eq!(isa.is_branch_protection_enabled(), use_ibt);
++
++            let mut ctx = Context::for_function(func.clone());
++            let mut ctrl_plane = ControlPlane::default();
++            let code = ctx.compile(&*isa, &mut ctrl_plane).unwrap();
++            let bytes = code.code_buffer().to_vec();
++            let unwind = code
++                .buffer
++                .unwind_info
++                .iter()
++                .map(|(off, inst)| (*off, inst.clone()))
++                .collect::<Vec<_>>();
++            (bytes, unwind)
++        };
++
++        let (code_no_ibt, unwind_no_ibt) = compile_with_ibt(false);
++        assert_ne!(&code_no_ibt[0..4], &[0xf3, 0x0f, 0x1e, 0xfa]);
++        assert_eq!(code_no_ibt[0], 0x55); // push %rbp
++
++        let (code_ibt, unwind_ibt) = compile_with_ibt(true);
++        assert_eq!(&code_ibt[0..4], &[0xf3, 0x0f, 0x1e, 0xfa]); // endbr64
++        assert_eq!(code_ibt[4], 0x55); // push %rbp
++
++        // Verify PushFrameRegs unwind offset shifted by +4 bytes due to endbr64.
++        let push_off_no_ibt = unwind_no_ibt
++            .iter()
++            .find_map(|(off, inst)| matches!(inst, crate::isa::unwind::UnwindInst::PushFrameRegs { .. }).then_some(*off))
++            .unwrap();
++        let push_off_ibt = unwind_ibt
++            .iter()
++            .find_map(|(off, inst)| matches!(inst, crate::isa::unwind::UnwindInst::PushFrameRegs { .. }).then_some(*off))
++            .unwrap();
++        assert_eq!(push_off_ibt, push_off_no_ibt + 4);
++
++        // Locate the jump table in `code_ibt`: `lea disp(%rip), %r` followed by `movslq`, `addq`, `jmpq`,
++        // then 3 32-bit entries (2 cases + 1 default). Verify every target begins with `endbr64`.
++        let lea_pos = (0..code_ibt.len() - 7)
++            .find(|&i| {
++                matches!(code_ibt[i], 0x48 | 0x4c)
++                    && code_ibt[i + 1] == 0x8d
++                    && (code_ibt[i + 2] & 0xc7) == 0x05
++                    && {
++                        let disp = u32::from_le_bytes(code_ibt[i + 3..i + 7].try_into().unwrap());
++                        (8..=11).contains(&disp)
++                    }
++            })
++            .expect("missing JmpTableSeq lea in compiled code");
++        let disp = u32::from_le_bytes(code_ibt[lea_pos + 3..lea_pos + 7].try_into().unwrap()) as usize;
++        let jt_start = lea_pos + 7 + disp;
++        for entry_idx in 0..3 {
++            let entry_off = jt_start + entry_idx * 4;
++            let rel32 = i32::from_le_bytes(code_ibt[entry_off..entry_off + 4].try_into().unwrap());
++            let target = (jt_start as isize + rel32 as isize) as usize;
++            assert_eq!(
++                &code_ibt[target..target + 4],
++                &[0xf3, 0x0f, 0x1e, 0xfa],
++                "br_table entry {entry_idx} target +{target:#x} missing endbr64"
++            );
++        }
++    }
++}
+diff --git a/crates/wasmtime/src/engine.rs b/crates/wasmtime/src/engine.rs
+index b6fad7b614..f1980713d2 100644
+--- a/crates/wasmtime/src/engine.rs
++++ b/crates/wasmtime/src/engine.rs
+@@ -644,6 +644,11 @@ information about this check\
+             "has_avx512vnni" => "avx512vnni",
+             "has_lzcnt" => "lzcnt",
+ 
++            // x64 features which don't need detection
++            // `ENDBR64` is a NOP on AMD and pre-CET Intel CPUs, so it is safe
++            // to enable regardless of whether the host supports it or not.
++            "use_ibt" => return Ok(()),
++
+             // pulley features
+             "big_endian" if cfg!(target_endian = "big") => return Ok(()),
+             "big_endian" if cfg!(target_endian = "little") => {

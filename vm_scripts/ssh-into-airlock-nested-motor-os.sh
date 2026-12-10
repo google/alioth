@@ -12,7 +12,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/airlock-linux-motor-os"
 L1_KEY="${LINUX_SSH_KEY:-$REPO_ROOT/target/airlock/id_ed25519}"
-MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/../motor-dev/motor-os}"
+MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/.deps/motor-os}"
 MOTO_DIR="${MOTO_DIR:-$MOTO_ROOT/vm_images/release}"
 MOTO_KEY="${MOTO_SSH_KEY:-$MOTO_DIR/test.key}"
 

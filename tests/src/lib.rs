@@ -16,8 +16,8 @@
 //!
 //! External VM guest artifacts live outside the `alioth-vmm` git repository and are
 //! referenced relative to the workspace root (`..`):
-//! - `../linux-blobs/`: `bzImage`, `initramfs.cpio.gz`, and `alpine.raw`.
-//! - `../motor-dev/motor-os/`: Motor OS checkout inside a `$MOTORH` (`../motor-dev`)
+//! - `.deps/guest-images/`: `bzImage`, `initramfs.cpio.gz`, and `alpine.raw`.
+//! - `.deps/motor-os/`: Motor OS checkout materialized via `cargo xtask deps sync --profile motor`
 //!   workspace, whose release build populates `vm_images/release/{kloader,initrd,motor-os.qcow2}`.
 //!   See <https://github.com/moturus/motor-os/blob/main/docs/build.md> for how this
 //!   directory layout and its VM artifacts are built.
@@ -130,7 +130,7 @@ pub fn repo_root() -> PathBuf {
 pub fn linux_blobs_dir() -> PathBuf {
     let raw = std::env::var_os("LINUX_BLOBS_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("../linux-blobs"));
+        .unwrap_or_else(|| repo_root().join(".deps/guest-images"));
     fs::canonicalize(&raw).unwrap_or_else(|e| {
         panic!(
             "Linux blobs directory '{}' not found (override with LINUX_BLOBS_DIR): {e}",
@@ -139,9 +139,9 @@ pub fn linux_blobs_dir() -> PathBuf {
     })
 }
 
-/// Resolves the Motor OS release artifacts directory (`../motor-dev/motor-os/vm_images/release`).
+/// Resolves the Motor OS release artifacts directory (`.deps/motor-os/vm_images/release`).
 ///
-/// Motor OS builds inside a `$MOTORH` workspace directory (`../motor-dev`) alongside this
+/// Motor OS is materialized into `.deps/motor-os` via `cargo xtask deps sync --profile motor`
 /// repository; see <https://github.com/moturus/motor-os/blob/main/docs/build.md>.
 pub fn motor_os_release_dir() -> PathBuf {
     let raw = if let Some(dir) = std::env::var_os("MOTO_DIR") {
@@ -149,7 +149,7 @@ pub fn motor_os_release_dir() -> PathBuf {
     } else {
         let moto_root = std::env::var_os("MOTO_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(|| repo_root().join("../motor-dev/motor-os"));
+            .unwrap_or_else(|| repo_root().join(".deps/motor-os"));
         moto_root.join("vm_images/release")
     };
     fs::canonicalize(&raw).unwrap_or_else(|e| {
@@ -445,8 +445,8 @@ pub struct LinuxAirlockArtifacts {
     pub ssh_key: PathBuf,
 }
 
-/// Builds the out-of-tree L1 Linux kernel (`target/linux-kbuild` from `../linux-stable`,
-/// leaving `../linux-stable` untouched) plus out-of-tree `airlock.ko` (`vmm-core-kmod/`).
+/// Builds the out-of-tree L1 Linux kernel (`target/linux-kbuild` from `.deps/linux-7.4`,
+/// leaving `.deps/linux-7.4` untouched) plus out-of-tree `airlock.ko` (`vmm-core-kmod/`).
 pub fn build_linux_airlock() -> LinuxAirlockArtifacts {
     let _ = ensure_vmm_artifacts();
     let root = repo_root();
@@ -3611,7 +3611,7 @@ pub fn boot_passthrough_blk_alpine_with_l0(l0: L0Engine, l1_label: &str, tmp: &T
     );
 }
 
-/// Boots L1 Linux (`bzImage` from `../linux-stable`) with L0 `virtio-iommu` active (either
+/// Boots L1 Linux (`bzImage` from `.deps/linux-7.4`) with L0 `virtio-iommu` active (either
 /// `wasm-vmm` or `cloud-hypervisor-static`), loads and unloads out-of-tree `airlock.ko`, and
 /// verifies `/dev/airlock` both with `kvm` unloaded AND concurrently with `kvm.ko + kvm-amd.ko`.
 pub fn boot_airlock_linux_test_guest_with_l0(
@@ -3624,7 +3624,7 @@ pub fn boot_airlock_linux_test_guest_with_l0(
     let guest = ensure_test_guest_artifacts();
     let blobs = linux_blobs_dir();
     let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
-        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+        .expect("failed to read .deps/guest-images/initramfs.cpio.gz");
     let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
     let irqbypass_ko = fs::read(&airlock.irqbypass_ko).expect("failed to read irqbypass.ko");
     let kvm_ko = fs::read(&airlock.kvm_ko).expect("failed to read kvm.ko");
@@ -3903,7 +3903,7 @@ pub fn boot_airlock_and_kvm_concurrent_with_l0(l0: L0Engine, tmp: &TempTestDir) 
     let blobs = linux_blobs_dir();
 
     let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
-        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+        .expect("failed to read .deps/guest-images/initramfs.cpio.gz");
     let airlock_bzimage = fs::read(&airlock.bzimage).expect("failed to read airlock bzImage");
     let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
     let irqbypass_ko = fs::read(&airlock.irqbypass_ko).expect("failed to read irqbypass.ko");
@@ -4308,7 +4308,7 @@ pub fn run_airlock_linux_hardening_test(engine: L0Engine) {
     let vmm_dir = ensure_vmm_artifacts();
     let blobs = linux_blobs_dir();
     let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
-        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+        .expect("failed to read .deps/guest-images/initramfs.cpio.gz");
     let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
     let hardening_test =
         fs::read(&airlock.hardening_test).expect("failed to read airlock-hardening-test");
@@ -4571,7 +4571,7 @@ pub fn run_conformance_guest_airlock(engine: L0Engine) {
     let conf_bin = ensure_conformance_guest_binary();
     let blobs = linux_blobs_dir();
     let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
-        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+        .expect("failed to read .deps/guest-images/initramfs.cpio.gz");
     let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
     let conf_bytes = fs::read(conf_bin).expect("failed to read conformance-guest");
     let io_host_cwasm =
@@ -7591,7 +7591,7 @@ pub fn boot_airlock_linux_two_concurrent_test_guests_with_l0(l0: L0Engine, tmp: 
     let blobs = linux_blobs_dir();
 
     let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
-        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
+        .expect("failed to read .deps/guest-images/initramfs.cpio.gz");
     let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
     let io_host_bin =
         fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");
@@ -7748,8 +7748,8 @@ pub fn boot_airlock_linux_two_concurrent_initrd_with_l0(l0: L0Engine, tmp: &Temp
     let blobs = linux_blobs_dir();
 
     let base_initramfs = fs::read(blobs.join("initramfs.cpio.gz"))
-        .expect("failed to read ../linux-blobs/initramfs.cpio.gz");
-    let l2_bzimage = fs::read(blobs.join("bzImage")).expect("failed to read ../linux-blobs/bzImage");
+        .expect("failed to read .deps/guest-images/initramfs.cpio.gz");
+    let l2_bzimage = fs::read(blobs.join("bzImage")).expect("failed to read .deps/guest-images/bzImage");
     let airlock_ko = fs::read(&airlock.airlock_ko).expect("failed to read airlock.ko");
     let io_host_bin =
         fs::read(vmm_dir.join("vmm-io-host-cwasm")).expect("failed to read vmm-io-host-cwasm");

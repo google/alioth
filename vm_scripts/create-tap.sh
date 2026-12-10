@@ -1,7 +1,7 @@
 #!/bin/sh
 # Sets up the `puff-tap` host interface (192.168.8.1/24) used by `run-linux.sh`.
 # For Motor OS's `moto-tap` interface (192.168.4.1/24), run:
-#   ../../motor-dev/motor-os/vm_images/release/create-tap.sh
+#   ../.deps/motor-os/vm_images/release/create-tap.sh
 # (see https://github.com/moturus/motor-os/blob/main/docs/build.md).
 
 sudo ip tuntap add mode tap puff-tap

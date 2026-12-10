@@ -1,24 +1,9 @@
-From 3014a3a47f0edb0aec7566e1ca9e78141aced5cd Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Peter Oskolkov <posk@google.com>
 Date: Mon, 7 Dec 2026 12:56:56 -0800
 Subject: [PATCH] x86/virt: add multi-hypervisor arbiter for HSAVE, ASID/VPID,
  and lazy CPU handoff
 
----
- arch/x86/entry/entry_64.S          |   2 +-
- arch/x86/include/asm/fpu/api.h     |  20 ++
- arch/x86/include/asm/kvm-x86-ops.h |   1 +
- arch/x86/include/asm/kvm_host.h    |   1 +
- arch/x86/include/asm/virt.h        |  73 ++++++
- arch/x86/kernel/cpu/common.c       |   2 +-
- arch/x86/kernel/fpu/core.c         |  78 ++++++-
- arch/x86/kvm/svm/svm.c             |  55 +++--
- arch/x86/kvm/vmx/main.c            |   1 +
- arch/x86/kvm/vmx/vmx.c             |  25 +-
- arch/x86/kvm/vmx/x86_ops.h         |   1 +
- arch/x86/kvm/x86.c                 |  19 ++
- arch/x86/virt/hw.c                 | 357 +++++++++++++++++++++++++++--
- 13 files changed, 566 insertions(+), 69 deletions(-)
 
 diff --git a/arch/x86/entry/entry_64.S b/arch/x86/entry/entry_64.S
 index 253f0a585927..3b1128a3af2e 100644

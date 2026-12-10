@@ -5,11 +5,11 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 RUNTIME_DIR="$REPO_ROOT/target/vm-runtime"
 
-# Motor OS builds inside a `$MOTORH` workspace directory (`../motor-dev`), placing the
-# main checkout at `../motor-dev/motor-os` and packaged VM artifacts (`kloader`, `initrd`,
-# `motor-os.qcow2`, `vm-options.sh`) under `../motor-dev/motor-os/vm_images/release`.
+# Motor OS builds inside a `$MOTORH` workspace directory (`.deps`), placing the
+# main checkout at `.deps/motor-os` and packaged VM artifacts (`kloader`, `initrd`,
+# `motor-os.qcow2`, `vm-options.sh`) under `.deps/motor-os/vm_images/release`.
 # See https://github.com/moturus/motor-os/blob/main/docs/build.md for the setup & build flow.
-MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/../motor-dev/motor-os}"
+MOTO_ROOT="${MOTO_ROOT:-$REPO_ROOT/.deps/motor-os}"
 MOTO_DIR="${MOTO_DIR:-$MOTO_ROOT/vm_images/release}"
 if [ ! -d "$MOTO_DIR" ]; then
     echo "run-motor-os: Motor OS image directory '$MOTO_DIR' not found (override with MOTO_DIR; see https://github.com/moturus/motor-os/blob/main/docs/build.md)" >&2
@@ -50,7 +50,7 @@ Usage: $0 [--cwasm | --wasm] [-c path/to/vm.toml] [--cpus N] [--memory SIZE] [--
   --extra-disk FILE Attach an additional disk from \$MOTO_DIR (.img/.raw or .qcow2)
 
 Environment variables:
-  MOTO_ROOT               Motor OS repository root (default: ../motor-dev/motor-os)
+  MOTO_ROOT               Motor OS repository root (default: .deps/motor-os)
   MOTO_DIR                Motor OS release directory (default: $MOTO_DIR)
   MOTO_IMAGE              Root disk filename in MOTO_DIR (default: motor-os.qcow2; converted to .raw in $RUNTIME_DIR)
   MOTO_SMP                vCPU count (default: 4)
