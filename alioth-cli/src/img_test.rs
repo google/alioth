@@ -13,9 +13,11 @@
 // limitations under the License.
 
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use alioth::blk::Error as BlkError;
 use alioth::blk::qcow2::{QCOW2_MAGIC, Qcow2Hdr, Qcow2IncompatibleFeatures};
 use alioth::utils::endian::Bu64;
 use assert_matches::assert_matches;
@@ -35,6 +37,7 @@ fn qcow2_hdr(cluster_bits: u32) -> Qcow2Hdr {
     hdr.magic = QCOW2_MAGIC;
     hdr.version = 3.into();
     hdr.cluster_bits = cluster_bits.into();
+    hdr.header_length = (size_of::<Qcow2Hdr>() as u32).into();
     hdr
 }
 
@@ -55,8 +58,11 @@ fn test_convert_qcow2_invalid_cluster_bits(#[case] cluster_bits: u32) {
     fs::write(&input, hdr.as_bytes()).unwrap();
 
     assert_matches!(
-        img::convert_qcow2_to_raw(&input, &output),
-        Err(Error::InvalidClusterBits { bits, .. }) if bits == cluster_bits
+        img::convert_qcow2_to_raw(&input, &output, false),
+        Err(Error::Blk {
+            source: BlkError::InvalidClusterBits { bits, .. },
+            ..
+        }) if bits == cluster_bits
     );
 }
 
@@ -89,7 +95,7 @@ fn test_convert_qcow2_to_raw(#[case] cluster_bits: u32) {
     f.write_all_at(l2_entry.as_bytes(), l2_offset + 8).unwrap();
     f.write_all_at(&data, data_offset).unwrap();
 
-    img::convert_qcow2_to_raw(&input, &output).unwrap();
+    img::convert_qcow2_to_raw(&input, &output, false).unwrap();
 
     let raw = fs::read(&output).unwrap();
     let (cluster0, cluster1) = raw.split_at(cluster_size as usize);
@@ -108,30 +114,48 @@ fn test_convert_qcow2_header_validation() {
     hdr.magic = *b"BAD!";
     fs::write(&input, hdr.as_bytes()).unwrap();
     assert_matches!(
-        img::convert_qcow2_to_raw(&input, &output),
-        Err(Error::MissingMagic { magic, found, .. })
-            if magic == QCOW2_MAGIC && found == *b"BAD!"
+        img::convert_qcow2_to_raw(&input, &output, false),
+        Err(Error::Blk {
+            source: BlkError::InvalidMagic { magic, found, .. },
+            ..
+        }) if magic == QCOW2_MAGIC && found == *b"BAD!"
     );
 
-    // Version 3 with incompatible features set
+    // Version 3 with unsupported incompatible feature set
     let mut hdr = qcow2_hdr(9);
-    hdr.incompatible_features = Qcow2IncompatibleFeatures::DIRTY.bits().into();
+    hdr.incompatible_features = Qcow2IncompatibleFeatures::CORRUPT.bits().into();
     fs::write(&input, hdr.as_bytes()).unwrap();
     assert_matches!(
-        img::convert_qcow2_to_raw(&input, &output),
-        Err(Error::Features { features, .. })
-            if features == Qcow2IncompatibleFeatures::DIRTY
+        img::convert_qcow2_to_raw(&input, &output, false),
+        Err(Error::Blk {
+            source: BlkError::UnsupportedFeatures { features, .. },
+            ..
+        }) if features == Qcow2IncompatibleFeatures::CORRUPT
+    );
+
+    // Huge l1_size rejected before allocation (no OOM).
+    let mut hdr = qcow2_hdr(9);
+    hdr.size = 512.into();
+    hdr.l1_size = u32::MAX.into();
+    hdr.l1_table_offset = 512.into();
+    fs::write(&input, hdr.as_bytes()).unwrap();
+    assert_matches!(
+        img::convert_qcow2_to_raw(&input, &output, false),
+        Err(Error::Blk {
+            source: BlkError::CorruptImage { .. },
+            ..
+        })
     );
 
     // Version 2 ignores v3 incompatible_features field
     let mut hdr = qcow2_hdr(9);
     hdr.version = 2.into();
-    hdr.incompatible_features = Qcow2IncompatibleFeatures::DIRTY.bits().into();
+    hdr.incompatible_features = Qcow2IncompatibleFeatures::CORRUPT.bits().into();
     hdr.size = 512.into();
-    hdr.l1_size = 0.into();
+    hdr.l1_size = 1.into();
     hdr.l1_table_offset = 512.into();
     fs::write(&input, hdr.as_bytes()).unwrap();
-    img::convert_qcow2_to_raw(&input, &output).unwrap();
+    img::convert_qcow2_to_raw(&input, &output, false).unwrap();
     assert_eq!(fs::read(&output).unwrap(), vec![0u8; 512]);
 }
 
@@ -207,6 +231,7 @@ fn test_convert_qcow2_compressed_and_sparse_clusters() {
         cmd: Command::Convert(ConvertArgs {
             source_format: "qcow2".into(),
             target_format: "raw".into(),
+            backing_files: false,
             input: input.into_boxed_path(),
             output: output.clone().into_boxed_path(),
         }),
@@ -265,8 +290,8 @@ fn test_convert_qcow2_corrupt_compressed_cluster() {
     f.write_all_at(&[0xffu8; 64], 3 * cluster_size).unwrap();
 
     assert_matches!(
-        img::convert_qcow2_to_raw(&input, &output),
-        Err(Error::DecompressionFailed { .. })
+        img::convert_qcow2_to_raw(&input, &output, false),
+        Err(Error::System { error, .. }) if error.kind() == ErrorKind::InvalidData
     );
 }
 
@@ -284,6 +309,7 @@ fn test_exec_unsupported_conversion(
         cmd: Command::Convert(ConvertArgs {
             source_format: src.into(),
             target_format: dst.into(),
+            backing_files: false,
             input: Path::new("in.img").into(),
             output: Path::new("out.img").into(),
         }),
@@ -302,6 +328,7 @@ fn test_exec_unknown_format(#[case] src: &str, #[case] dst: &str) {
         cmd: Command::Convert(ConvertArgs {
             source_format: src.into(),
             target_format: dst.into(),
+            backing_files: false,
             input: Path::new("in.img").into(),
             output: Path::new("out.img").into(),
         }),
