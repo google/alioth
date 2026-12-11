@@ -211,7 +211,7 @@ fi
 if [ "$PT_MODE" = "all" ]; then
     banner "[Step 2/4] Staging diskless initramfs-only L1 Linux + passthrough L2 Motor OS disk"
     L2_RAW="$RUNTIME_DIR/motor-os.raw"
-    qemu-img convert -f qcow2 -O raw "$MOTO_DIR/motor-os.qcow2" "$L2_RAW"
+    "$IMAGER" resize -i "$MOTO_DIR/motor-os.qcow2" -o "$L2_RAW" --size 256M
     if [ "$PT_TAP" = "puff-tap" ]; then
         stage_puff_tap_motor_net "$L2_RAW"
     fi
@@ -337,7 +337,7 @@ fi
 banner "[Step 2/4] Staging scratch L1 Alpine Linux & L2 Motor OS disks"
 L2_RAW="$RUNTIME_DIR/stage/l2-motor-os.raw"
 L1_RAW="$RUNTIME_DIR/l1-alpine.raw"
-qemu-img convert -f qcow2 -O raw "$MOTO_DIR/motor-os.qcow2" "$L2_RAW"
+"$IMAGER" resize -i "$MOTO_DIR/motor-os.qcow2" -o "$L2_RAW" --size 256M
 
 if [ "$PT_MODE" = "net" ]; then
     L0_TAP="$PT_TAP"

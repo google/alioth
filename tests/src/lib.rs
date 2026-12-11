@@ -663,7 +663,18 @@ fn build_nested_motor_os_artifacts() -> NestedMotorOsArtifacts {
     fs::create_dir_all(&stage_dir).expect("failed to create target/motor/nested-moto-stage");
 
     let l2_raw = stage_dir.join("l2-motor-os.raw");
-    convert_qcow2_to_raw(&qcow2, &l2_raw);
+    run_imager(
+        &imager,
+        &[
+            "resize",
+            "-i",
+            qcow2.to_str().unwrap(),
+            "-o",
+            l2_raw.to_str().unwrap(),
+            "--size",
+            "256M",
+        ],
+    );
 
     let l2_net_toml = stage_dir.join("l2-sys-net.toml");
     fs::write(
@@ -713,7 +724,7 @@ fn build_nested_motor_os_artifacts() -> NestedMotorOsArtifacts {
         "tty:/system/services/sys-tty\n\
          strobe:/system/services/strobe\n\
          svc:328:/system/services/dns-resolver\n\
-         svc:17404:/system/services/russhd /system/cfg/sshd.toml\n",
+         svc:17404:/system/services/russhd /user/cfg/sshd.toml\n",
     )
     .expect("failed to write l1-sys-init.cfg");
     run_imager(
@@ -1084,7 +1095,7 @@ fn build_nested_alpine_artifacts() -> NestedAlpineArtifacts {
         "tty:/system/services/sys-tty\n\
          strobe:/system/services/strobe\n\
          svc:328:/system/services/dns-resolver\n\
-         svc:17404:/system/services/russhd /system/cfg/sshd.toml\n",
+         svc:17404:/system/services/russhd /user/cfg/sshd.toml\n",
     )
     .expect("failed to write l1-sys-init.cfg");
     run_imager(
@@ -2356,6 +2367,36 @@ pub fn boot_chv_until_autonomous_exit(
     String::from_utf8_lossy(&serial).into_owned()
 }
 
+fn wait_for_motor_rush_from(
+    state: &(Mutex<SerialCapture>, Condvar),
+    start_offset: usize,
+    timeout: Duration,
+) -> Option<usize> {
+    const NEEDLES: &[&[u8]] = &[b"Starting /user/bin/rush", b"Starting /system/bin/rush"];
+    let deadline = Instant::now() + timeout;
+    let (lock, cvar) = state;
+    let mut cap = lock.lock().unwrap();
+    loop {
+        if cap.buf.len() > start_offset {
+            let slice = &cap.buf[start_offset..];
+            for needle in NEEDLES {
+                if let Some(rel) = slice.windows(needle.len()).position(|w| w == *needle) {
+                    return Some(start_offset + rel + needle.len());
+                }
+            }
+        }
+        if cap.eof {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let (next_cap, _) = cvar.wait_timeout(cap, deadline - now).unwrap();
+        cap = next_cap;
+    }
+}
+
 fn wait_for_serial_from(
     state: &(Mutex<SerialCapture>, Condvar),
     start_offset: usize,
@@ -2467,16 +2508,11 @@ pub fn boot_nested_full_motor_os_with_l0(
     });
     let state = Arc::clone(&sess.state);
 
-    let Some(mut cursor) = wait_for_serial_from(
-        &state,
-        0,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(25),
-    ) else {
+    let Some(mut cursor) = wait_for_motor_rush_from(&state, 0, Duration::from_secs(25)) else {
         sess.fail(
             "nested_motor_os",
             mode.as_str(),
-            "L1 Motor OS did not boot to /system/bin/rush within 25s",
+            "L1 Motor OS did not boot to rush within 25s",
         );
     };
 
@@ -2498,16 +2534,11 @@ pub fn boot_nested_full_motor_os_with_l0(
         .expect("failed to write L2 launch command to L1 stdin");
     sess.stdin.flush().expect("failed to flush L1 stdin");
 
-    let Some(next_pos) = wait_for_serial_from(
-        &state,
-        cursor,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(45),
-    ) else {
+    let Some(next_pos) = wait_for_motor_rush_from(&state, cursor, Duration::from_secs(45)) else {
         sess.fail(
             "nested_motor_os",
             mode.as_str(),
-            "L2 nested full Motor OS did not boot to /system/bin/rush within 45s",
+            "L2 nested full Motor OS did not boot to rush within 45s",
         );
     };
     cursor = next_pos;
@@ -2663,16 +2694,11 @@ pub fn boot_nested_linux_initrd_with_l0(l0: L0Engine, mode: VmmMode, tmp: &TempT
     });
     let state = Arc::clone(&sess.state);
 
-    let Some(mut cursor) = wait_for_serial_from(
-        &state,
-        0,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(25),
-    ) else {
+    let Some(mut cursor) = wait_for_motor_rush_from(&state, 0, Duration::from_secs(25)) else {
         sess.fail(
             "nested_linux_initrd",
             mode.as_str(),
-            "L1 Motor OS did not boot to /system/bin/rush within 25s",
+            "L1 Motor OS did not boot to rush within 25s",
         );
     };
 
@@ -2854,16 +2880,11 @@ pub fn boot_nested_full_alpine_with_l0(
     });
     let state = Arc::clone(&sess.state);
 
-    let Some(mut cursor) = wait_for_serial_from(
-        &state,
-        0,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(25),
-    ) else {
+    let Some(mut cursor) = wait_for_motor_rush_from(&state, 0, Duration::from_secs(25)) else {
         sess.fail(
             "nested_alpine",
             mode.as_str(),
-            "L1 Motor OS did not boot to /system/bin/rush within 25s",
+            "L1 Motor OS did not boot to rush within 25s",
         );
     };
 
@@ -3205,16 +3226,11 @@ pub fn boot_passthrough_net_alpine_with_l0(l0: L0Engine, mode: VmmMode, tmp: &Te
     });
     let state = Arc::clone(&sess.state);
 
-    let Some(mut cursor) = wait_for_serial_from(
-        &state,
-        0,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(25),
-    ) else {
+    let Some(mut cursor) = wait_for_motor_rush_from(&state, 0, Duration::from_secs(25)) else {
         sess.fail(
             "passthrough_net_alpine",
             mode.as_str(),
-            "L1 Motor OS did not boot to /system/bin/rush within 25s",
+            "L1 Motor OS did not boot to rush within 25s",
         );
     };
 
@@ -5042,7 +5058,18 @@ fn build_airlock_motor_os_artifacts() -> AirlockMotorOsArtifacts {
     fs::create_dir_all(&stage_dir).expect("failed to create target/airlock/airlock-motor-os-stage");
 
     let l2_raw = stage_dir.join("l2-motor-os.raw");
-    convert_qcow2_to_raw(&qcow2, &l2_raw);
+    run_imager(
+        &imager,
+        &[
+            "resize",
+            "-i",
+            qcow2.to_str().unwrap(),
+            "-o",
+            l2_raw.to_str().unwrap(),
+            "--size",
+            "256M",
+        ],
+    );
 
     let l2_net_toml = stage_dir.join("l2-sys-net.toml");
     fs::write(
@@ -5346,16 +5373,11 @@ pub fn boot_airlock_linux_motor_os_with_l0(
         .expect("failed to write L2 Motor OS launch command to L1 stdin");
     sess.stdin.flush().expect("failed to flush L1 stdin");
 
-    let Some(next_pos) = wait_for_serial_from(
-        &state,
-        cursor,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(45),
-    ) else {
+    let Some(next_pos) = wait_for_motor_rush_from(&state, cursor, Duration::from_secs(45)) else {
         sess.fail(
             "airlock_linux_motor_os",
             mode.as_str(),
-            "L2 nested full Motor OS on airlock.ko did not boot to /system/bin/rush within 45s",
+            "L2 nested full Motor OS on airlock.ko did not boot to rush within 45s",
         );
     };
     cursor = next_pos;
@@ -7083,7 +7105,18 @@ fn build_airlock_passthrough_all_motor_os_artifacts() -> AirlockPassthroughAllMo
 
     let motor_template_raw = airlock.dir.join("motor-os-pt-all-template.raw");
     let _ = fs::remove_file(&motor_template_raw);
-    convert_qcow2_to_raw(&qcow2, &motor_template_raw);
+    run_imager(
+        &imager,
+        &[
+            "resize",
+            "-i",
+            qcow2.to_str().unwrap(),
+            "-o",
+            motor_template_raw.to_str().unwrap(),
+            "--size",
+            "256M",
+        ],
+    );
 
     let motor_puff_tap_template_raw = airlock.dir.join("motor-os-pt-all-puff-tap-template.raw");
     let _ = fs::remove_file(&motor_puff_tap_template_raw);
@@ -7263,16 +7296,11 @@ pub fn boot_airlock_linux_passthrough_all_motor_os_with_l0(
     });
     let state = Arc::clone(&sess.state);
 
-    let Some(mut cursor) = wait_for_serial_from(
-        &state,
-        0,
-        b"Starting /system/bin/rush",
-        Duration::from_secs(60),
-    ) else {
+    let Some(mut cursor) = wait_for_motor_rush_from(&state, 0, Duration::from_secs(60)) else {
         sess.fail(
             "airlock_linux_passthrough_all_motor_os",
             mode.as_str(),
-            "L2 Motor OS booting from passed-through 00:02.0 + 00:03.0 on airlock.ko did not reach 'Starting /system/bin/rush' within 60s",
+            "L2 Motor OS booting from passed-through 00:02.0 + 00:03.0 on airlock.ko did not reach rush within 60s",
         );
     };
 

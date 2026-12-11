@@ -171,7 +171,7 @@ fn run_full_motor_os(mode: VmmMode) {
         mode,
         &tmp,
         &cfg,
-        "Starting /system/bin/rush",
+        "/bin/rush",
         Duration::from_secs(20),
     );
 }

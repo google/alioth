@@ -27,8 +27,9 @@ concurrently on the same host.
 | `docs/`               | Public git | Repo layout & design docs (see also `README.md` and      |
 |                       |            | `architecture.md`).                                      |
 | `.deps/`              | Gitignored | Materialized patched upstream trees (`wasmtime`,         |
-|                       |            | `linux-7.4`, `motor-os`, `guest-images`, overlay deps).  |
-| `.cargo/config.toml`  | Gitignored | Generated `[alias]` + `[patch]` -> `.deps/wasmtime`.     |
+|                       |            | `linux-7.4`, `motor-os`, `motor-wasmtime`, blobs, etc.). |
+| `.cargo/config.toml`  | Public git | Defines `[alias] xtask` (`[patch]` paths live in         |
+|                       |            | `Cargo.toml`s so `--manifest-path` works from any cwd).  |
 | `internal/`           | Gitignored | Optional independent nested git repository for private   |
 |                       | (nested)   | overlays (`deps.toml`, patches, docs); auto-merged by    |
 |                       |            | `cargo xtask`. See `internal/AGENTS.md` if present.      |

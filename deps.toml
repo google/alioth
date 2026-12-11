@@ -25,3 +25,11 @@ rev = "a855bb99599dd8f10401efbb4e2a72a5d95c904b"
 patches = "patches/motor-os"
 mirror_env = "MOTOR_OS_MIRROR"
 shallow = true
+
+[dep.motor-wasmtime]
+profiles = ["motor"]
+repo = "https://github.com/moturus/wasmtime.git"
+rev = "a7d3ac2395d1200c21ee4160e5ecbdc38b34443a"
+patches = "patches/motor-wasmtime"
+mirror_env = "MOTOR_WASMTIME_MIRROR"
+shallow = true

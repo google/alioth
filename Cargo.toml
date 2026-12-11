@@ -51,3 +51,7 @@ codegen-units = 1
 opt-level = 3
 strip = true
 
+[patch."https://github.com/posk-io/wasmtime.git"]
+wasmtime = { path = ".deps/wasmtime/crates/wasmtime" }
+wasmtime-wasi = { path = ".deps/wasmtime/crates/wasi" }
+

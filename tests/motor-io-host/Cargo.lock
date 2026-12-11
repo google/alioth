@@ -883,7 +883,7 @@ dependencies = [
  "log",
  "lru",
  "moto-rt 0.17.9",
- "moto-sys 0.4.0",
+ "moto-sys 0.4.1",
  "tokio",
 ]
 
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "moto-sys"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "moto-rt 0.17.9",
 ]
@@ -910,7 +910,7 @@ dependencies = [
  "log",
  "moto-rt 0.17.9",
  "moto-sdk",
- "moto-sys 0.4.0",
+ "moto-sys 0.4.1",
  "vmm-core",
  "vmm-io",
  "wasmtime",

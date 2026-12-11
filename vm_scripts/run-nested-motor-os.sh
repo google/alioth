@@ -118,7 +118,7 @@ mkdir -p "$RUNTIME_DIR"
 
 L2_RAW="$RUNTIME_DIR/l2-motor-os.raw"
 L1_RAW="$RUNTIME_DIR/l1-motor-os.raw"
-qemu-img convert -f qcow2 -O raw "$MOTO_DIR/motor-os.qcow2" "$L2_RAW"
+"$IMAGER" resize -i "$MOTO_DIR/motor-os.qcow2" -o "$L2_RAW" --size 256M
 
 cat > "$RUNTIME_DIR/l2-sys-net.toml" <<EOF
 auto_icmp_echo_reply = true
@@ -144,7 +144,7 @@ cat > "$RUNTIME_DIR/l1-sys-init.cfg" <<EOF
 tty:/system/services/sys-tty
 strobe:/system/services/strobe
 svc:328:/system/services/dns-resolver
-svc:17404:/system/services/russhd /system/cfg/sshd.toml
+svc:17404:/system/services/russhd /user/cfg/sshd.toml
 EOF
 "$IMAGER" put "$L1_RAW" "$RUNTIME_DIR/l1-sys-init.cfg" /system/cfg/sys-init.cfg
 "$IMAGER" mkdir --mode rwxrwxr-x "$L1_RAW" /user/vm
@@ -172,7 +172,7 @@ else
 fi
 
 cat > "$RUNTIME_DIR/run-l2.sh" <<EOF
-#!/system/bin/rush
+#!/user/bin/rush
 $L1_LAUNCH_CMD
 EOF
 chmod +x "$RUNTIME_DIR/run-l2.sh"

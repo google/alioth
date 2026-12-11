@@ -757,7 +757,3 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
-
-[[patch.unused]]
-name = "wasmtime-wasi"
-version = "52.0.0-dev"

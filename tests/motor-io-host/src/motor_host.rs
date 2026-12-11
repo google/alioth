@@ -894,4 +894,16 @@ impl VmmHostIo for MotorIoHost {
         let _ = io::stdout().flush();
         Ok(())
     }
+
+    fn io_register_vhost_user(
+        &self,
+        _dev: Handle,
+        _device_id: u16,
+        _socket_path: &Path,
+    ) -> io::Result<u64> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "vhost-user is not supported on Motor OS",
+        ))
+    }
 }

@@ -188,7 +188,7 @@ else
 fi
 
 cat > "$RUNTIME_DIR/run-l2.sh" <<EOF
-#!/system/bin/rush
+#!/user/bin/rush
 $L1_LAUNCH_CMD
 EOF
 chmod +x "$RUNTIME_DIR/run-l2.sh"
