@@ -71,7 +71,7 @@ impl PvClockState {
                 self.wall_clock_msr.store(val, Ordering::Release);
                 let gpa = val & !0x3;
                 if (gpa & 0xfff) <= (4096 - 12) {
-                    if let Some(hpa) = stage2.gpa_to_hpa(gpa, true) {
+                    if let Some(hpa) = stage2.ensure_gpa_hpa(gpa, true) {
                         let (base_nsec, _, _, _, _) = crate::arch::time::pvclock_snapshot();
                         let wc = unsafe {
                             &mut *((hpa + PAGING_DIRECT_MAP_OFFSET) as *mut RawWallClock)
@@ -95,7 +95,7 @@ impl PvClockState {
                     let gpa = val & !1;
                     // KVM pvclock ABI ignores system_time structs crossing a 4K page boundary.
                     if (gpa & 0xfff) <= (4096 - 32) {
-                        if let Some(hpa) = stage2.gpa_to_hpa(gpa, true) {
+                        if let Some(hpa) = stage2.ensure_gpa_hpa(gpa, true) {
                             let (_, system_time, tsc_ts, tsc_mul, tsc_shift) =
                                 crate::arch::time::pvclock_snapshot();
                             let ti = unsafe {

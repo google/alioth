@@ -2717,6 +2717,11 @@ impl VmxVcpu {
             EXIT_REASON_EPT_VIOLATION | EXIT_REASON_EPT_MISCONFIG => {
                 let is_write = (qual & (1 << 1)) != 0;
                 let gpa = self.guest_phys_addr;
+                if exit_reason == EXIT_REASON_EPT_VIOLATION
+                    && stage2.handle_page_fault(gpa, is_write)?
+                {
+                    return Ok(FastExit::EmulateHandled);
+                }
                 let gva = ((qual & (1 << 7)) != 0).then_some(self.guest_linear_addr);
                 self.sync_to_comm(comm);
                 comm.exit = VmExitAbi::from_exit(VmExit::MmioFault {

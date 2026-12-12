@@ -29,11 +29,12 @@ use crate::uspace::SysObject;
 use crate::util::SpinLock;
 
 use super::arch::{ArchSharedTables, ArchVcpu};
+use super::blob_cache::CachedPayload;
 use super::doorbell::DoorbellTable;
 use super::lapic::{IpiAction, VcpuLapic};
 use super::pci_host::PciHostManager;
 use super::pvclock::PvClockState;
-use super::stage2::Stage2Mmu;
+use super::stage2::{LazySharedRam, Stage2Mmu};
 use super::ShmKernelMapping;
 
 pub const MAX_VM_VCPUS: usize = 64;
@@ -74,9 +75,9 @@ impl Drop for MotorHvCore {
 }
 
 impl MotorHvCore {
-    pub fn new(shared_ram_pages: Vec<PinnedUserPage>, shm_ptr: u64) -> HvResult<Self> {
+    pub fn new(shared_ram: LazySharedRam, shm_ptr: u64) -> HvResult<Self> {
         let arch_tables = ArchSharedTables::new()?;
-        let stage2 = Stage2Mmu::new(shared_ram_pages, shm_ptr, arch_tables.stage2_format())?;
+        let stage2 = Stage2Mmu::new(shared_ram, shm_ptr, arch_tables.stage2_format())?;
         let vcpu_ptrs: Box<[AtomicUsize; MAX_VM_VCPUS]> = (0..MAX_VM_VCPUS)
             .map(|_| AtomicUsize::new(0))
             .collect::<Vec<_>>()
@@ -606,10 +607,16 @@ impl VmmHostCore for MotorHvCore {
     }
 }
 
+pub enum PayloadSource {
+    Empty,
+    Pinned(Vec<PinnedUserPage>),
+    Cached(Arc<CachedPayload>),
+}
+
 pub struct MotorCoreBridge {
     pub shm_ptr: u64,
     _shm_mapping: Arc<ShmKernelMapping>,
-    payload_pages: Vec<PinnedUserPage>,
+    payload: SpinLock<PayloadSource>,
     payload_len: u64,
     ctrl_rx: SpinLock<VecDeque<IoToCoreEntry>>,
     hv: Arc<MotorHvCore>,
@@ -618,7 +625,7 @@ pub struct MotorCoreBridge {
 impl MotorCoreBridge {
     pub(crate) fn new(
         shm_mapping: Arc<ShmKernelMapping>,
-        payload_pages: Vec<PinnedUserPage>,
+        payload: PayloadSource,
         payload_len: u64,
         hv: Arc<MotorHvCore>,
     ) -> Self {
@@ -626,11 +633,16 @@ impl MotorCoreBridge {
         Self {
             shm_ptr,
             _shm_mapping: shm_mapping,
-            payload_pages,
+            payload: SpinLock::new(payload),
             payload_len,
             ctrl_rx: SpinLock::new(VecDeque::new()),
             hv,
         }
+    }
+
+    /// Drops pinned/cached boot payload references once `vmm_init` has loaded guest RAM.
+    pub fn release_payload(&self) {
+        *self.payload.lock(line!()) = PayloadSource::Empty;
     }
 
     pub fn push_ctrl_rx(&self, entry: IoToCoreEntry) {
@@ -677,23 +689,36 @@ impl VmmCoreBridge for MotorCoreBridge {
         }
 
         dst = &mut dst[..avail];
-        let mut total_read = 0usize;
-        while !dst.is_empty() {
-            let page_idx = (cur >> 12) as usize;
-            let page_off = (cur & (PAGE_SIZE_SMALL - 1)) as usize;
-            let chunk = ((PAGE_SIZE_SMALL as usize) - page_off).min(dst.len());
-            let Some(page) = self.payload_pages.get(page_idx) else {
-                return Err(HvError::InvalidParam);
-            };
-            let src = (page.kernel_addr() as usize + page_off) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), chunk);
+        let payload = self.payload.lock(line!());
+        match &*payload {
+            PayloadSource::Cached(cached) => {
+                let n = cached.read_at(cur as usize, dst);
+                if n != avail {
+                    return Err(HvError::InvalidParam);
+                }
+                Ok(n)
             }
-            cur += chunk as u64;
-            total_read += chunk;
-            dst = &mut dst[chunk..];
+            PayloadSource::Pinned(pages) => {
+                let mut total_read = 0usize;
+                while !dst.is_empty() {
+                    let page_idx = (cur >> 12) as usize;
+                    let page_off = (cur & (PAGE_SIZE_SMALL - 1)) as usize;
+                    let chunk = ((PAGE_SIZE_SMALL as usize) - page_off).min(dst.len());
+                    let Some(page) = pages.get(page_idx) else {
+                        return Err(HvError::InvalidParam);
+                    };
+                    let src = (page.kernel_addr() as usize + page_off) as *const u8;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), chunk);
+                    }
+                    cur += chunk as u64;
+                    total_read += chunk;
+                    dst = &mut dst[chunk..];
+                }
+                Ok(total_read)
+            }
+            PayloadSource::Empty => Err(HvError::InvalidParam),
         }
-        Ok(total_read)
     }
 
     fn configure_device_queues(&self, dev: u32, queues: &[ShmVirtioQueueConfig]) -> HvResult<()> {

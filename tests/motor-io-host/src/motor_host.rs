@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
+use std::time::UNIX_EPOCH;
 
 use moto_sys::sys_mem::{PAGE_SIZE_MID, PAGE_SIZE_SMALL};
 use moto_sys::{SysCpu, SysHandle, SysMem, SysObj};
@@ -60,11 +61,9 @@ impl SysMemArena {
             .max(PAGE_SIZE_SMALL as usize)
             .next_multiple_of(PAGE_SIZE_SMALL as usize);
         let pages = (aligned / PAGE_SIZE_SMALL as usize) as u64;
+        // Motor OS `SysMem::alloc` always maps fresh kernel-zeroed pages.
         let addr = SysMem::alloc(PAGE_SIZE_SMALL, pages)
             .map_err(|e| io::Error::other(format!("SysMem::alloc({pages} pages) failed: {e}")))?;
-        unsafe {
-            core::ptr::write_bytes(addr as *mut u8, 0, aligned);
-        }
         Ok(Self {
             addr,
             byte_len: aligned,
@@ -72,11 +71,11 @@ impl SysMemArena {
     }
 
     fn alloc_guest_ram(min_bytes: usize, prefer_contiguous: bool) -> io::Result<Self> {
+        let aligned = min_bytes
+            .max(PAGE_SIZE_MID as usize)
+            .next_multiple_of(PAGE_SIZE_MID as usize);
+        let pages = (aligned / PAGE_SIZE_SMALL as usize) as u64;
         if prefer_contiguous {
-            let aligned = min_bytes
-                .max(PAGE_SIZE_MID as usize)
-                .next_multiple_of(PAGE_SIZE_MID as usize);
-            let pages = (aligned / PAGE_SIZE_SMALL as usize) as u64;
             if let Ok(addr) = SysMem::map(
                 SysHandle::SELF,
                 SysMem::F_READABLE | SysMem::F_WRITABLE | SysMem::F_CONTIGUOUS,
@@ -91,17 +90,55 @@ impl SysMemArena {
                 });
             }
         }
-        Self::alloc_zeroed(min_bytes)
+        // Reserve Guest RAM lazily as a 2 MiB-aligned huge-eligible virtual arena so
+        // Motor OS Ring-0 VMM faults and pins only touched 2 MiB chunks on demand.
+        if let Ok(addr) = SysMem::map(
+            SysHandle::SELF,
+            SysMem::F_READABLE | SysMem::F_WRITABLE | SysMem::F_LAZY,
+            u64::MAX,
+            u64::MAX,
+            PAGE_SIZE_SMALL,
+            pages,
+        ) {
+            return Ok(Self {
+                addr,
+                byte_len: aligned,
+            });
+        }
+        Self::alloc_zeroed(aligned)
     }
 
-    fn from_slice(src: &[u8]) -> io::Result<Self> {
-        let arena = Self::alloc_zeroed(src.len().max(1))?;
-        if !src.is_empty() {
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), arena.addr as *mut u8, src.len());
+    fn from_files(paths: &[&Path]) -> io::Result<(Self, Vec<u64>)> {
+        let mut files = Vec::with_capacity(paths.len());
+        let mut sizes = Vec::with_capacity(paths.len());
+        let mut total = 0usize;
+        for path in paths {
+            let file = File::open(path).map_err(|e| {
+                io::Error::new(e.kind(), format!("failed to open '{}': {e}", path.display()))
+            })?;
+            let len = file.metadata()?.len();
+            let len_usize = usize::try_from(len)
+                .map_err(|_| io::Error::other(format!("file '{}' too large", path.display())))?;
+            total = total
+                .checked_add(len_usize)
+                .ok_or_else(|| io::Error::other("combined payload size overflow"))?;
+            files.push((*path, file, len_usize));
+            sizes.push(len);
+        }
+        let arena = Self::alloc_zeroed(total.max(1))?;
+        let mut off = 0usize;
+        for (path, mut file, len_usize) in files {
+            if len_usize > 0 {
+                let dst = unsafe {
+                    core::slice::from_raw_parts_mut((arena.addr as *mut u8).add(off), len_usize)
+                };
+                file.read_exact(dst).map_err(|e| {
+                    io::Error::new(e.kind(), format!("failed to read '{}': {e}", path.display()))
+                })?;
+                off += len_usize;
             }
         }
-        Ok(arena)
+        Ok((arena, sizes))
     }
 
     fn addr(&self) -> u64 {
@@ -119,6 +156,220 @@ impl Drop for SysMemArena {
             let _ = SysMem::free(self.addr);
             self.addr = 0;
         }
+    }
+}
+
+/// Client helpers for Motor OS Ring-0 single-flight read-only VMM artifact cache
+/// (`SysObj::create_res1(SysHandle::KERNEL, 0, "vmm_cache:...")`).
+pub(crate) mod vmm_cache {
+    use super::*;
+    #[cfg(not(feature = "compiler"))]
+    use core::ptr::NonNull;
+
+    struct ObjGuard(SysHandle);
+    impl Drop for ObjGuard {
+        fn drop(&mut self) {
+            if self.0 != SysHandle::NONE {
+                let _ = SysObj::put(self.0);
+                self.0 = SysHandle::NONE;
+            }
+        }
+    }
+
+    fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Computes a deterministic 64-bit metadata key over `(path, len, modified_ns)`
+    /// for every path in `paths`, returning `(key, sizes)` from a single stat pass.
+    pub(crate) fn metadata_key(kind_tag: &[u8], paths: &[&Path]) -> io::Result<(u64, Vec<u64>)> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        h = fnv1a_update(h, kind_tag);
+        let mut sizes = Vec::with_capacity(paths.len());
+        for path in paths {
+            let meta = std::fs::metadata(path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to stat '{}': {e}", path.display()),
+                )
+            })?;
+            let len = meta.len();
+            let mtime_ns: u128 = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            h = fnv1a_update(h, path.to_string_lossy().as_bytes());
+            h = fnv1a_update(h, &[0xff]);
+            h = fnv1a_update(h, &len.to_le_bytes());
+            h = fnv1a_update(h, &mtime_ns.to_le_bytes());
+            sizes.push(len);
+        }
+        if h == 0 {
+            h = 1;
+        }
+        Ok((h, sizes))
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    pub(crate) struct MappedRoExec {
+        addr: u64,
+        byte_len: usize,
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    impl MappedRoExec {
+        pub(crate) fn non_null_slice(&self) -> NonNull<[u8]> {
+            let ptr = core::ptr::slice_from_raw_parts_mut(self.addr as usize as *mut u8, self.byte_len);
+            NonNull::new(ptr).unwrap()
+        }
+
+        pub(crate) fn addr(&self) -> usize {
+            self.addr as usize
+        }
+
+        pub(crate) fn byte_len(&self) -> usize {
+            self.byte_len
+        }
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    impl Drop for MappedRoExec {
+        fn drop(&mut self) {
+            if self.addr != 0 {
+                let _ = SysMem::free(self.addr);
+                self.addr = 0;
+            }
+        }
+    }
+
+    /// No-op `CustomCodeMemory` for Ring-0 pre-mapped `RO`/`R+X` `vmm-io.cwasm` slices.
+    #[cfg(not(feature = "compiler"))]
+    pub(crate) struct PreloadedCodeMemory {
+        base: usize,
+        end: usize,
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    impl PreloadedCodeMemory {
+        pub(crate) fn new(mapped: &MappedRoExec) -> Self {
+            let base = mapped.addr();
+            Self {
+                base,
+                end: base.saturating_add(mapped.byte_len()),
+            }
+        }
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    impl wasmtime::CustomCodeMemory for PreloadedCodeMemory {
+        fn required_alignment(&self) -> usize {
+            PAGE_SIZE_SMALL as usize
+        }
+
+        fn publish_executable(&self, ptr: *const u8, len: usize) -> wasmtime::Result<()> {
+            let start = ptr as usize;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| wasmtime::format_err!("code range overflow"))?;
+            wasmtime::ensure!(
+                start >= self.base && end <= self.end,
+                "code range {start:#x}..{end:#x} outside pre-mapped io_cwasm {:#x}..{:#x}",
+                self.base,
+                self.end
+            );
+            Ok(())
+        }
+
+        fn unpublish_executable(&self, _ptr: *const u8, _len: usize) -> wasmtime::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(not(feature = "compiler"))]
+    pub(crate) fn load_or_map_io_cwasm(path: &Path) -> io::Result<MappedRoExec> {
+        let (key, sizes) = metadata_key(b"io_cwasm", &[path])?;
+        let file_len = sizes[0];
+        if file_len == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty vmm-io.cwasm"));
+        }
+        let acq_url = format!("vmm_cache:op=acquire;kind=io_cwasm;key={key:#x}");
+        for _ in 0..16 {
+            let (h, res1) = SysObj::create_res1(SysHandle::KERNEL, 0, &acq_url)
+                .map_err(|code| io::Error::other(format!("vmm_cache acquire io_cwasm failed: {code}")))?;
+            if res1 == 0 {
+                let mut wait = [h];
+                let _ = SysCpu::wait(&mut wait, SysHandle::NONE, SysHandle::NONE, None);
+                let _ = SysObj::put(h);
+                continue;
+            }
+            if res1 == u64::MAX {
+                let _guard = ObjGuard(h);
+                let (arena, read_sizes) = SysMemArena::from_files(&[path])?;
+                let sz = read_sizes[0];
+                let put_url = format!(
+                    "vmm_cache:op=put;kind=io_cwasm;key={key:#x};addr={:#x};size={sz:#x}",
+                    arena.addr()
+                );
+                let (mapped_h, mapped_len) =
+                    SysObj::create_res1(SysHandle::KERNEL, 0, &put_url).map_err(|code| {
+                        io::Error::other(format!("vmm_cache put io_cwasm failed: {code}"))
+                    })?;
+                return Ok(MappedRoExec {
+                    addr: mapped_h.as_u64(),
+                    byte_len: mapped_len as usize,
+                });
+            }
+            return Ok(MappedRoExec {
+                addr: h.as_u64(),
+                byte_len: res1 as usize,
+            });
+        }
+        Err(io::Error::other("vmm_cache acquire io_cwasm retry limit exceeded"))
+    }
+
+    pub(crate) fn ensure_cached(
+        kind: &str,
+        kind_tag: &[u8],
+        paths: &[&Path],
+    ) -> io::Result<(u64, Vec<u64>, u64)> {
+        let (key, sizes) = metadata_key(kind_tag, paths)?;
+        let total: u64 = sizes.iter().copied().sum();
+        if total == 0 {
+            return Ok((0, sizes, 0));
+        }
+        let acq_url = format!("vmm_cache:op=acquire;kind={kind};key={key:#x}");
+        for _ in 0..16 {
+            let (h, res1) = SysObj::create_res1(SysHandle::KERNEL, 0, &acq_url)
+                .map_err(|code| io::Error::other(format!("vmm_cache acquire {kind} failed: {code}")))?;
+            if res1 == 0 {
+                let mut wait = [h];
+                let _ = SysCpu::wait(&mut wait, SysHandle::NONE, SysHandle::NONE, None);
+                let _ = SysObj::put(h);
+                continue;
+            }
+            if res1 == u64::MAX {
+                let _guard = ObjGuard(h);
+                let (arena, read_sizes) = SysMemArena::from_files(paths)?;
+                let read_total: u64 = read_sizes.iter().copied().sum();
+                let put_url = format!(
+                    "vmm_cache:op=put;kind={kind};key={key:#x};addr={:#x};size={read_total:#x}",
+                    arena.addr()
+                );
+                let _ = SysObj::create_res1(SysHandle::KERNEL, 0, &put_url).map_err(|code| {
+                    io::Error::other(format!("vmm_cache put {kind} failed: {code}"))
+                })?;
+                return Ok((key, read_sizes, read_total));
+            }
+            return Ok((key, sizes, res1));
+        }
+        Err(io::Error::other(format!(
+            "vmm_cache acquire {kind} retry limit exceeded"
+        )))
     }
 }
 
@@ -231,8 +482,6 @@ impl StdinPipe {
 
 struct VmMemoryHold {
     _ram: SysMemArena,
-    _payload: SysMemArena,
-    _cwasm: SysMemArena,
 }
 
 pub struct MotorIoHost {
@@ -251,6 +500,7 @@ pub struct MotorIoHost {
     taps: ResourceTable<MotorIpTap>,
     blocks: ResourceTable<MotorBlock>,
     serials: ResourceTable<()>,
+    serial_tx_buf: Mutex<Vec<u8>>,
 }
 
 unsafe impl Send for MotorIoHost {}
@@ -276,10 +526,24 @@ impl MotorIoHost {
             taps: ResourceTable::default(),
             blocks: ResourceTable::default(),
             serials: ResourceTable::default(),
+            serial_tx_buf: Mutex::new(Vec::with_capacity(256)),
         }))
     }
 
+    fn flush_serial_tx(&self) -> io::Result<()> {
+        let mut buf = self.serial_tx_buf.lock().unwrap();
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&buf)?;
+        stdout.flush()?;
+        buf.clear();
+        Ok(())
+    }
+
     pub fn shutdown(&self) {
+        let _ = self.flush_serial_tx();
         self.io_shutdown.store(true, Ordering::Release);
         for tap in self.taps.clear() {
             tap.close();
@@ -430,6 +694,7 @@ impl MotorIoHost {
             };
 
             drop(pending);
+            let _ = self.flush_serial_tx();
             let mut handles = [vm_h];
             let _ = SysCpu::wait(&mut handles, SysHandle::NONE, SysHandle::NONE, None);
             pending = self.pending_events.lock().unwrap();
@@ -605,9 +870,15 @@ impl VmmHostIo for MotorIoHost {
 
     fn serial_write_byte(&self, serial: Handle, byte: u8) -> io::Result<()> {
         let _ = self.serials.get(serial)?;
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(&[byte])?;
-        stdout.flush()
+        let mut buf = self.serial_tx_buf.lock().unwrap();
+        buf.push(byte);
+        if byte == b'\n' || buf.len() >= 256 {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&buf)?;
+            stdout.flush()?;
+            buf.clear();
+        }
+        Ok(())
     }
 
     fn serial_read_input(&self, serial: Handle, dst: &mut [u8]) -> io::Result<Option<usize>> {
@@ -631,7 +902,7 @@ impl VmmHostIo for MotorIoHost {
 
     fn serial_shutdown(&self, serial: Handle) -> io::Result<()> {
         let _ = self.serials.get(serial)?;
-        let _ = io::stdout().flush();
+        let _ = self.flush_serial_tx();
         Ok(())
     }
 
@@ -650,55 +921,59 @@ impl VmmHostIo for MotorIoHost {
             .next_multiple_of(PAGE_SIZE_MID as usize);
         let ram_arena = SysMemArena::alloc_guest_ram(ram_size, !boot_cfg.pci_devs.is_empty())?;
 
-        let mut payload_bytes = Vec::new();
-        let mut kernel_size = 0u64;
-        let mut initramfs_size = 0u64;
-
+        let mut payload_paths: Vec<&Path> = Vec::with_capacity(2);
         if let Some(kpath) = &boot_cfg.kernel_path {
-            let kb = std::fs::read(kpath).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to read kernel '{}': {e}", kpath.display()),
-                )
-            })?;
-            kernel_size = kb.len() as u64;
-            payload_bytes.extend_from_slice(&kb);
+            payload_paths.push(kpath.as_path());
         }
-
         if let Some(ipath) = &boot_cfg.initramfs_path {
-            let ib = std::fs::read(ipath).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("failed to read initramfs '{}': {e}", ipath.display()),
-                )
-            })?;
-            initramfs_size = ib.len() as u64;
-            payload_bytes.extend_from_slice(&ib);
+            payload_paths.push(ipath.as_path());
         }
 
-        let payload_arena = SysMemArena::from_slice(&payload_bytes)?;
-        let payload_size = payload_bytes.len().max(PAGE_SIZE_SMALL as usize) as u64;
+        // Try Ring-0 single-flight artifact cache first for both payloads and `vmm-core.cwasm`
+        // so concurrent VMs share one `sys-io` read, one validation, and zero redundant copies.
+        let mut fallback_payload_arena: Option<SysMemArena> = None;
+        let (payload_key, payload_sizes, payload_total) = if payload_paths.is_empty() {
+            (0u64, Vec::new(), 0u64)
+        } else {
+            match vmm_cache::ensure_cached("payload", b"payload", &payload_paths) {
+                Ok(v) => v,
+                Err(_) => {
+                    let (arena, sizes) = SysMemArena::from_files(&payload_paths)?;
+                    let tot: u64 = sizes.iter().copied().sum();
+                    fallback_payload_arena = Some(arena);
+                    (0u64, sizes, tot)
+                }
+            }
+        };
 
-        let cwasm_bytes = std::fs::read(&self.core_cwasm_path).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to read Ring-0 core cwasm '{}': {e}",
-                    self.core_cwasm_path.display()
-                ),
-            )
-        })?;
-        crate::verify_no_fp::validate_cwasm_no_fp(&cwasm_bytes).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "Ring-0 core cwasm '{}' failed zero-FP/SIMD validation: {e}",
-                    self.core_cwasm_path.display()
-                ),
-            )
-        })?;
-        let cwasm_size = cwasm_bytes.len() as u64;
-        let cwasm_arena = SysMemArena::from_slice(&cwasm_bytes)?;
+        let mut sz_iter = payload_sizes.into_iter();
+        let kernel_size = if boot_cfg.kernel_path.is_some() {
+            sz_iter.next().unwrap_or(0)
+        } else {
+            0
+        };
+        let initramfs_size = if boot_cfg.initramfs_path.is_some() {
+            sz_iter.next().unwrap_or(0)
+        } else {
+            0
+        };
+        let payload_size = if fallback_payload_arena.is_some() {
+            payload_total.max(PAGE_SIZE_SMALL)
+        } else {
+            payload_total
+        };
+
+        let mut fallback_cwasm_arena: Option<SysMemArena> = None;
+        let (cwasm_key, cwasm_size) =
+            match vmm_cache::ensure_cached("core_cwasm", b"core_cwasm", &[self.core_cwasm_path.as_path()]) {
+                Ok((k, _, sz)) => (k, sz),
+                Err(_) => {
+                    let (arena, sizes) =
+                        SysMemArena::from_files(&[self.core_cwasm_path.as_path()])?;
+                    fallback_cwasm_arena = Some(arena);
+                    (0u64, sizes[0])
+                }
+            };
 
         let shm = self.shm;
         let ndevs = virtio_devs.len().min(MAX_VIRTIO_DEVS);
@@ -761,34 +1036,79 @@ impl VmmHostIo for MotorIoHost {
         let shm_addr = self.shm_arena.addr();
         let ram_addr = ram_arena.addr();
         let ram_sz_u64 = ram_size as u64;
-        let payload_addr = payload_arena.addr();
-        let cwasm_addr = cwasm_arena.addr();
+        let payload_addr = fallback_payload_arena.as_ref().map_or(0, SysMemArena::addr);
+        let cwasm_addr = fallback_cwasm_arena.as_ref().map_or(0, SysMemArena::addr);
 
-        let vmm_url = format!(
-            "vmm:shm_addr={shm_addr:#x};ram_addr={ram_addr:#x};ram_size={ram_sz_u64:#x};\
-             payload_addr={payload_addr:#x};payload_size={payload_size:#x};\
-             cwasm_addr={cwasm_addr:#x};cwasm_size={cwasm_size:#x}"
+        let build_url = |p_addr: u64, p_size: u64, p_key: u64, c_addr: u64, c_size: u64, c_key: u64| {
+            let mut url = format!(
+                "vmm:shm_addr={shm_addr:#x};ram_addr={ram_addr:#x};ram_size={ram_sz_u64:#x};\
+                 payload_addr={p_addr:#x};payload_size={p_size:#x};\
+                 cwasm_addr={c_addr:#x};cwasm_size={c_size:#x}"
+            );
+            if p_key != 0 {
+                url.push_str(&format!(";payload_key={p_key:#x}"));
+            }
+            if c_key != 0 {
+                url.push_str(&format!(";cwasm_key={c_key:#x}"));
+            }
+            url
+        };
+
+        let vmm_url = build_url(
+            payload_addr,
+            payload_size,
+            payload_key,
+            cwasm_addr,
+            cwasm_size,
+            cwasm_key,
         );
 
-        let vm_h = SysObj::create(SysHandle::KERNEL, 0, &vmm_url).map_err(|code| {
-            if code == moto_rt::E_NOT_ALLOWED {
-                io::Error::new(
+        let vm_h = match SysObj::create(SysHandle::KERNEL, 0, &vmm_url) {
+            Ok(h) => h,
+            Err(code) if code == moto_rt::E_NOT_FOUND && (payload_addr == 0 || cwasm_addr == 0) => {
+                // Rare LRU eviction race between `vmm_cache` acquire and `create_vm`: fall back
+                // to direct user-buffer arenas cleanly.
+                if fallback_payload_arena.is_none() && !payload_paths.is_empty() {
+                    let (arena, _) = SysMemArena::from_files(&payload_paths)?;
+                    fallback_payload_arena = Some(arena);
+                }
+                if fallback_cwasm_arena.is_none() {
+                    let (arena, _) = SysMemArena::from_files(&[self.core_cwasm_path.as_path()])?;
+                    fallback_cwasm_arena = Some(arena);
+                }
+                let p_addr = fallback_payload_arena.as_ref().map_or(0, SysMemArena::addr);
+                let p_size = if fallback_payload_arena.is_some() {
+                    payload_total.max(PAGE_SIZE_SMALL)
+                } else {
+                    payload_size
+                };
+                let c_addr = fallback_cwasm_arena.as_ref().map_or(0, SysMemArena::addr);
+                let retry_url = build_url(p_addr, p_size, 0, c_addr, cwasm_size, 0);
+                SysObj::create(SysHandle::KERNEL, 0, &retry_url).map_err(|rc| {
+                    io::Error::other(format!("SysObj::create('{retry_url}') failed with code {rc}"))
+                })?
+            }
+            Err(code) if code == moto_rt::E_NOT_ALLOWED => {
+                return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "SysObj::create('vmm:...') denied: CAP_VMM (0x4000) is required (launch with MOTOR_OS_CAPS=0x434c or 0x430d)",
-                )
-            } else {
-                io::Error::other(format!("SysObj::create('{vmm_url}') failed with code {code}"))
+                ));
             }
-        })?;
+            Err(code) => {
+                return Err(io::Error::other(format!(
+                    "SysObj::create('{vmm_url}') failed with code {code}"
+                )));
+            }
+        };
+
+        // Payload and `.cwasm` arenas are no longer needed once Ring-0 `vmm_init` returns.
+        drop(fallback_payload_arena);
+        drop(fallback_cwasm_arena);
 
         self.ram_len
             .store(ram_arena.byte_len() as u64, Ordering::Release);
         self.ram_base.store(ram_addr, Ordering::Release);
-        *self.vm_mem.lock().unwrap() = Some(VmMemoryHold {
-            _ram: ram_arena,
-            _payload: payload_arena,
-            _cwasm: cwasm_arena,
-        });
+        *self.vm_mem.lock().unwrap() = Some(VmMemoryHold { _ram: ram_arena });
         *self.vm_handle.lock().unwrap() = Some(vm_h);
         Ok(())
     }

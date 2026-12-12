@@ -17,41 +17,41 @@ down each wave.
 +-----------------------------------+-----------------------+-----------------------+
 | L1 Baseline (16 vCPU, 4096 MiB)   | Airlock (Linux L1)    | Motor OS VMM (L1)     |
 +-----------------------------------+-----------------------+-----------------------+
-| L1 boot to benchmark ready        | 0.25 s                | 0.32 s                |
-| L1 base L0 RSS / PSS              | 335.7 / 335.7 MiB     | 43.9 / 43.9 MiB       |
-| L1 base internal memory used      | 205.7 MiB             | 30.0 MiB              |
+| L1 boot to benchmark ready        | 0.26 s                | 0.61 s                |
+| L1 base L0 RSS / PSS              | 341.7 / 341.7 MiB     | 44.0 / 43.9 MiB       |
+| L1 base internal memory used      | 203.4 MiB             | 30.3 MiB              |
 +-----------------------------------+-----------------------+-----------------------+
 
 +-----------------------------------+-----------------------+-----------------------+
 | Phase 1: 8x L2 Linux (2c, 256M)   | Airlock (Linux L1)    | Motor OS VMM (L1)     |
 +-----------------------------------+-----------------------+-----------------------+
-| Boot wall / min / med / max (ms)  | 325 / 308 / 317 / 324 | 543 / 491 / 521 / 542 |
-| Boot CPU L0 / L1 (s)              | 3.03 / 2.90           | 4.60 / 4.29           |
-| Idle CPU L0 (%/1core)             | 1.07%                 | 0.93%                 |
-| Idle CPU L1 (%/1core)             | 18.40%                | 0.62%                 |
-| Idle CPU/VM L0 / L1 (%)           | 0.13% / 2.30%         | 0.12% / 0.08%         |
-| Mem steady L0 RSS (MiB)           | 1035.7                | 2672.0                |
-| Mem delta L0 RSS / PSS (MiB)      | 700.0 / 700.0         | 2626.0 / 2626.0       |
-| Mem delta L1 total (MiB)          | 721.7                 | 2371.8                |
-| Mem/VM L0 PSS / L1 (MiB)          | 87.5 / 90.2           | 328.3 / 296.5         |
-| L1 mem after shutdown (MiB)       | 211.8                 | 57.8                  |
-| Shutdown wall / ok (ms)           | 20 (8/8)              | 65 (8/8)              |
+| Boot wall / min / med / max (ms)  | 324 / 311 / 320 / 323 | 393 / 372 / 380 / 392 |
+| Boot CPU L0 / L1 (s)              | 3.00 / 2.91           | 3.30 / 3.00           |
+| Idle CPU L0 (%/1core)             | 1.00%                 | 1.13%                 |
+| Idle CPU L1 (%/1core)             | 7.47%                 | 0.67%                 |
+| Idle CPU/VM L0 / L1 (%)           | 0.12% / 0.93%         | 0.14% / 0.08%         |
+| Mem steady L0 RSS (MiB)           | 1037.7                | 818.0                 |
+| Mem delta L0 RSS / PSS (MiB)      | 696.0 / 696.0         | 772.0 / 772.0         |
+| Mem delta L1 total (MiB)          | 723.6                 | 774.7                 |
+| Mem/VM L0 PSS / L1 (MiB)          | 87.0 / 90.4           | 96.5 / 96.8           |
+| L1 mem after shutdown (MiB)       | 206.4                 | 75.9                  |
+| Shutdown wall / ok (ms)           | 20 (8/8)              | 40 (8/8)              |
 +-----------------------------------+-----------------------+-----------------------+
 
 +-----------------------------------+-----------------------+-----------------------+
 | Phase 2: 8x L2 PVH (2c, 256M)     | Airlock (Linux L1)    | Motor OS VMM (L1)     |
 +-----------------------------------+-----------------------+-----------------------+
-| Boot wall / min / med / max (ms)  | 17 / 13 / 15 / 17     | 190 / 159 / 175 / 190 |
-| Boot CPU L0 / L1 (s)              | 0.15 / 0.14           | 1.66 / 1.23           |
+| Boot wall / min / med / max (ms)  | 18 / 14 / 15 / 17     | 44 / 36 / 40 / 41     |
+| Boot CPU L0 / L1 (s)              | 0.15 / 0.16           | 0.33 / 0.23           |
 | Idle CPU L0 (%/1core)             | 1.27%                 | 1.07%                 |
-| Idle CPU L1 (%/1core)             | 2.73%                 | 0.71%                 |
-| Idle CPU/VM L0 / L1 (%)           | 0.16% / 0.34%         | 0.13% / 0.09%         |
-| Mem steady L0 RSS (MiB)           | 1043.7                | 2678.0                |
-| Mem delta L0 RSS / PSS (MiB)      | 8.0 / 8.0             | 6.0 / 6.0             |
-| Mem delta L1 total (MiB)          | 217.3                 | 2269.5                |
-| Mem/VM L0 PSS / L1 (MiB)          | 1.0 / 27.2            | 0.8 / 283.7           |
-| L1 mem after shutdown (MiB)       | 217.3                 | 64.1                  |
-| Shutdown wall / ok (ms)           | 20 (8/8)              | 40 (8/8)              |
+| Idle CPU L1 (%/1core)             | 14.73%                | 0.67%                 |
+| Idle CPU/VM L0 / L1 (%)           | 0.16% / 1.84%         | 0.13% / 0.08%         |
+| Mem steady L0 RSS (MiB)           | 1045.7                | 830.0                 |
+| Mem delta L0 RSS / PSS (MiB)      | 8.0 / 8.0             | 10.0 / 10.0           |
+| Mem delta L1 total (MiB)          | 215.5                 | 246.4                 |
+| Mem/VM L0 PSS / L1 (MiB)          | 1.0 / 26.9            | 1.2 / 30.8            |
+| L1 mem after shutdown (MiB)       | 202.6                 | 87.0                  |
+| Shutdown wall / ok (ms)           | 20 (8/8)              | 20 (8/8)              |
 +-----------------------------------+-----------------------+-----------------------+
 ```
 
@@ -59,39 +59,45 @@ down each wave.
 
 ## 2. Key Findings
 
-- **L1 footprint:** Motor OS L1 starts with a much smaller base footprint (`30.0 MiB` L1 used /
-  `43.9 MiB` L0 RSS) than Linux + initramfs + `airlock.ko` (`205.7 MiB` L1 used / `335.7 MiB` L0
-  RSS).
-- **Steady-state idle CPU (Motor OS now beats Airlock on both L0 and L1):**
-  - **8x Linux:** Motor OS idles at **`0.93%`** L0 / **`0.62%`** L1 of 1 core (`0.12%` / `0.08%`
-    per VM), beating Airlock's **`1.07%`** L0 / **`18.40%`** L1 (`0.13%` / `2.30%` per VM).
-  - **8x PVH:** Motor OS idles at **`1.07%`** L0 / **`0.71%`** L1 of 1 core (`0.13%` / `0.09%`
-    per VM), beating Airlock's **`1.27%`** L0 / **`2.73%`** L1 (`0.16%` / `0.34%` per VM).
+- **L1 footprint & steady L0 RSS:** Motor OS L1 starts with a `~7x` smaller base footprint
+  (`30.3 MiB` L1 / `44.0 MiB` L0 RSS vs. Airlock's `203.4 MiB` L1 / `341.7 MiB` L0 RSS) and keeps
+  total L0 RSS **`~216–220 MiB` smaller** than Airlock under both 8-VM workloads (`818.0` vs.
+  `1037.7 MiB` for Linux; `830.0` vs. `1045.7 MiB` for PVH).
+- **Steady-state idle CPU:**
+  - **8x Linux:** Motor OS idles at **`1.13%`** L0 / **`0.67%`** L1 of 1 core (`0.14%` / `0.08%`
+    per VM), matching Airlock on L0 (`1.00%`) and beating it by **`11x`** on L1 (`7.47%`).
+  - **8x PVH:** Motor OS idles at **`1.07%`** L0 / **`0.67%`** L1 (`0.13%` / `0.08%` per VM),
+    beating Airlock on both L0 (`1.27%`) and L1 (`14.73%`, **`22x`** lower).
   - Driven by Motor OS scheduler & Ring-0 VMM optimizations: adaptive `Scheduler::halt_poll`
     (`0–200 us`), tickless BSP idle (`1 Hz`) and tickless AP vCPU wakeups, local-CPU timer
-    wakeups (`wake_by_timeout`), `MOTURUS_STDIO_NO_TERMINAL=true` for piped child hosts,
-    `L0->L1` and `L1->L2` KVM `PV_EOI`, once-per-CPU host `VMSAVE`, hoisted `MSR_TSC_AUX`, lazy
-    FPU/`XCR0` (`fxsave64` when `guest_xcr0 == 0x1`), VMCB `clean_bits`, and coalesced
-    `VMLOAD`/`VMSAVE` across fast local exits (`TSC_DEADLINE`, `EOI`, `CPUID`, `VINTR`).
+    wakeups (`wake_by_timeout`), `MOTURUS_STDIO_NO_TERMINAL=true`, `L0->L1` and `L1->L2` KVM
+    `PV_EOI`, once-per-CPU host `VMSAVE`, hoisted `MSR_TSC_AUX`, lazy FPU/`XCR0` (`fxsave64` when
+    `guest_xcr0 == 0x1`), VMCB `clean_bits`, and coalesced `VMLOAD`/`VMSAVE` across fast exits.
 - **Boot latency & boot CPU:**
-  - **8x Linux:** Airlock boots all 8 VMs concurrently in **`325 ms`** wall (`3.03 s` L0 CPU) vs.
-    Motor OS's **`543 ms`** (`4.60 s` L0 CPU).
-  - **8x PVH:** Airlock boots all 8 VMs concurrently in **`17 ms`** wall (`15 ms` median,
-    `0.15 s` L0 CPU) vs. Motor OS's **`190 ms`** (`175 ms` median, `1.66 s` L0 CPU). The gap is
-    driven primarily by `motor-io-host` eagerly zeroing and pinning all `256 MiB` of guest RAM
-    per VM (`2048 MiB` across 8 VMs) before `create_vm`, whereas Linux Airlock demand-pages guest
-    RAM lazily.
+  - **8x Linux:** Motor OS boots all 8 VMs concurrently in **`393 ms`** wall (`380 ms` median,
+    `3.00 s` L1 CPU — within `3%` of Airlock's `2.91 s` L1 CPU / `324 ms` wall), down from
+    `543 ms` (`4.29 s` L1 CPU) prior to boot optimizations.
+  - **8x PVH:** Motor OS boots all 8 VMs concurrently in **`44 ms`** wall (`40 ms` median,
+    `0.23 s` L1 / `0.33 s` L0 CPU), **`4.3x` faster** in wall time and **`5x` lower** in boot CPU
+    than before (`190 ms` wall / `1.66 s` L0 CPU), approaching Airlock (`18 ms` wall / `0.15 s`
+    L0 CPU).
+  - Driven by lazy 2 MiB huge-page demand-faulted guest RAM & Stage-2 NPT/EPT (`LazySharedRam`),
+    `rep stosq` `zero_page`, Ring-0 single-flight read-only artifact caching (`vmm_cache:` for
+    shared `RO`/`R+X`-mapped `vmm-io.cwasm`, `vmm-core.cwasm`, and boot payloads), demand-growing
+    batched `MotorLinearMemory` + cached `Linker` + reused `init`/`rx` Wasm store, immediate boot
+    payload release after `vmm_init`, buffered Ring-3 serial TX, `TOKIO_WORKER_THREADS=1`, and
+    trimmed Motor OS WASI preopen probes.
 - **Memory usage & reclamation:**
-  - Under Airlock, demand-paged L1 memory is **`90.2 MiB/VM`** for Linux and **`27.2 MiB/VM`** for
-    PVH. Under Motor OS, eager guest-RAM pinning consumes **`296.5 MiB/VM`** (Linux) and
-    **`283.7 MiB/VM`** (PVH).
-  - Phase 2 L0 RSS delta is small (`8.0 MiB` Airlock / `6.0 MiB` Motor OS) because L1 reuses
+  - Demand-paged per-VM L1 memory on Motor OS dropped **`3.1x`** on Linux (`296.5 -> 96.8 MiB`,
+    vs. Airlock `90.4 MiB`) and **`9.2x`** on PVH (`283.7 -> 30.8 MiB`, vs. Airlock
+    `26.9 MiB`).
+  - Phase 2 L0 RSS delta is small (`8.0 MiB` Airlock / `10.0 MiB` Motor OS) because L1 reuses
     guest physical pages already faulted in from L0 during Phase 1; `Mem delta L1 total` reflects
     actual per-phase allocation.
-  - Both hypervisors cleanly reclaim memory after shutdown (`211.8 -> 217.3 MiB` on Airlock;
-    `57.8 -> 64.1 MiB` on Motor OS, down from `2402 MiB` peak).
+  - Both hypervisors cleanly reclaim memory after shutdown (`206.4 -> 202.6 MiB` on Airlock;
+    `75.9 -> 87.0 MiB` on Motor OS, retaining only bounded shared boot/module caches).
 - **Shutdown:** All 8 VMs shut down cleanly (`8/8` exit code `0`) in `20 ms` on Airlock and
-  `40–65 ms` on Motor OS across both phases.
+  `20–40 ms` on Motor OS across both phases.
 
 ---
 

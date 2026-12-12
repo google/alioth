@@ -69,14 +69,16 @@ pub fn dump_stats() {
 
 pub fn zero_page(virt_addr: u64, kind: PageType) {
     assert_eq!(0, virt_addr & (kind.page_size() - 1));
+    let qwords = kind.page_size() >> 3;
     unsafe {
-        let mut pos = virt_addr as usize;
-        let end = (virt_addr + kind.page_size()) as usize;
-        while pos < end {
-            let ptr = pos as *mut u64;
-            *ptr = 0;
-            pos += 8;
-        }
+        core::arch::asm!(
+            "cld",
+            "rep stosq",
+            inout("rdi") virt_addr => _,
+            inout("rcx") qwords => _,
+            in("rax") 0u64,
+            options(nostack)
+        );
     }
 }
 

@@ -477,7 +477,10 @@ impl VmemSegment {
         if self.is_sparse() {
             // A page gets its descriptor with its frame: in the fault path,
             // or from the pager for a file-paged segment.
-            debug_assert!(!self.mapping_options.contains(MappingOptions::HUGE_ELIGIBLE));
+            debug_assert!(
+                !self.mapping_options.contains(MappingOptions::FILE_PAGED)
+                    || !self.mapping_options.contains(MappingOptions::HUGE_ELIGIBLE)
+            );
             return Ok(());
         }
         // Nothing is published yet, so a failed construction rolls the whole
@@ -584,7 +587,7 @@ impl VmemSegment {
     // no descriptor or page-table page can be had, or when the page table
     // refuses the mapping options; then the frame is dropped and the
     // segment is left as it was.
-    fn map_frame(
+    pub(super) fn map_frame(
         &mut self,
         start: u64,
         frame: SlabArc<Frame>,
@@ -791,11 +794,43 @@ impl VmemSegment {
             return Err(moto_rt::E_INVALID_ARGUMENT.into());
         }
 
+        let mapping_options = page_options - (MappingOptions::LAZY | MappingOptions::GUARD);
+
+        // Lazy huge-eligible segments fault 2 MiB frames on demand when the whole
+        // 2 MiB window lies within the segment and contains no small pages yet.
+        if dense_options.is_none()
+            && self.mapping_options.contains(MappingOptions::HUGE_ELIGIBLE)
+        {
+            let aligned_2m = pf_addr & !(PAGE_SIZE_MID - 1);
+            let end_2m = aligned_2m.saturating_add(PAGE_SIZE_MID);
+            let no_overlap = self
+                .pages
+                .lower_bound(Bound::Included(&aligned_2m))
+                .get()
+                .is_none_or(|p| p.start >= end_2m);
+            if aligned_2m >= self.segment.start && end_2m <= self.segment.end() && no_overlap {
+                match super::phys::allocate_huge_frame(self.allocation_class()) {
+                    Ok(frame) => {
+                        super::virt::HUGE_PAGES_MAPPED.fetch_add(1, Ordering::Relaxed);
+                        return self.map_frame(aligned_2m, frame, mapping_options);
+                    }
+                    Err(
+                        failure @ AllocationFailure::Pressure {
+                            kind: super::phys_blocks::RefusalKind::Gate,
+                            ..
+                        },
+                    ) => return Err(failure),
+                    Err(_) => {
+                        super::virt::HUGE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
         // The frame first: a refusal then leaves nothing behind. No TLB
         // flush either way: the PTE goes from non-present to present, and
         // x86 CPUs don't cache non-present translations.
         let frame = super::phys::allocate_frame(PageType::SmallPage, self.allocation_class())?;
-        let mapping_options = page_options - (MappingOptions::LAZY | MappingOptions::GUARD);
         if dense_options.is_none() {
             // A sparse page: its descriptor comes with its frame, and goes
             // with it if the mapping fails, so a descriptor with a frame but

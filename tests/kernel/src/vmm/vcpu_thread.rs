@@ -551,7 +551,7 @@ impl VcpuRunner {
                         }
                         return true;
                     };
-                    let Some(hpa) = self.hv.stage2.gpa_to_hpa(gpa, false) else {
+                    let Some(hpa) = self.hv.stage2.ensure_gpa_hpa(gpa, false) else {
                         let new_rsi = update_addr_reg(regs.rsi, cur_rsi, addr_size);
                         let new_rcx = if rep {
                             update_addr_reg(regs.rcx, remaining, addr_size)
@@ -628,13 +628,13 @@ const fn update_addr_reg(old: u64, new_val: u64, addr_size: u8) -> u64 {
 }
 
 fn read_guest_phys_u64(stage2: &Stage2Mmu, gpa: u64) -> Option<u64> {
-    let hpa = stage2.gpa_to_hpa(gpa, false)?;
+    let hpa = stage2.ensure_gpa_hpa(gpa, false)?;
     let va = ((hpa & !0xfff) + PAGING_DIRECT_MAP_OFFSET) as usize as *const u8;
     Some(unsafe { core::ptr::read_unaligned(va.add((hpa & 0xfff) as usize) as *const u64) })
 }
 
 fn read_guest_phys_u32(stage2: &Stage2Mmu, gpa: u64) -> Option<u32> {
-    let hpa = stage2.gpa_to_hpa(gpa, false)?;
+    let hpa = stage2.ensure_gpa_hpa(gpa, false)?;
     let va = ((hpa & !0xfff) + PAGING_DIRECT_MAP_OFFSET) as usize as *const u8;
     Some(unsafe { core::ptr::read_unaligned(va.add((hpa & 0xfff) as usize) as *const u32) })
 }

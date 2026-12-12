@@ -2,7 +2,6 @@
 // `MemoryCreator`, per-CPU TLS, allocation-free custom sync primitives, and worker `Store`s).
 #![allow(clippy::missing_safety_doc)]
 
-use alloc::alloc::{alloc_zeroed, dealloc, Layout};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -20,12 +19,19 @@ use wasmtime::{
 };
 
 use crate::config::MAX_CPUS;
+use crate::mm::phys::{phys_allocate_frameless, phys_deallocate_frameless};
 use crate::mm::user::PinnedUserPage;
-use crate::mm::virt::{vmem_allocate_pages, vmem_free, vmem_set_kernel_wx, VmemKind};
-use crate::mm::{align_up, AllocationClass, MemorySegment, PAGE_SIZE_SMALL, PAGE_SIZE_SMALL_LOG2};
+use crate::mm::virt::{
+    vmem_allocate_pages, vmem_commit_kernel_static_pages_batch, vmem_free,
+    vmem_reserve_kernel_static, vmem_set_kernel_wx, vmem_unmap_phys_pages, VmemKind,
+};
+use crate::mm::{
+    align_up, AllocationClass, MemorySegment, PageType, PAGE_SIZE_SMALL, PAGE_SIZE_SMALL_LOG2,
+};
 
 use super::host_impl::{
     register_bridge_imports, register_core_imports, CoreBridgeWasmCtx, CoreHvWasmCtx,
+    MotorCoreBridge, MotorHvCore,
 };
 
 // ============================================================================
@@ -122,18 +128,54 @@ pub unsafe extern "C" fn wasmtime_sync_rwlock_free(_lock: *mut usize) {}
 // ============================================================================
 
 struct MotorLinearMemory {
-    base_ptr: NonNull<u8>,
-    layout: Layout,
+    seg: MemorySegment,
+    committed_phys: Vec<u64>,
     byte_len: usize,
+    byte_cap: usize,
 }
 
 unsafe impl Send for MotorLinearMemory {}
 unsafe impl Sync for MotorLinearMemory {}
 
+impl MotorLinearMemory {
+    fn commit_to(&mut self, target_pages: usize) -> wasmtime::Result<()> {
+        let cur = self.committed_phys.len();
+        if target_pages <= cur {
+            return Ok(());
+        }
+        let add = target_pages - cur;
+        self.committed_phys
+            .try_reserve(add)
+            .map_err(|_| wasmtime::OutOfMemory::new(add * size_of::<u64>()))?;
+        for _ in 0..add {
+            match phys_allocate_frameless(PageType::SmallPage, AllocationClass::Kernel) {
+                Ok(phys) => self.committed_phys.push(phys),
+                Err(_) => {
+                    for phys in self.committed_phys.drain(cur..) {
+                        phys_deallocate_frameless(phys, PageType::SmallPage);
+                    }
+                    return Err(wasmtime::OutOfMemory::new(PAGE_SIZE_SMALL as usize).into());
+                }
+            }
+        }
+        let virt_start = self.seg.start + ((cur as u64) << PAGE_SIZE_SMALL_LOG2);
+        if vmem_commit_kernel_static_pages_batch(virt_start, &self.committed_phys[cur..], true)
+            .is_err()
+        {
+            for phys in self.committed_phys.drain(cur..) {
+                phys_deallocate_frameless(phys, PageType::SmallPage);
+            }
+            return Err(wasmtime::OutOfMemory::new(add * (PAGE_SIZE_SMALL as usize)).into());
+        }
+        Ok(())
+    }
+}
+
 impl Drop for MotorLinearMemory {
     fn drop(&mut self) {
-        unsafe {
-            dealloc(self.base_ptr.as_ptr(), self.layout);
+        vmem_unmap_phys_pages(self.seg, &self.committed_phys);
+        for &phys in &self.committed_phys {
+            phys_deallocate_frameless(phys, PageType::SmallPage);
         }
     }
 }
@@ -144,21 +186,23 @@ unsafe impl LinearMemory for MotorLinearMemory {
     }
 
     fn byte_capacity(&self) -> usize {
-        self.layout.size()
+        self.byte_cap
     }
 
     fn grow_to(&mut self, new_size: usize) -> wasmtime::Result<()> {
         wasmtime::ensure!(
-            new_size <= self.layout.size(),
+            new_size <= self.byte_cap,
             "MotorLinearMemory growth beyond reserved capacity ({new_size:#x} > {:#x})",
-            self.layout.size(),
+            self.byte_cap,
         );
+        let need_pages = new_size.div_ceil(PAGE_SIZE_SMALL as usize);
+        self.commit_to(need_pages)?;
         self.byte_len = new_size;
         Ok(())
     }
 
     fn as_ptr(&self) -> *mut u8 {
-        self.base_ptr.as_ptr()
+        self.seg.start as usize as *mut u8
     }
 }
 
@@ -183,15 +227,20 @@ unsafe impl MemoryCreator for MotorMemoryCreator {
             .checked_add(page - 1)
             .ok_or_else(|| wasmtime::format_err!("linear memory page alignment overflow"))?
             & !(page - 1);
-        let layout = Layout::from_size_align(aligned_cap, page)
-            .map_err(|_| wasmtime::format_err!("invalid linear memory layout"))?;
-        let base_ptr = NonNull::new(unsafe { alloc_zeroed(layout) })
-            .ok_or_else(|| wasmtime::OutOfMemory::new(layout.size()))?;
-        Ok(Box::new(MotorLinearMemory {
-            base_ptr,
-            layout,
+        let cap_pages = (aligned_cap >> PAGE_SIZE_SMALL_LOG2) as u64;
+        let min_pages = minimum.max(page).div_ceil(page);
+
+        let seg = vmem_reserve_kernel_static(cap_pages)
+            .map_err(|_| wasmtime::OutOfMemory::new(aligned_cap))?;
+
+        let mut mem = MotorLinearMemory {
+            seg,
+            committed_phys: Vec::new(),
             byte_len: minimum,
-        }))
+            byte_cap: aligned_cap,
+        };
+        mem.commit_to(min_pages)?;
+        Ok(Box::new(mem))
     }
 }
 
@@ -277,7 +326,50 @@ impl CwasmCodeBacking {
         let ptr = core::ptr::slice_from_raw_parts_mut(self.seg.start as *mut u8, self.byte_len);
         NonNull::new(ptr).unwrap()
     }
+
+    pub fn matches_pinned_pages(&self, pages: &[PinnedUserPage], byte_len: usize) -> bool {
+        if self.byte_len != byte_len {
+            return false;
+        }
+        let cached = self.as_slice();
+        let mut remaining = byte_len;
+        let mut offset = 0usize;
+        for page in pages {
+            if remaining == 0 {
+                break;
+            }
+            let chunk = remaining.min(PAGE_SIZE_SMALL as usize);
+            let user_slice = unsafe {
+                core::slice::from_raw_parts(page.kernel_addr() as *const u8, chunk)
+            };
+            if cached[offset..offset + chunk] != *user_slice {
+                return false;
+            }
+            offset += chunk;
+            remaining -= chunk;
+        }
+        remaining == 0
+    }
 }
+
+/// Validated, immutable Ring-0 `.cwasm` module cached across VMs to avoid redundant
+/// `KernelStatic` copies, `vmem_set_kernel_wx` TLB shootdowns, and x86-64 disassembly.
+/// Field order is load-bearing: `module` drops BEFORE `code_backing` so `CodeMemory::drop`
+/// unpublishes `.text` while the `KernelStatic` backing is still live.
+pub struct CachedCoreModule {
+    pub base_linker: Linker<MotorWasmState<MotorHvCore, MotorCoreBridge>>,
+    pub module: Module,
+    pub engine: Engine,
+    pub memory_ty: MemoryType,
+    pub cache_key: Option<u64>,
+    pub byte_len: usize,
+    code_backing: CwasmCodeBacking,
+}
+
+const MAX_CACHED_CORE_MODULES: usize = 4;
+static CORE_MODULE_CACHE: crate::util::SpinLock<Vec<Arc<CachedCoreModule>>> =
+    crate::util::SpinLock::new(Vec::new());
+static CORE_MODULE_LOAD_LOCK: crate::util::SpinLock<()> = crate::util::SpinLock::new(());
 
 impl Drop for CwasmCodeBacking {
     fn drop(&mut self) {
@@ -307,14 +399,12 @@ pub struct RxWasmWorker<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
 }
 
 /// Shared Wasmtime engine, module, linear memory, and bridge-RX worker for one VM.
-/// Field order is load-bearing: `_code_backing` drops LAST after `module` unpublishes `.text`.
+/// Field order is load-bearing: `rx_worker` drops BEFORE `_cached` releases the module.
 pub struct MotorWasmRuntime<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> {
     pub rx_worker: crate::util::SpinLock<RxWasmWorker<H, B>>,
     pub shared_memory: SharedMemory,
     pub num_cpus: u32,
-    pub module: Module,
-    pub engine: Engine,
-    _code_backing: CwasmCodeBacking,
+    _cached: Arc<CachedCoreModule>,
 }
 
 fn bind_worker_stack<T>(
@@ -380,11 +470,60 @@ fn detect_x86_host_feature(feature: &str) -> Option<bool> {
 pub type InstantiatedWasmVm<H, B> = (Arc<MotorWasmRuntime<H, B>>, Vec<VcpuWasmWorker<H, B>>);
 
 impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> {
-    pub fn instantiate(
-        code_backing: CwasmCodeBacking,
-        host: Arc<H>,
-        bridge: Arc<B>,
-    ) -> Result<InstantiatedWasmVm<H, B>, String> {
+    /// Looks up a previously validated Ring-0 `.cwasm` module by its metadata `cache_key`.
+    pub fn lookup_cached_by_key(cache_key: u64) -> Option<Arc<CachedCoreModule>> {
+        let cache = CORE_MODULE_CACHE.lock(line!());
+        cache
+            .iter()
+            .find(|e| e.cache_key == Some(cache_key))
+            .cloned()
+    }
+
+    /// Looks up a previously validated Ring-0 `.cwasm` module matching `cwasm_pages`
+    /// byte-for-byte, or copies into private `KernelStatic`, validates zero-FP/SIMD,
+    /// deserializes, and caches it for subsequent VMs.
+    pub fn load_or_cache_module(
+        cwasm_pages: &[PinnedUserPage],
+        cwasm_size: usize,
+        cache_key: Option<u64>,
+    ) -> Result<Arc<CachedCoreModule>, String> {
+        // Fast path: check cached entries outside the cache lock.
+        let candidates: Vec<Arc<CachedCoreModule>> = CORE_MODULE_CACHE.lock(line!()).clone();
+        if let Some(key) = cache_key {
+            if let Some(entry) = candidates
+                .iter()
+                .find(|e| e.cache_key == Some(key) && e.byte_len == cwasm_size)
+            {
+                return Ok(entry.clone());
+            }
+        }
+        for entry in &candidates {
+            if entry.code_backing.matches_pinned_pages(cwasm_pages, cwasm_size) {
+                return Ok(entry.clone());
+            }
+        }
+        drop(candidates);
+
+        // Cold miss: serialize concurrent first-time validation so N concurrent VM boots
+        // only copy, validate, and TLB-shootdown `vmm-core.cwasm` once.
+        let _load_guard = CORE_MODULE_LOAD_LOCK.lock(line!());
+        let candidates: Vec<Arc<CachedCoreModule>> = CORE_MODULE_CACHE.lock(line!()).clone();
+        if let Some(key) = cache_key {
+            if let Some(entry) = candidates
+                .iter()
+                .find(|e| e.cache_key == Some(key) && e.byte_len == cwasm_size)
+            {
+                return Ok(entry.clone());
+            }
+        }
+        for entry in &candidates {
+            if entry.code_backing.matches_pinned_pages(cwasm_pages, cwasm_size) {
+                return Ok(entry.clone());
+            }
+        }
+        drop(candidates);
+
+        let code_backing = CwasmCodeBacking::from_pinned_pages(cwasm_pages, cwasm_size)?;
         super::verify_no_fp::validate_cwasm_no_fp(code_backing.as_slice())?;
 
         let mut config = Config::new();
@@ -396,8 +535,8 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
         config.memory_init_cow(false);
         config.memory_guard_size(0);
         config.memory_reservation(0);
-        // Reserve 8 MiB page-aligned headroom beyond initial linear memory so shared memory fits
-        // cleanly in Motor OS's kernel heap without reserving 2 GiB upfront.
+        // Reserve 8 MiB page-aligned headroom beyond initial linear memory, committed lazily
+        // on `grow_to()` so each VM commits only its active linear memory (~1.1 MiB).
         config.memory_reservation_for_growth(8 << 20);
         config.asan_compatible_code(true);
         config.with_host_memory(Arc::new(MotorMemoryCreator {
@@ -415,7 +554,6 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
         let engine = Engine::new(&config).map_err(|e| format!("Engine::new failed: {e}"))?;
         let module = unsafe { Module::deserialize_raw(&engine, code_backing.non_null_slice()) }
             .map_err(|e| format!("Module::deserialize_raw failed: {e}"))?;
-
         let memory_ty = match module.imports().find_map(|imp| {
             if imp.module() == "env" && imp.name() == "memory" {
                 if let ExternType::Memory(ty) = imp.ty() {
@@ -429,18 +567,83 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
                 .map_err(|e| format!("MemoryType::shared failed: {e}"))?,
         };
 
-        let shared_memory = SharedMemory::new(&engine, memory_ty)
+        let mut base_linker = Linker::<MotorWasmState<MotorHvCore, MotorCoreBridge>>::new(&engine);
+        register_core_imports(&mut base_linker, |st| &mut st.hv)
+            .map_err(|e| format!("register_core_imports failed: {e}"))?;
+        register_bridge_imports(&mut base_linker, |st| &mut st.bridge)
+            .map_err(|e| format!("register_bridge_imports failed: {e}"))?;
+
+        let cached = Arc::new(CachedCoreModule {
+            base_linker,
+            module,
+            engine,
+            memory_ty,
+            cache_key,
+            byte_len: cwasm_size,
+            code_backing,
+        });
+        {
+            let mut cache = CORE_MODULE_CACHE.lock(line!());
+            if let Some(key) = cache_key {
+                cache.retain(|e| e.cache_key != Some(key));
+            }
+            if cache.len() >= MAX_CACHED_CORE_MODULES {
+                cache.remove(0);
+            }
+            cache.push(cached.clone());
+        }
+        Ok(cached)
+    }
+}
+
+impl MotorWasmRuntime<MotorHvCore, MotorCoreBridge> {
+    pub fn instantiate_motor(
+        cached: Arc<CachedCoreModule>,
+        host: Arc<MotorHvCore>,
+        bridge: Arc<MotorCoreBridge>,
+    ) -> Result<InstantiatedWasmVm<MotorHvCore, MotorCoreBridge>, String> {
+        let engine = &cached.engine;
+
+        let shared_memory = SharedMemory::new(engine, cached.memory_ty.clone())
             .map_err(|e| format!("SharedMemory::new failed: {e}"))?;
 
-        let mut init_store = Store::new(
-            &engine,
+        let init_store = Store::new(
+            engine,
             MotorWasmState {
                 hv: CoreHvWasmCtx::new(host.clone(), shared_memory.clone()),
                 bridge: CoreBridgeWasmCtx::new(bridge.clone(), shared_memory.clone()),
             },
         );
 
-        let mut linker = Linker::<MotorWasmState<H, B>>::new(&engine);
+        let mut linker = cached.base_linker.clone();
+        linker
+            .define(&init_store, "env", "memory", shared_memory.clone())
+            .map_err(|e| format!("linker.define memory failed: {e}"))?;
+        Self::finish_instantiate(cached, host, bridge, shared_memory, init_store, &linker)
+    }
+}
+
+impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> {
+    #[allow(dead_code)]
+    pub fn instantiate(
+        cached: Arc<CachedCoreModule>,
+        host: Arc<H>,
+        bridge: Arc<B>,
+    ) -> Result<InstantiatedWasmVm<H, B>, String> {
+        let engine = &cached.engine;
+
+        let shared_memory = SharedMemory::new(engine, cached.memory_ty.clone())
+            .map_err(|e| format!("SharedMemory::new failed: {e}"))?;
+
+        let init_store = Store::new(
+            engine,
+            MotorWasmState {
+                hv: CoreHvWasmCtx::new(host.clone(), shared_memory.clone()),
+                bridge: CoreBridgeWasmCtx::new(bridge.clone(), shared_memory.clone()),
+            },
+        );
+
+        let mut linker = Linker::<MotorWasmState<H, B>>::new(engine);
         linker
             .define(&init_store, "env", "memory", shared_memory.clone())
             .map_err(|e| format!("linker.define memory failed: {e}"))?;
@@ -448,9 +651,22 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
             .map_err(|e| format!("register_core_imports failed: {e}"))?;
         register_bridge_imports(&mut linker, |st| &mut st.bridge)
             .map_err(|e| format!("register_bridge_imports failed: {e}"))?;
+        Self::finish_instantiate(cached, host, bridge, shared_memory, init_store, &linker)
+    }
+
+    fn finish_instantiate(
+        cached: Arc<CachedCoreModule>,
+        host: Arc<H>,
+        bridge: Arc<B>,
+        shared_memory: SharedMemory,
+        mut init_store: Store<MotorWasmState<H, B>>,
+        linker: &Linker<MotorWasmState<H, B>>,
+    ) -> Result<InstantiatedWasmVm<H, B>, String> {
+        let engine = &cached.engine;
+        let module = &cached.module;
 
         let init_instance = linker
-            .instantiate(&mut init_store, &module)
+            .instantiate(&mut init_store, module)
             .map_err(|e| format!("init instantiate failed: {e}"))?;
         let vmm_init = init_instance
             .get_typed_func::<(u32, u32), i32>(&mut init_store, "vmm_init")
@@ -546,14 +762,14 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
         for vcpu_id in 0..num_cpus {
             let stack_top = (stacks_base + ((vcpu_id as usize) + 1) * stack_size) as u32;
             let mut store = Store::new(
-                &engine,
+                engine,
                 MotorWasmState {
                     hv: CoreHvWasmCtx::new(host.clone(), shared_memory.clone()),
                     bridge: CoreBridgeWasmCtx::new(bridge.clone(), shared_memory.clone()),
                 },
             );
             let instance = linker
-                .instantiate(&mut store, &module)
+                .instantiate(&mut store, module)
                 .map_err(|e| format!("vcpu {vcpu_id} instantiate failed: {e}"))?;
             bind_worker_stack(&mut store, &instance, stack_top)?;
             let on_vcpu_exit = instance
@@ -568,35 +784,23 @@ impl<H: VmmHostCore + ?Sized, B: VmmCoreBridge + ?Sized> MotorWasmRuntime<H, B> 
             });
         }
 
+        // Reuse `init_store` + `init_instance` as the bridge-RX worker by rebinding
+        // `__stack_pointer` to the dedicated RX stack slot (saves 1 full Store+Instance).
         let rx_stack_top = (stacks_base + ((num_cpus as usize) + 1) * stack_size) as u32;
-        let mut rx_store = Store::new(
-            &engine,
-            MotorWasmState {
-                hv: CoreHvWasmCtx::new(host, shared_memory.clone()),
-                bridge: CoreBridgeWasmCtx::new(bridge, shared_memory.clone()),
-            },
-        );
-        let rx_instance = linker
-            .instantiate(&mut rx_store, &module)
-            .map_err(|e| format!("rx instantiate failed: {e}"))?;
-        bind_worker_stack(&mut rx_store, &rx_instance, rx_stack_top)?;
-        let on_bridge_rx = rx_instance
-            .get_typed_func::<(), i32>(&mut rx_store, "vmm_on_bridge_rx")
+        bind_worker_stack(&mut init_store, &init_instance, rx_stack_top)?;
+        let on_bridge_rx = init_instance
+            .get_typed_func::<(), i32>(&mut init_store, "vmm_on_bridge_rx")
             .map_err(|e| format!("missing vmm_on_bridge_rx: {e}"))?;
-
-        drop(init_store);
 
         let rt = Arc::new(Self {
             rx_worker: crate::util::SpinLock::new(RxWasmWorker {
-                store: rx_store,
-                _instance: rx_instance,
+                store: init_store,
+                _instance: init_instance,
                 on_bridge_rx,
             }),
             shared_memory,
             num_cpus,
-            module,
-            engine,
-            _code_backing: code_backing,
+            _cached: cached,
         });
 
         Ok((rt, vcpu_workers))

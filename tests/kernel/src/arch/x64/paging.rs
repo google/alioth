@@ -982,6 +982,48 @@ impl PageTable {
         }
     }
 
+    /// Batch-maps fresh 4 KiB kernel pages as `RW + NX` under a single page-table lock
+    /// acquisition, zeroing frames outside the lock before installing PTEs.
+    pub(crate) fn map_kernel_small_pages_rw_nx_batch(
+        &self,
+        virt_start: u64,
+        phys_addrs: &[u64],
+        zero: bool,
+        class: AllocationClass,
+    ) -> Result<(), AllocationFailure> {
+        if phys_addrs.is_empty() {
+            return Ok(());
+        }
+        if zero {
+            for &phys in phys_addrs {
+                zero_page(phys + PAGING_DIRECT_MAP_OFFSET, PageType::SmallPage);
+            }
+        }
+        let pte_flags = PTE::PRESENT | PTE::WRITABLE | PTE::ACCESSED | PTE::NX;
+        unsafe {
+            let mut guard = self.inst.get().lock(line!());
+            for (idx, &phys) in phys_addrs.iter().enumerate() {
+                let vaddr = virt_start + ((idx as u64) << PAGE_SIZE_SMALL_LOG2);
+                if let Err(err) = guard.map_page(phys, vaddr, PageType::SmallPage, pte_flags, class)
+                {
+                    for (done, &done_phys) in phys_addrs[..idx].iter().enumerate() {
+                        guard.unmap_page(
+                            done_phys,
+                            virt_start + ((done as u64) << PAGE_SIZE_SMALL_LOG2),
+                            PageType::SmallPage,
+                            false,
+                        );
+                    }
+                    if idx > 0 {
+                        guard.flush_pages(virt_start, idx as u64);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Points the present small page at `virt_addr`, backed by `old_phys`,
     /// at `new_phys` with `options`, and flushes it. The page tables are
     /// kept, so unlike an unmap and a map this needs no memory, and the

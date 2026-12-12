@@ -790,9 +790,9 @@ impl WasiIoConfig {
         let mut dirs: Vec<(PathBuf, String)> = Vec::new();
 
         let mut add_dir = |p: &Path| {
-            if p.is_dir()
-                && let Some(s) = p.to_str()
+            if let Some(s) = p.to_str()
                 && !dirs.iter().any(|(_, guest)| guest == s)
+                && p.is_dir()
             {
                 dirs.push((p.to_path_buf(), s.to_string()));
             }
@@ -809,7 +809,11 @@ impl WasiIoConfig {
             add_dir(parent);
         }
 
-        for dir in ["/tmp", "/none/tmp", "/user/tmp", "/vm", "/system", "/opt/airlock"] {
+        #[cfg(target_os = "motor")]
+        let extra_dirs: &[&str] = &["/user/tmp", "/tmp"];
+        #[cfg(not(target_os = "motor"))]
+        let extra_dirs: &[&str] = &["/tmp", "/none/tmp", "/user/tmp", "/vm", "/system", "/opt/airlock"];
+        for dir in extra_dirs {
             add_dir(Path::new(dir));
         }
 
@@ -953,20 +957,47 @@ pub fn run_wasm_io_with_config<H: VmmHostIo + ?Sized>(
         unsafe { Module::deserialize(&engine, &cwasm_bytes)? }
     };
 
+    run_wasm_io_module(&engine, &module, config_filename, host)
+}
+
+/// Instantiate and execute a pre-validated, Ring-0 mapped `.cwasm` slice directly
+/// via `Module::deserialize_raw` (zero copy, shared `RO`/`R+X` pages across VMs).
+#[cfg(all(target_os = "motor", not(feature = "compiler")))]
+pub unsafe fn run_wasm_io_raw_with_config<H: VmmHostIo + ?Sized>(
+    raw_cwasm: core::ptr::NonNull<[u8]>,
+    config_filename: &str,
+    host: Arc<H>,
+    configure_engine: impl FnOnce(&mut Config) -> wasmtime::Result<()>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = Config::new();
+    config.wasm_simd(false);
+    config.wasm_relaxed_simd(false);
+    configure_engine(&mut config)?;
+    let engine = Engine::new(&config)?;
+    let module = unsafe { Module::deserialize_raw(&engine, raw_cwasm)? };
+    run_wasm_io_module(&engine, &module, config_filename, host)
+}
+
+fn run_wasm_io_module<H: VmmHostIo + ?Sized>(
+    engine: &Engine,
+    module: &Module,
+    config_filename: &str,
+    host: Arc<H>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let wasi_config = WasiIoConfig::new(config_filename);
     let mut store = Store::new(
-        &engine,
+        engine,
         IoStoreState {
             wasi: wasi_config.build_p1()?,
             io: IoWasmCtx::new(host),
         },
     );
 
-    let mut linker = Linker::<IoStoreState<H>>::new(&engine);
+    let mut linker = Linker::<IoStoreState<H>>::new(engine);
     p1::add_to_linker_sync(&mut linker, |state| &mut state.wasi)?;
     register_io_imports(&mut linker, |state| &mut state.io)?;
 
-    let instance = linker.instantiate(&mut store, &module)?;
+    let instance = linker.instantiate(&mut store, module)?;
     let memory = instance
         .get_memory(&mut store, "memory")
         .ok_or("vmm-io module does not export linear `memory`")?;

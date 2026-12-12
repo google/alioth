@@ -1656,6 +1656,9 @@ impl SvmVcpu {
             VMEXIT_NPF => {
                 let is_write = (info1 & 0x2) != 0;
                 let gpa = info2;
+                if stage2.handle_page_fault(gpa, is_write)? {
+                    return Ok(FastExit::EmulateHandled);
+                }
                 let (insn_len, insn_bytes) = {
                     let vmcb = self.vmcb();
                     (vmcb.control.insn_len, vmcb.control.insn_bytes)

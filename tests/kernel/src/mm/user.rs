@@ -22,6 +22,13 @@ impl PinnedUserPage {
     pub fn kernel_addr(&self) -> u64 {
         self.phys_addr() + crate::arch::paging::PAGING_DIRECT_MAP_OFFSET
     }
+
+    /// Returns the 2 MiB-aligned base physical address when this pin is backed by
+    /// a `PageType::MidPage` (2 MiB huge page).
+    pub fn huge_2m_phys(&self) -> Option<u64> {
+        let frame = self.frame.get().unwrap();
+        (frame.kind() == super::PageType::MidPage).then(|| frame.start())
+    }
 }
 
 #[derive(Debug)]
@@ -511,23 +518,38 @@ impl UserAddressSpace {
             .inspect_err(|_| self.stats_user_sub(bytes))
     }
 
+    /// Maps shared immutable physical frames into this user address space (`R+X`
+    /// for `exec_start_page..exec_end_page`, `RO+NX` elsewhere) with zero copies.
+    pub(crate) fn map_ro_exec_frames(
+        &self,
+        frames: &[super::slab::SlabArc<super::phys::Frame>],
+        exec_start_page: usize,
+        exec_end_page: usize,
+    ) -> Result<super::MemorySegment, AllocationFailure> {
+        let bytes = (frames.len() as u64) << PAGE_SIZE_SMALL_LOG2;
+        self.stats_user_add(bytes)?;
+        self.inner
+            .map_ro_exec_frames(frames, exec_start_page, exec_end_page)
+            .inspect_err(|_| self.stats_user_sub(bytes))
+    }
+
     pub(crate) fn alloc_user_lazy(
         &self,
         num_pages: u64,
     ) -> Result<super::MemorySegment, AllocationFailure> {
         self.stats_user_add(num_pages << PAGE_SIZE_SMALL_LOG2)?;
 
+        let pages_per_2m = PAGE_SIZE_MID >> PAGE_SIZE_SMALL_LOG2;
+        let mut options = MappingOptions::READABLE
+            | MappingOptions::WRITABLE
+            | MappingOptions::USER_ACCESSIBLE
+            | MappingOptions::LAZY;
+        if num_pages >= pages_per_2m && num_pages.is_multiple_of(pages_per_2m) {
+            options |= MappingOptions::HUGE_ELIGIBLE;
+        }
+
         self.inner
-            .vmem_allocate_pages(
-                VmemKind::User,
-                num_pages,
-                Some(
-                    MappingOptions::READABLE
-                        | MappingOptions::WRITABLE
-                        | MappingOptions::USER_ACCESSIBLE
-                        | MappingOptions::LAZY,
-                ),
-            )
+            .vmem_allocate_pages(VmemKind::User, num_pages, Some(options))
             .inspect_err(|_| {
                 self.stats_user_sub(num_pages << PAGE_SIZE_SMALL_LOG2);
             })

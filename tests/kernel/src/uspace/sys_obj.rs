@@ -97,6 +97,9 @@ fn sys_handle_create(
             "vmm" => {
                 return crate::vmm::create_vm(thread, parent, suffix).map(|handle| (handle, 0));
             }
+            "vmm_cache" => {
+                return crate::vmm::blob_cache::handle_syscall(thread, parent, suffix);
+            }
             _ => {}
         }
     }

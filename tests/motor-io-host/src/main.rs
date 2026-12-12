@@ -136,11 +136,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(config_filename) = config_filename else {
         print_usage_and_exit();
     };
-    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
-        && let Some(num_cpus) = parse_num_cpus_from_config(Path::new(&config_filename))
-    {
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
         unsafe {
-            std::env::set_var("TOKIO_WORKER_THREADS", num_cpus.to_string());
+            std::env::set_var("TOKIO_WORKER_THREADS", "1");
         }
     }
     let config_path = Path::new(&config_filename);
@@ -163,6 +161,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
     let host = motor_host::MotorIoHost::new(core_component)?;
+    #[cfg(all(target_os = "motor", not(feature = "compiler")))]
+    let run_res = match motor_host::vmm_cache::load_or_map_io_cwasm(&io_component) {
+        Ok(mapped) => {
+            let code_mem = Arc::new(motor_host::vmm_cache::PreloadedCodeMemory::new(&mapped));
+            let res = unsafe {
+                wasm_host::run_wasm_io_raw_with_config(
+                    mapped.non_null_slice(),
+                    &config_filename,
+                    host.clone(),
+                    |config| {
+                        config.with_host_stack(Arc::new(motor_stack::StackPool::default()));
+                        config.with_host_memory(Arc::new(motor_memory::Reservations::default()));
+                        config.with_custom_code_memory(Some(code_mem));
+                        Ok(())
+                    },
+                )
+            };
+            drop(mapped);
+            res
+        }
+        Err(_) => wasm_host::run_wasm_io_with_config(
+            &io_component,
+            &config_filename,
+            host.clone(),
+            |config| {
+                config.with_host_stack(Arc::new(motor_stack::StackPool::default()));
+                config.with_host_memory(Arc::new(motor_memory::Reservations::default()));
+                Ok(())
+            },
+        ),
+    };
+    #[cfg(not(all(target_os = "motor", not(feature = "compiler"))))]
     let run_res = wasm_host::run_wasm_io_with_config(
         &io_component,
         &config_filename,
@@ -178,25 +208,4 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     host.shutdown();
     run_res
-}
-
-fn parse_num_cpus_from_config(path: &Path) -> Option<usize> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    for raw_line in contents.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            break;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() == "num_cpus" {
-            let num_cpus = value.trim().parse::<usize>().ok()?;
-            return Some(num_cpus.max(1));
-        }
-    }
-    None
 }

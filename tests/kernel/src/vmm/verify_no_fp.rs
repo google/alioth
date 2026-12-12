@@ -537,8 +537,7 @@ fn next_text_func_sym<'a>(
 /// floating-point (x87, SSE/SSE2) or SIMD (MMX, SSE, AVX, AVX-512) machine
 /// instructions across its `.text` section and contains no unexpected executable sections,
 /// and returns whether all functions and jump-table targets begin with `endbr64` (CET-IBT).
-#[allow(dead_code)]
-pub fn validate_cwasm_ibt(cwasm_bytes: &[u8]) -> Result<bool, String> {
+fn validate_cwasm_full(cwasm_bytes: &[u8]) -> Result<(bool, usize, usize), String> {
     const SHF_EXECINSTR: u64 = 0x4;
 
     if cwasm_bytes.len() < 64 || &cwasm_bytes[0..4] != b"\x7fELF" || cwasm_bytes[4] != 2 {
@@ -667,15 +666,15 @@ pub fn validate_cwasm_ibt(cwasm_bytes: &[u8]) -> Result<bool, String> {
     while let Some((fn_name, st_value, st_size)) =
         next_text_func_sym(symtab, strtab, text_ndx, &mut sym_off)?
     {
-        let fn_bytes = checked_subslice(
-            text,
-            st_value,
-            st_size,
-            &format!("function {fn_name} in .text"),
-        )?;
         let fn_end = st_value
             .checked_add(st_size)
             .ok_or_else(|| format!("function {fn_name} range overflow"))?;
+        let fn_bytes = text.get(st_value..fn_end).ok_or_else(|| {
+            format!(
+                "function {fn_name} in .text ({st_value:#x}..{fn_end:#x}) out of bounds ({:#x})",
+                text.len()
+            )
+        })?;
         let (_, fn_ibt_safe) = verify_function_code_with_ibt(fn_bytes, fn_name)?;
         ibt_safe &= fn_ibt_safe;
         verified_fns += 1;
@@ -730,12 +729,22 @@ pub fn validate_cwasm_ibt(cwasm_bytes: &[u8]) -> Result<bool, String> {
         }
     }
 
-    Ok(ibt_safe)
+    Ok((ibt_safe, text_off, text_size))
+}
+
+#[allow(dead_code)]
+pub fn validate_cwasm_ibt(cwasm_bytes: &[u8]) -> Result<bool, String> {
+    validate_cwasm_full(cwasm_bytes).map(|(ibt, _, _)| ibt)
+}
+
+/// Validates a `.cwasm` ELF image and returns its `(text_offset, text_size)` byte range.
+pub fn validate_cwasm_and_text_range(cwasm_bytes: &[u8]) -> Result<(usize, usize), String> {
+    validate_cwasm_full(cwasm_bytes).map(|(_, off, sz)| (off, sz))
 }
 
 /// Validates that a precompiled Wasmtime `.cwasm` ELF image contains zero
 /// floating-point (x87, SSE/SSE2) or SIMD (MMX, SSE, AVX, AVX-512) machine
 /// instructions across its `.text` section and contains no unexpected executable sections.
 pub fn validate_cwasm_no_fp(cwasm_bytes: &[u8]) -> Result<(), String> {
-    validate_cwasm_ibt(cwasm_bytes).map(|_| ())
+    validate_cwasm_full(cwasm_bytes).map(|_| ())
 }

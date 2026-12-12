@@ -264,27 +264,45 @@ pub(crate) fn vmem_map_phys_pages_rw(
     drop(segments);
 
     let pt = &KERNEL_ADDRESS_SPACE.base.page_table;
-    let opts = MappingOptions::READABLE | MappingOptions::WRITABLE | MappingOptions::DONT_ZERO;
-    for (idx, &phys) in phys_addrs.iter().enumerate() {
-        let vaddr = memory_segment.start + ((idx as u64) << PAGE_SIZE_SMALL_LOG2);
-        if let Err(err) = pt.map_page(phys, vaddr, PageType::SmallPage, opts, AllocationClass::Kernel)
-        {
-            for (done, &done_phys) in phys_addrs[..idx].iter().enumerate() {
-                pt.unmap_page_no_flush(
-                    done_phys,
-                    memory_segment.start + ((done as u64) << PAGE_SIZE_SMALL_LOG2),
-                    PageType::SmallPage,
-                );
-            }
-            if idx > 0 {
-                pt.flush_pages(memory_segment.start, idx as u64);
-            }
-            let _ = region.free(memory_segment.start);
-            return Err(err);
-        }
+    if let Err(err) = pt.map_kernel_small_pages_rw_nx_batch(
+        memory_segment.start,
+        phys_addrs,
+        false,
+        AllocationClass::Kernel,
+    ) {
+        let _ = region.free(memory_segment.start);
+        return Err(err);
     }
-    pt.set_kernel_pages_wx(memory_segment.start, num_pages, true, false);
     Ok(memory_segment)
+}
+
+/// Reserves `num_pages` of unmapped `KernelStatic` virtual address space for
+/// demand-committed kernel allocations (e.g. Ring-0 Wasm linear memory).
+pub(crate) fn vmem_reserve_kernel_static(num_pages: u64) -> Result<MemorySegment, AllocationFailure> {
+    if num_pages == 0 {
+        return Err(moto_rt::E_INVALID_ARGUMENT.into());
+    }
+    let region = &KERNEL_ADDRESS_SPACE.kernel_static;
+    let mut segments = region.used_segments.lock(line!());
+    region.allocate_pages_locked(
+        &mut segments,
+        num_pages,
+        MappingOptions::empty(),
+        Some(AllocationClass::Kernel),
+    )
+}
+
+/// Batch-maps fresh 4 KiB physical pages as `RW + NX` inside a reserved `KernelStatic`
+/// segment under a single kernel page-table lock, optionally zeroing frames first.
+pub(crate) fn vmem_commit_kernel_static_pages_batch(
+    virt_start: u64,
+    phys_addrs: &[u64],
+    zero: bool,
+) -> Result<(), AllocationFailure> {
+    KERNEL_ADDRESS_SPACE
+        .base
+        .page_table
+        .map_kernel_small_pages_rw_nx_batch(virt_start, phys_addrs, zero, AllocationClass::Kernel)
 }
 
 /// Unmaps a `KernelStatic` range previously created with [`vmem_map_phys_pages_rw`].
@@ -1579,6 +1597,53 @@ impl UserAddressSpaceBase {
             region.free_locked(&mut user_segments, vaddr).unwrap();
         }
         shared
+    }
+
+    /// Maps a slice of shared immutable physical frames into `normal_memory` with
+    /// strict `W^X`: pages in `exec_start_page..exec_end_page` are mapped `R+X`,
+    /// all other pages are mapped `RO+NX`. Caller can later unmap with `SysMem::free`.
+    pub(super) fn map_ro_exec_frames(
+        &self,
+        frames: &[SlabArc<Frame>],
+        exec_start_page: usize,
+        exec_end_page: usize,
+    ) -> Result<MemorySegment, AllocationFailure> {
+        if frames.is_empty() {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        }
+        let num_pages = frames.len() as u64;
+        let region = &self.normal_memory;
+        let mut segments = region.used_segments.lock(line!());
+        let mem_seg = region.allocate_pages_locked(
+            &mut segments,
+            num_pages,
+            MappingOptions::READABLE | MappingOptions::USER_ACCESSIBLE | MappingOptions::LAZY,
+            None,
+        )?;
+        let dest = segments.get_mut(&mem_seg.start).unwrap();
+        let ro_opts =
+            MappingOptions::READABLE | MappingOptions::USER_ACCESSIBLE | MappingOptions::DONT_ZERO;
+        let rx_opts = ro_opts | MappingOptions::EXECUTABLE;
+        let mut res = Ok(());
+        for (idx, frame) in frames.iter().enumerate() {
+            let vaddr = mem_seg.start + ((idx as u64) << PAGE_SIZE_SMALL_LOG2);
+            let opts = if idx >= exec_start_page && idx < exec_end_page {
+                rx_opts
+            } else {
+                ro_opts
+            };
+            if let Err(err) = dest.map_frame(vaddr, frame.clone(), opts) {
+                res = Err(err);
+                break;
+            }
+        }
+        if let Err(err) = res {
+            region.free_locked(&mut segments, mem_seg.start).unwrap();
+            Err(err)
+        } else {
+            dest.set_mapping_options(MappingOptions::READABLE | MappingOptions::USER_ACCESSIBLE);
+            Ok(mem_seg)
+        }
     }
 }
 

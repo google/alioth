@@ -551,7 +551,7 @@ impl VcpuLapic {
         };
 
         let gen_before = stage2.tlb_gen();
-        let hpa_opt = stage2.gpa_to_hpa(gpa, true);
+        let hpa_opt = stage2.ensure_gpa_hpa(gpa, true);
         let gen_after = stage2.tlb_gen();
 
         let mut st = self.pv_eoi.lock(line!());
@@ -603,7 +603,7 @@ impl VcpuLapic {
             return Some(Err(()));
         }
         let gen_before = stage2.tlb_gen();
-        let Some(hpa) = stage2.gpa_to_hpa(gpa, true) else {
+        let Some(hpa) = stage2.ensure_gpa_hpa(gpa, true) else {
             return Some(Err(()));
         };
         let ptr = (hpa + PAGING_DIRECT_MAP_OFFSET) as usize as *mut u32;
@@ -1234,7 +1234,9 @@ fn translate_guest_gva(stage2: &Stage2Mmu, comm: &VcpuCommPage, gva: u64) -> HvR
         return Ok(gva & 0xffff_ffff);
     }
     let read_u64 = |gpa: u64| -> HvResult<u64> {
-        let hpa = stage2.gpa_to_hpa(gpa, false).ok_or(HvError::HardwareFault)?;
+        let hpa = stage2
+            .ensure_gpa_hpa(gpa, false)
+            .ok_or(HvError::HardwareFault)?;
         Ok(unsafe { *((hpa + PAGING_DIRECT_MAP_OFFSET) as *const u64) })
     };
     if (x86.efer & (1 << 10)) != 0 {
@@ -1281,7 +1283,9 @@ fn fetch_guest_insn_bytes(
 ) -> HvResult<usize> {
     let first = (0x1000 - ((rip_gva & 0xfff) as usize)).min(15);
     let gpa0 = translate_guest_gva(stage2, comm, rip_gva)?;
-    let hpa0 = stage2.gpa_to_hpa(gpa0, false).ok_or(HvError::HardwareFault)?;
+    let hpa0 = stage2
+        .ensure_gpa_hpa(gpa0, false)
+        .ok_or(HvError::HardwareFault)?;
     unsafe {
         core::ptr::copy_nonoverlapping(
             (hpa0 + PAGING_DIRECT_MAP_OFFSET) as *const u8,
@@ -1291,7 +1295,7 @@ fn fetch_guest_insn_bytes(
     }
     if first < 15 {
         if let Ok(gpa1) = translate_guest_gva(stage2, comm, rip_gva.wrapping_add(first as u64)) {
-            if let Some(hpa1) = stage2.gpa_to_hpa(gpa1, false) {
+            if let Some(hpa1) = stage2.ensure_gpa_hpa(gpa1, false) {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         (hpa1 + PAGING_DIRECT_MAP_OFFSET) as *const u8,

@@ -1,6 +1,7 @@
 // Ring-0 Airlock VMM host (`SysObj::create("vmm:...")`, `SysCpu::wake`, `SysObj::put`).
 
 pub mod arch;
+pub mod blob_cache;
 pub mod doorbell;
 pub mod host_impl;
 pub mod iommu;
@@ -45,9 +46,10 @@ use crate::uspace::process::Thread;
 use crate::uspace::sysobject::object_from_sysobject;
 use crate::uspace::SysObject;
 
-use host_impl::{MotorCoreBridge, MotorHvCore};
+use host_impl::{MotorCoreBridge, MotorHvCore, PayloadSource};
+use stage2::LazySharedRam;
 use vcpu_thread::VcpuRunner;
-use wasm_runtime::{CwasmCodeBacking, MotorWasmRuntime, RxWasmWorker};
+use wasm_runtime::{MotorWasmRuntime, RxWasmWorker};
 
 pub(crate) struct ShmKernelMapping {
     seg: MemorySegment,
@@ -100,7 +102,7 @@ pub struct VmInstance {
     _shm_mapping: Arc<ShmKernelMapping>,
 }
 
-fn parse_u64_arg(s: &str) -> Result<u64, AllocationFailure> {
+pub(super) fn parse_u64_arg(s: &str) -> Result<u64, AllocationFailure> {
     let val = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
     } else {
@@ -109,7 +111,7 @@ fn parse_u64_arg(s: &str) -> Result<u64, AllocationFailure> {
     val.map_err(|_| moto_rt::E_INVALID_ARGUMENT.into())
 }
 
-fn pin_user_range(
+pub(super) fn pin_user_range(
     space: &UserAddressSpace,
     base_addr: u64,
     byte_len: u64,
@@ -151,8 +153,10 @@ pub(crate) fn create_vm(
     let mut ram_size = None;
     let mut payload_addr = None;
     let mut payload_size = None;
+    let mut payload_key = None;
     let mut cwasm_addr = None;
     let mut cwasm_size = None;
+    let mut cwasm_key = None;
 
     for part in args.split(';') {
         if part.is_empty() {
@@ -168,8 +172,10 @@ pub(crate) fn create_vm(
             "ram_size" => ram_size = Some(num),
             "payload_addr" => payload_addr = Some(num),
             "payload_size" => payload_size = Some(num),
+            "payload_key" => payload_key = Some(num),
             "cwasm_addr" => cwasm_addr = Some(num),
             "cwasm_size" => cwasm_size = Some(num),
+            "cwasm_key" => cwasm_key = Some(num),
             _ => return Err(moto_rt::E_INVALID_ARGUMENT.into()),
         }
     }
@@ -195,8 +201,10 @@ pub(crate) fn create_vm(
         return Err(moto_rt::E_INVALID_ARGUMENT.into());
     };
 
-    if (ram_size & (PAGE_SIZE_SMALL - 1)) != 0
+    if (ram_addr & (PAGE_SIZE_SMALL - 1)) != 0
+        || (ram_size & (PAGE_SIZE_SMALL - 1)) != 0
         || !((4 << 20)..=(2 << 30)).contains(&ram_size)
+        || ram_addr.checked_add(ram_size).is_none()
         || cwasm_size > (16 << 20)
     {
         return Err(moto_rt::E_INVALID_ARGUMENT.into());
@@ -205,22 +213,54 @@ pub(crate) fn create_vm(
     let owner = thread.owner();
     let space = owner.address_space();
 
-    // Copy `.cwasm` into private kernel pages BEFORE running `validate_cwasm_no_fp` so
-    // Ring 3 cannot mutate machine code after validation (zero TOCTOU window).
-    let code_backing = {
+    // Reuse an already-validated Ring-0 `.cwasm` module (by `cwasm_key` fast path or
+    // byte-identical scan), or copy into private kernel pages and run `validate_cwasm_no_fp`.
+    let cached_module = if cwasm_addr == 0 {
+        let Some(key) = cwasm_key else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        };
+        MotorWasmRuntime::<MotorHvCore, MotorCoreBridge>::lookup_cached_by_key(key)
+            .filter(|m| m.byte_len == cwasm_size as usize)
+            .ok_or(AllocationFailure::Code(moto_rt::E_NOT_FOUND))?
+    } else {
         let cwasm_pages = pin_user_range(space, cwasm_addr, cwasm_size, false)?;
-        CwasmCodeBacking::from_pinned_pages(&cwasm_pages, cwasm_size as usize).map_err(|err| {
+        MotorWasmRuntime::<MotorHvCore, MotorCoreBridge>::load_or_cache_module(
+            &cwasm_pages,
+            cwasm_size as usize,
+            cwasm_key,
+        )
+        .map_err(|err| {
             log::error!("create_vm: .cwasm load failed: {err}");
             AllocationFailure::Code(moto_rt::E_INVALID_ARGUMENT)
         })?
     };
 
     let shm_mapping = Arc::new(ShmKernelMapping::map_from_user(space, shm_addr)?);
-    let ram_pages = pin_user_range(space, ram_addr, ram_size, true)?;
-    let payload_pages = pin_user_range(space, payload_addr, payload_size, false)?;
+    // Demand-pin Guest RAM lazily on guest NPF/EPT violation or `mem_write` instead of
+    // eagerly pinning all 256+ MiB upfront.
+    let shared_ram = LazySharedRam::new(
+        space.clone(),
+        ram_addr,
+        (ram_size >> PAGE_SIZE_SMALL_LOG2) as usize,
+    )
+    .map_err(|_| AllocationFailure::Code(moto_rt::E_OUT_OF_MEMORY))?;
+
+    let payload_source = if payload_addr == 0 {
+        if let Some(key) = payload_key {
+            let cached = blob_cache::lookup_payload(key, payload_size as usize)
+                .ok_or(AllocationFailure::Code(moto_rt::E_NOT_FOUND))?;
+            PayloadSource::Cached(cached)
+        } else if payload_size == 0 {
+            PayloadSource::Empty
+        } else {
+            return Err(moto_rt::E_INVALID_ARGUMENT.into());
+        }
+    } else {
+        PayloadSource::Pinned(pin_user_range(space, payload_addr, payload_size, false)?)
+    };
 
     let hv = Arc::new(
-        MotorHvCore::new(ram_pages, shm_mapping.ptr()).map_err(|err| {
+        MotorHvCore::new(shared_ram, shm_mapping.ptr()).map_err(|err| {
             log::error!("create_vm: MotorHvCore::new failed: {err:?}");
             AllocationFailure::Code(moto_rt::E_NOT_ALLOWED)
         })?,
@@ -228,16 +268,20 @@ pub(crate) fn create_vm(
     hv.pci.set_self_hv(&hv);
     let bridge = Arc::new(MotorCoreBridge::new(
         shm_mapping.clone(),
-        payload_pages,
+        payload_source,
         payload_size,
         hv.clone(),
     ));
 
     let (wasm, vcpu_workers) =
-        MotorWasmRuntime::instantiate(code_backing, hv.clone(), bridge.clone()).map_err(|err| {
-            log::error!("create_vm: MotorWasmRuntime::instantiate failed: {err}");
-            AllocationFailure::Code(moto_rt::E_INVALID_ARGUMENT)
-        })?;
+        MotorWasmRuntime::instantiate_motor(cached_module, hv.clone(), bridge.clone()).map_err(
+            |err| {
+                log::error!("create_vm: MotorWasmRuntime::instantiate_motor failed: {err}");
+                AllocationFailure::Code(moto_rt::E_INVALID_ARGUMENT)
+            },
+        )?;
+    // `vmm_init` has finished loading guest RAM; release payload pages/cache refs immediately.
+    bridge.release_payload();
 
     let vm_instance = Arc::new(VmInstance {
         wasm: wasm.clone(),
