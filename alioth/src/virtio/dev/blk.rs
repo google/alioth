@@ -14,7 +14,7 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
-use std::io::{self, IoSlice, IoSliceMut, Read};
+use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -265,13 +265,19 @@ pub struct Block {
 impl Block {
     pub fn new(spec: BlkFileSpec, name: impl Into<Arc<str>>) -> Result<Self> {
         let (disk, len) = BlkBackend::open(&spec)?;
+        let Some(aligned_len) = len.checked_next_multiple_of(SECTOR_SIZE as u64) else {
+            return Err(ErrorKind::FileTooLarge.into()).context(error::AccessFile {
+                path: spec.path.as_ref(),
+            });
+        };
+        let capacity = aligned_len / SECTOR_SIZE as u64;
         let config = BlockConfig {
             // The device capacity is the virtual disk size rounded up to whole
             // 512-byte sectors, so an unaligned tail (e.g. a 461-byte file)
             // still appears as a full, NUL-padded sector instead of silently
             // truncating the last bytes. `read_exact_zero_tail` / `Qcow2::read_at`
             // serve the bytes beyond the virtual size as zeroes.
-            capacity: len.div_ceil(SECTOR_SIZE as u64),
+            capacity,
             num_queues: 1,
             ..Default::default()
         };
@@ -298,12 +304,9 @@ impl Block {
         let capacity = self.config.capacity;
         let sector = request.sector;
         let nb_sectors = (len / SECTOR_SIZE) as u64;
-        if len.is_multiple_of(SECTOR_SIZE)
-            && sector <= capacity
-            && nb_sectors <= capacity - sector
-            && let Some(offset) = sector.checked_mul(SECTOR_SIZE as u64)
+        if len.is_multiple_of(SECTOR_SIZE) && sector <= capacity && nb_sectors <= capacity - sector
         {
-            Some(offset)
+            Some(sector * SECTOR_SIZE as u64)
         } else {
             log::error!(
                 "{}: {:?} out of range: sector={sector:#x}, len={len:#x}, capacity={capacity:#x}",
