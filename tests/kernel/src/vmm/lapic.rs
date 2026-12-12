@@ -2,7 +2,7 @@
 // TSC-deadline & one-shot/periodic countdown timer, and INIT/SIPI state machine.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use vmm_core::host::abi::{VcpuCommPage, VmExitAbi, SYNC_GPRS, SYNC_PC_PSTATE};
 use vmm_core::host::{HvError, HvResult, MpState};
@@ -10,11 +10,16 @@ use vmm_core::host::{HvError, HvResult, MpState};
 use crate::arch::time::{nanos_to_tsc_delta, rdtsc_now, tsc_delta_to_nanos, Instant};
 use crate::mm::PAGING_DIRECT_MAP_OFFSET;
 use crate::uspace::SysObject;
+use crate::util::SpinLock;
 
 use super::stage2::Stage2Mmu;
 
 pub const MSR_IA32_APIC_BASE: u32 = 0x1b;
 pub const MSR_IA32_TSC_DEADLINE: u32 = 0x6e0;
+pub const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
+
+const KVM_PV_EOI_DISABLED: u8 = 0;
+const KVM_PV_EOI_ENABLED: u8 = 1;
 
 const X2APIC_ID: u32 = 0x802;
 const X2APIC_VER: u32 = 0x803;
@@ -86,6 +91,24 @@ pub enum IpiAction {
     },
 }
 
+struct PvEoiState {
+    msr_val: u64,
+    gpa: u64,
+    cached_hpa: u64,
+    cached_tlb_gen: u64,
+}
+
+impl PvEoiState {
+    const fn new() -> Self {
+        Self {
+            msr_val: 0,
+            gpa: 0,
+            cached_hpa: 0,
+            cached_tlb_gen: 0,
+        }
+    }
+}
+
 pub struct VcpuLapic {
     vcpu_id: u32,
     apic_base: AtomicU64,
@@ -112,6 +135,12 @@ pub struct VcpuLapic {
     mp_state: AtomicU32,
     sipi_vector: AtomicU8,
     on_cpu: AtomicU32,
+    pv_eoi_enabled: AtomicBool,
+    pv_eoi_pending_hpa: AtomicU64,
+    pv_eoi_msr_val: AtomicU64,
+    pv_eoi_cached_hpa: AtomicU64,
+    pv_eoi_cached_gen: AtomicU64,
+    pv_eoi: SpinLock<PvEoiState>,
     pub kick_obj: Arc<SysObject>,
 }
 
@@ -149,6 +178,12 @@ impl VcpuLapic {
             mp_state: AtomicU32::new(initial_mp),
             sipi_vector: AtomicU8::new(0),
             on_cpu: AtomicU32::new(u32::MAX),
+            pv_eoi_enabled: AtomicBool::new(false),
+            pv_eoi_pending_hpa: AtomicU64::new(0),
+            pv_eoi_msr_val: AtomicU64::new(0),
+            pv_eoi_cached_hpa: AtomicU64::new(0),
+            pv_eoi_cached_gen: AtomicU64::new(0),
+            pv_eoi: SpinLock::new(PvEoiState::new()),
             kick_obj: SysObject::new(Arc::new(alloc::format!("vcpu_kick:{vcpu_id}"))),
         }
     }
@@ -227,6 +262,7 @@ impl VcpuLapic {
             )
             .is_ok()
         {
+            self.reset_pv_eoi();
             Some(self.sipi_vector.load(Ordering::Acquire))
         } else {
             None
@@ -471,6 +507,182 @@ impl VcpuLapic {
         }
     }
 
+    pub fn reset_pv_eoi(&self) {
+        self.pv_eoi_enabled.store(false, Ordering::Release);
+        self.pv_eoi_pending_hpa.store(0, Ordering::Release);
+        self.pv_eoi_cached_gen.store(0, Ordering::Release);
+        self.pv_eoi_cached_hpa.store(0, Ordering::Release);
+        self.pv_eoi_msr_val.store(0, Ordering::Release);
+        *self.pv_eoi.lock(line!()) = PvEoiState::new();
+    }
+
+    #[inline]
+    pub fn try_rdmsr_pv_eoi(&self, msr: u32) -> Option<u64> {
+        if msr == MSR_KVM_PV_EOI_EN {
+            Some(self.pv_eoi_msr_val.load(Ordering::Acquire))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn needs_pv_eoi_refresh(&self, stage2: &Stage2Mmu) -> bool {
+        self.pv_eoi_enabled.load(Ordering::Acquire)
+            && self.pv_eoi_cached_gen.load(Ordering::Acquire) != stage2.tlb_gen()
+    }
+
+    pub fn refresh_pv_eoi_cache(&self, stage2: &Stage2Mmu) {
+        let gpa = {
+            let mut st = self.pv_eoi.lock(line!());
+            if (st.msr_val & 1) == 0 || !self.pv_eoi_enabled.load(Ordering::Acquire) {
+                st.cached_hpa = 0;
+                st.cached_tlb_gen = 0;
+                self.pv_eoi_cached_gen.store(0, Ordering::Release);
+                self.pv_eoi_cached_hpa.store(0, Ordering::Release);
+                return;
+            }
+            let cur_gen = stage2.tlb_gen();
+            if st.cached_hpa != 0 && st.cached_tlb_gen == cur_gen {
+                self.pv_eoi_cached_hpa.store(st.cached_hpa, Ordering::Release);
+                self.pv_eoi_cached_gen.store(cur_gen, Ordering::Release);
+                return;
+            }
+            st.gpa
+        };
+
+        let gen_before = stage2.tlb_gen();
+        let hpa_opt = stage2.gpa_to_hpa(gpa, true);
+        let gen_after = stage2.tlb_gen();
+
+        let mut st = self.pv_eoi.lock(line!());
+        if st.gpa != gpa || (st.msr_val & 1) == 0 {
+            return;
+        }
+        if let Some(hpa) = hpa_opt {
+            if gen_before == gen_after {
+                st.cached_hpa = hpa;
+                st.cached_tlb_gen = gen_after;
+                self.pv_eoi_cached_hpa.store(hpa, Ordering::Release);
+                self.pv_eoi_cached_gen.store(gen_after, Ordering::Release);
+                return;
+            }
+        }
+        st.cached_hpa = 0;
+        st.cached_tlb_gen = 0;
+        self.pv_eoi_cached_gen.store(0, Ordering::Release);
+        self.pv_eoi_cached_hpa.store(0, Ordering::Release);
+    }
+
+    pub fn try_wrmsr_pv_eoi(
+        &self,
+        msr: u32,
+        val: u64,
+        stage2: &Stage2Mmu,
+    ) -> Option<Result<(), ()>> {
+        if msr != MSR_KVM_PV_EOI_EN {
+            return None;
+        }
+        self.sync_pv_eoi_from_guest(stage2);
+
+        if (val & 1) == 0 {
+            self.pv_eoi_enabled.store(false, Ordering::Release);
+            self.pv_eoi_pending_hpa.store(0, Ordering::Release);
+            let mut st = self.pv_eoi.lock(line!());
+            st.msr_val = val;
+            st.gpa = 0;
+            st.cached_hpa = 0;
+            st.cached_tlb_gen = 0;
+            self.pv_eoi_cached_gen.store(0, Ordering::Release);
+            self.pv_eoi_cached_hpa.store(0, Ordering::Release);
+            self.pv_eoi_msr_val.store(val, Ordering::Release);
+            return Some(Ok(()));
+        }
+
+        let gpa = val & !1;
+        if (gpa & 3) != 0 {
+            return Some(Err(()));
+        }
+        let gen_before = stage2.tlb_gen();
+        let Some(hpa) = stage2.gpa_to_hpa(gpa, true) else {
+            return Some(Err(()));
+        };
+        let ptr = (hpa + PAGING_DIRECT_MAP_OFFSET) as usize as *mut u32;
+        unsafe { core::ptr::write_volatile(ptr, 0u32) };
+
+        let cur_gen = if stage2.tlb_gen() == gen_before {
+            gen_before
+        } else {
+            0
+        };
+        {
+            let mut st = self.pv_eoi.lock(line!());
+            st.msr_val = val;
+            st.gpa = gpa;
+            st.cached_hpa = hpa;
+            st.cached_tlb_gen = cur_gen;
+        }
+        self.pv_eoi_msr_val.store(val, Ordering::Release);
+        self.pv_eoi_cached_hpa.store(hpa, Ordering::Release);
+        self.pv_eoi_cached_gen.store(cur_gen, Ordering::Release);
+        self.pv_eoi_pending_hpa.store(0, Ordering::Release);
+        self.pv_eoi_enabled.store(true, Ordering::Release);
+        Some(Ok(()))
+    }
+
+    #[inline]
+    pub fn sync_pv_eoi_from_guest(&self, _stage2: &Stage2Mmu) {
+        if self.pv_eoi_pending_hpa.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let hpa = self.pv_eoi_pending_hpa.swap(0, Ordering::AcqRel);
+        if hpa == 0 {
+            return;
+        }
+        if !self.pv_eoi_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        let ptr = (hpa + PAGING_DIRECT_MAP_OFFSET) as usize as *mut u8;
+        let val = unsafe { core::ptr::read_volatile(ptr) };
+        let consumed = if (val & KVM_PV_EOI_ENABLED) != 0 {
+            unsafe { core::ptr::write_volatile(ptr, KVM_PV_EOI_DISABLED) };
+            false
+        } else {
+            true
+        };
+        if consumed {
+            self.eoi();
+        }
+    }
+
+    #[inline]
+    pub fn sync_pv_eoi_to_guest(&self, stage2: &Stage2Mmu) {
+        if !self.pv_eoi_enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if Self::highest_bit(&self.irr).is_some() {
+            return;
+        }
+        let isr_count: u32 = self
+            .isr
+            .iter()
+            .map(|w| w.load(Ordering::Acquire).count_ones())
+            .sum();
+        if isr_count != 1 {
+            return;
+        }
+        let cur_gen = stage2.tlb_gen();
+        if self.pv_eoi_cached_gen.load(Ordering::Acquire) != cur_gen {
+            return;
+        }
+        let hpa = self.pv_eoi_cached_hpa.load(Ordering::Acquire);
+        if hpa == 0 {
+            return;
+        }
+        let ptr = (hpa + PAGING_DIRECT_MAP_OFFSET) as usize as *mut u8;
+        unsafe { core::ptr::write_volatile(ptr, KVM_PV_EOI_ENABLED) };
+        self.pv_eoi_pending_hpa.store(hpa, Ordering::Release);
+    }
+
     fn read_bitmap_32(words: &[AtomicU64; 4], idx_32: u32) -> u64 {
         let word = (idx_32 >> 1) as usize;
         let shift = (idx_32 & 1) * 32;
@@ -512,6 +724,81 @@ impl VcpuLapic {
             X2APIC_DIV_CONF => Some(self.div_conf.load(Ordering::Acquire) as u64),
             m if (0x800..=0x83f).contains(&m) => Some(0),
             _ => None,
+        }
+    }
+
+    /// Handles local-only x2APIC/APIC MSR writes (no IPI, no locks, no `GS` access)
+    /// directly inside the SVM coalesced `VMRUN` fast loop.
+    #[inline]
+    pub fn try_wrmsr_local_fast(&self, msr: u32, val: u64) -> bool {
+        match msr {
+            MSR_IA32_APIC_BASE => {
+                self.set_apic_base(val);
+                true
+            }
+            MSR_IA32_TSC_DEADLINE => {
+                self.tsc_deadline.store(val, Ordering::Release);
+                self.poll_timer();
+                true
+            }
+            X2APIC_TPR => {
+                self.tpr.store((val as u32) & 0xff, Ordering::Release);
+                true
+            }
+            X2APIC_EOI => {
+                self.eoi();
+                true
+            }
+            X2APIC_SVR => {
+                self.svr.store((val as u32) & 0x1ff, Ordering::Release);
+                true
+            }
+            X2APIC_ESR => {
+                self.esr.store(0, Ordering::Release);
+                true
+            }
+            X2APIC_LVT_TIMER => {
+                let new_lvt = val as u32;
+                let old_mode = self.lvt_timer.swap(new_lvt, Ordering::AcqRel) & LVT_TIMER_MODE_MASK;
+                let new_mode = new_lvt & LVT_TIMER_MODE_MASK;
+                if new_mode != old_mode {
+                    self.tsc_deadline.store(0, Ordering::Release);
+                    if new_mode == LVT_TIMER_MODE_TSC_DEADLINE {
+                        self.count_deadline_tsc.store(0, Ordering::Release);
+                        self.count_period_tsc.store(0, Ordering::Release);
+                    }
+                }
+                true
+            }
+            X2APIC_LVT_THERMAL => {
+                self.lvt_thermal.store(val as u32, Ordering::Release);
+                true
+            }
+            X2APIC_LVT_PMI => {
+                self.lvt_pmi.store(val as u32, Ordering::Release);
+                true
+            }
+            X2APIC_LVT_LINT0 => {
+                self.lvt_lint0.store(val as u32, Ordering::Release);
+                true
+            }
+            X2APIC_LVT_LINT1 => {
+                self.lvt_lint1.store(val as u32, Ordering::Release);
+                true
+            }
+            X2APIC_LVT_ERROR => {
+                self.lvt_error.store(val as u32, Ordering::Release);
+                true
+            }
+            X2APIC_INIT_COUNT => {
+                self.arm_countdown(val as u32);
+                true
+            }
+            X2APIC_DIV_CONF => {
+                self.div_conf.store(val as u32, Ordering::Release);
+                true
+            }
+            _ => false,
         }
     }
 

@@ -112,9 +112,35 @@ const VMEXIT_XSETBV: u64 = 0x8d;
 const VMEXIT_NPF: u64 = 0x400;
 const VMEXIT_INVALID: u64 = u64::MAX;
 
+// VMCB clean bits (AMD APM Vol. 2, Table 15-3; 1 = cached by hardware, 0 = reload).
+const VMCB_CLEAN_I: u32 = 1 << 0;
+const VMCB_CLEAN_IOPM: u32 = 1 << 1;
+const VMCB_CLEAN_ASID: u32 = 1 << 2;
+const VMCB_CLEAN_NPT: u32 = 1 << 4;
+const VMCB_CLEAN_CRX: u32 = 1 << 5;
+const VMCB_CLEAN_DRX: u32 = 1 << 6;
+const VMCB_CLEAN_DT: u32 = 1 << 7;
+const VMCB_CLEAN_SEG: u32 = 1 << 8;
+const VMCB_CLEAN_CR2: u32 = 1 << 9;
+const VMCB_CLEAN_LBR: u32 = 1 << 10;
+const VMCB_CLEAN_SAFE_ALL: u32 = VMCB_CLEAN_I
+    | VMCB_CLEAN_IOPM
+    | VMCB_CLEAN_ASID
+    | VMCB_CLEAN_NPT
+    | VMCB_CLEAN_CRX
+    | VMCB_CLEAN_DRX
+    | VMCB_CLEAN_DT
+    | VMCB_CLEAN_SEG
+    | VMCB_CLEAN_CR2
+    | VMCB_CLEAN_LBR;
+
 static CPU_HSAVE_PA: [AtomicU64; MAX_CPUS as usize] =
     [const { AtomicU64::new(0) }; MAX_CPUS as usize];
 static CPU_HOST_VMSAVE_PA: [AtomicU64; MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; MAX_CPUS as usize];
+static CPU_HOST_TSC_AUX: [AtomicU64; MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; MAX_CPUS as usize];
+static CPU_CUR_TSC_AUX: [AtomicU64; MAX_CPUS as usize] =
     [const { AtomicU64::new(0) }; MAX_CPUS as usize];
 static NEXT_ASID: AtomicU32 = AtomicU32::new(1);
 
@@ -156,6 +182,23 @@ fn ensure_cpu_svm_enabled() -> HvResult<u64> {
 
     wrmsr(MSR_IA32_EFER, rdmsr(MSR_IA32_EFER) | EFER_SVME);
     wrmsr(MSR_VM_HSAVE_PA, hsave_pa);
+
+    let host_tsc_aux = rdmsr(MSR_TSC_AUX);
+    CPU_HOST_TSC_AUX[cpu].store(host_tsc_aux, Ordering::Relaxed);
+    CPU_CUR_TSC_AUX[cpu].store(host_tsc_aux, Ordering::Relaxed);
+
+    // Snapshot permanent per-CPU host state (`TR`, `LDTR`, `GS_BASE`, `KERNEL_GS_BASE`,
+    // `STAR`, `LSTAR`, `CSTAR`, `SFMASK`, `SYSENTER_*`) once into `vmsave_pa`. Motor OS
+    // never modifies these after CPU init (`GS_BASE == KERNEL_GS_BASE` always), kernel
+    // vCPU threads never use `FS_BASE`, and every Ring-3 return restores `FS_BASE` via
+    // `wrfsbase`, so `svm_vmrun_asm` can skip `vmsave host` on every `VMRUN`.
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        core::arch::asm!(
+            "vmsave rax",
+            in("rax") vmsave_pa,
+            options(nostack, preserves_flags)
+        );
+    });
 
     CPU_HSAVE_PA[cpu].store(hsave_pa, Ordering::Release);
     CPU_HOST_VMSAVE_PA[cpu].store(vmsave_pa, Ordering::Release);
@@ -405,9 +448,12 @@ fn vmcb_to_seg(seg: VmcbSeg) -> SegRegVal {
     }
 }
 
+/// Executes a single `VMRUN` assuming caller already ran `VMLOAD` on `vmcb_pa`
+/// with `GIF=0` and `IF=1`, and will run `VMSAVE guest` + `VMLOAD host` after the
+/// coalesced fast-exit loop finishes.
 #[unsafe(naked)]
-unsafe extern "C" fn svm_vmrun_asm(gprs: *mut [u64; 16], vmcb_pa: u64, host_vmsave_pa: u64) {
-    // rdi = gprs, rsi = vmcb_pa, rdx = host_vmsave_pa
+unsafe extern "C" fn svm_vmrun_only_asm(gprs: *mut [u64; 16], vmcb_pa: u64) {
+    // rdi = gprs, rsi = vmcb_pa
     naked_asm!(
         "push rbp",
         "push rbx",
@@ -415,13 +461,9 @@ unsafe extern "C" fn svm_vmrun_asm(gprs: *mut [u64; 16], vmcb_pa: u64, host_vmsa
         "push r13",
         "push r14",
         "push r15",
-        "push rdx", // [rsp + 16] = host_vmsave_pa
-        "push rsi", // [rsp + 8]  = vmcb_pa
-        "push rdi", // [rsp + 0]  = gprs
-        "mov rax, [rsp + 16]",
-        "vmsave rax",
+        "push rsi", // [rsp + 8] = vmcb_pa
+        "push rdi", // [rsp + 0] = gprs
         "mov rax, [rsp + 8]",
-        "vmload rax",
         "mov rcx, [rdi + 8]",
         "mov rdx, [rdi + 16]",
         "mov rbx, [rdi + 24]",
@@ -454,11 +496,7 @@ unsafe extern "C" fn svm_vmrun_asm(gprs: *mut [u64; 16], vmcb_pa: u64, host_vmsa
         "mov [rdi + 120], r15",
         "pop rax",
         "mov [rdi + 56],  rax",
-        "mov rax, [rsp + 8]",
-        "vmsave rax",
-        "mov rax, [rsp + 16]",
-        "vmload rax",
-        "add rsp, 24",
+        "add rsp, 16",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -482,6 +520,8 @@ pub struct SvmVcpu {
     guest_tsc_offset: u64,
     last_tlb_gen: u64,
     last_pcpu: u32,
+    clean_mask: u32,
+    last_intercepts_1: u32,
     cpuids: Vec<HvArchFeature>,
 }
 
@@ -513,6 +553,8 @@ impl SvmVcpu {
             guest_tsc_offset: 0,
             last_tlb_gen: 0,
             last_pcpu: u32::MAX,
+            clean_mask: 0,
+            last_intercepts_1: 0,
             cpuids: Vec::new(),
         };
         vcpu.reset_vmcb(npt_root_pa);
@@ -538,6 +580,7 @@ impl SvmVcpu {
         self.guest_tsc_aux = 0;
         self.last_tlb_gen = 0;
         self.last_pcpu = u32::MAX;
+        self.clean_mask = 0;
 
         let iopm_phys = self.iopm_phys;
         let msrpm_phys = self.msrpm_phys;
@@ -625,6 +668,18 @@ impl SvmVcpu {
         vmcb.save.rflags = 0x2;
         vmcb.save.rip = 0xfff0;
         vmcb.save.g_pat = DEFAULT_PAT;
+        self.last_intercepts_1 = vmcb.control.intercepts_1;
+    }
+
+    pub fn on_schedule_out(&mut self) {
+        let cpu = current_cpu() as usize;
+        if CPU_HOST_VMSAVE_PA[cpu].load(Ordering::Relaxed) != 0 {
+            let host = CPU_HOST_TSC_AUX[cpu].load(Ordering::Relaxed);
+            if CPU_CUR_TSC_AUX[cpu].load(Ordering::Relaxed) != host {
+                wrmsr(MSR_TSC_AUX, host);
+                CPU_CUR_TSC_AUX[cpu].store(host, Ordering::Relaxed);
+            }
+        }
     }
 
     pub fn guest_xcr0(&self) -> u64 {
@@ -689,6 +744,7 @@ impl SvmVcpu {
 
     pub fn inject_pf(&mut self, fault_gva: u64, error_code: u32) {
         self.vmcb_mut().save.cr2 = fault_gva;
+        self.clean_mask &= !VMCB_CLEAN_CR2;
         self.inject_exception(14, Some(error_code));
     }
 
@@ -826,14 +882,27 @@ impl SvmVcpu {
                         self.vmcb_mut().save.rsp = v;
                     }
                 }
-                (RegId::SReg(SReg::Cr0), RegVal::Scalar(v)) => self.vmcb_mut().save.cr0 = v,
-                (RegId::SReg(SReg::Cr2), RegVal::Scalar(v)) => self.vmcb_mut().save.cr2 = v,
-                (RegId::SReg(SReg::Cr3), RegVal::Scalar(v)) => self.vmcb_mut().save.cr3 = v,
-                (RegId::SReg(SReg::Cr4), RegVal::Scalar(v)) => self.vmcb_mut().save.cr4 = v,
+                (RegId::SReg(SReg::Cr0), RegVal::Scalar(v)) => {
+                    self.vmcb_mut().save.cr0 = v;
+                    self.clean_mask &= !VMCB_CLEAN_CRX;
+                }
+                (RegId::SReg(SReg::Cr2), RegVal::Scalar(v)) => {
+                    self.vmcb_mut().save.cr2 = v;
+                    self.clean_mask &= !VMCB_CLEAN_CR2;
+                }
+                (RegId::SReg(SReg::Cr3), RegVal::Scalar(v)) => {
+                    self.vmcb_mut().save.cr3 = v;
+                    self.clean_mask &= !VMCB_CLEAN_CRX;
+                }
+                (RegId::SReg(SReg::Cr4), RegVal::Scalar(v)) => {
+                    self.vmcb_mut().save.cr4 = v;
+                    self.clean_mask &= !VMCB_CLEAN_CRX;
+                }
                 (RegId::SReg(SReg::Cr8), RegVal::Scalar(v)) => lapic.set_tpr_cr8(v),
                 (RegId::SReg(SReg::Efer), RegVal::Scalar(v)) => {
                     self.guest_efer = v & !EFER_SVME;
                     self.vmcb_mut().save.efer = self.guest_efer | EFER_SVME;
+                    self.clean_mask &= !VMCB_CLEAN_CRX;
                 }
                 (RegId::SReg(SReg::ApicBase), RegVal::Scalar(v)) => lapic.set_apic_base(v),
                 (RegId::SegReg(SegReg::Cs), RegVal::Seg(s)) => {
@@ -842,12 +911,15 @@ impl SvmVcpu {
                     let vmcb = self.vmcb_mut();
                     vmcb.save.cs = vseg;
                     vmcb.save.cpl = cpl;
+                    self.clean_mask &= !VMCB_CLEAN_SEG;
                 }
                 (RegId::SegReg(SegReg::Ds), RegVal::Seg(s)) => {
                     self.vmcb_mut().save.ds = seg_to_vmcb(s);
+                    self.clean_mask &= !VMCB_CLEAN_SEG;
                 }
                 (RegId::SegReg(SegReg::Es), RegVal::Seg(s)) => {
                     self.vmcb_mut().save.es = seg_to_vmcb(s);
+                    self.clean_mask &= !VMCB_CLEAN_SEG;
                 }
                 (RegId::SegReg(SegReg::Fs), RegVal::Seg(s)) => {
                     self.vmcb_mut().save.fs = seg_to_vmcb(s);
@@ -857,6 +929,7 @@ impl SvmVcpu {
                 }
                 (RegId::SegReg(SegReg::Ss), RegVal::Seg(s)) => {
                     self.vmcb_mut().save.ss = seg_to_vmcb(s);
+                    self.clean_mask &= !VMCB_CLEAN_SEG;
                 }
                 (RegId::SegReg(SegReg::Tr), RegVal::Seg(s)) => {
                     self.vmcb_mut().save.tr = seg_to_vmcb(s);
@@ -868,16 +941,19 @@ impl SvmVcpu {
                     let gdtr = &mut self.vmcb_mut().save.gdtr;
                     gdtr.base = d.base;
                     gdtr.limit = d.limit as u32;
+                    self.clean_mask &= !VMCB_CLEAN_DT;
                 }
                 (RegId::DtReg(DtReg::Idtr), RegVal::Dt(d)) => {
                     let idtr = &mut self.vmcb_mut().save.idtr;
                     idtr.base = d.base;
                     idtr.limit = d.limit as u32;
+                    self.clean_mask &= !VMCB_CLEAN_DT;
                 }
                 (RegId::SysReg(msr), RegVal::Scalar(v)) => match msr {
                     MSR_IA32_EFER => {
                         self.guest_efer = v & !EFER_SVME;
                         self.vmcb_mut().save.efer = self.guest_efer | EFER_SVME;
+                        self.clean_mask &= !VMCB_CLEAN_CRX;
                     }
                     MSR_STAR => self.vmcb_mut().save.star = v,
                     MSR_LSTAR => self.vmcb_mut().save.lstar = v,
@@ -889,7 +965,10 @@ impl SvmVcpu {
                     MSR_SYSENTER_CS => self.vmcb_mut().save.sysenter_cs = v,
                     MSR_SYSENTER_ESP => self.vmcb_mut().save.sysenter_esp = v,
                     MSR_SYSENTER_EIP => self.vmcb_mut().save.sysenter_eip = v,
-                    MSR_PAT => self.vmcb_mut().save.g_pat = v,
+                    MSR_PAT => {
+                        self.vmcb_mut().save.g_pat = v;
+                        self.clean_mask &= !VMCB_CLEAN_NPT;
+                    }
                     MSR_TSC_AUX => self.guest_tsc_aux = v,
                     MSR_IA32_TSC => {
                         let new_off = v.wrapping_sub(crate::arch::time::rdtsc_now());
@@ -897,12 +976,14 @@ impl SvmVcpu {
                         self.guest_tsc_offset = new_off;
                         self.guest_tsc_adjust = self.guest_tsc_adjust.wrapping_add(delta);
                         self.vmcb_mut().control.tsc_offset = new_off;
+                        self.clean_mask &= !VMCB_CLEAN_I;
                     }
                     MSR_IA32_TSC_ADJUST => {
                         let delta = v.wrapping_sub(self.guest_tsc_adjust);
                         self.guest_tsc_adjust = v;
                         self.guest_tsc_offset = self.guest_tsc_offset.wrapping_add(delta);
                         self.vmcb_mut().control.tsc_offset = self.guest_tsc_offset;
+                        self.clean_mask &= !VMCB_CLEAN_I;
                     }
                     _ => {
                         let _ = lapic.try_wrmsr(msr, v);
@@ -980,6 +1061,7 @@ impl SvmVcpu {
             let cs_seg = seg_to_vmcb(SegRegVal::from(cs));
             vmcb.save.cpl = ((cs_seg.attrib >> 5) & 0x3) as u8;
             vmcb.save.cs = cs_seg;
+            self.clean_mask &= !(VMCB_CLEAN_CRX | VMCB_CLEAN_CR2 | VMCB_CLEAN_SEG);
         }
         comm.dirty_regs = 0;
     }
@@ -1006,13 +1088,13 @@ impl SvmVcpu {
     }
 
     fn lookup_cpuid(&self, func: u32, index: u32) -> (u32, u32, u32, u32) {
-        for c in &self.cpuids {
-            let (c_func, c_idx, eax, ebx, ecx, edx) = c.x86_cpuid();
-            if c_func == func && (c_idx.is_none() || c_idx == Some(index)) {
-                return (eax, ebx, ecx, edx);
-            }
-        }
-        (0, 0, 0, 0)
+        super::lookup_cpuid(
+            &self.cpuids,
+            self.vmcb().save.cr4,
+            self.guest_xcr0,
+            func,
+            index,
+        )
     }
 
     #[inline]
@@ -1038,22 +1120,35 @@ impl SvmVcpu {
         let cur_tlb_gen = stage2.tlb_gen();
         let npt_root_pa = stage2.root_phys();
 
-        let need_tlb_flush = self.last_pcpu != cur_pcpu || self.last_tlb_gen != cur_tlb_gen;
-        if need_tlb_flush {
+        let migrated_pcpu = self.last_pcpu != cur_pcpu;
+        let tlb_gen_changed = self.last_tlb_gen != cur_tlb_gen;
+        let need_tlb_flush = migrated_pcpu || tlb_gen_changed;
+        if migrated_pcpu {
             self.last_pcpu = cur_pcpu;
+            self.clean_mask = 0;
+        }
+        if tlb_gen_changed {
             self.last_tlb_gen = cur_tlb_gen;
+            self.clean_mask &= !VMCB_CLEAN_NPT;
         }
         let rax = self.gprs[GPR_RAX];
         let rsp = self.gprs[GPR_RSP];
         let efer = self.guest_efer | EFER_SVME;
+        let mut clean_mask = self.clean_mask;
+        let last_i1 = self.last_intercepts_1;
 
-        {
+        let new_i1 = {
             let vmcb = self.vmcb_mut();
-            vmcb.control.n_cr3 = npt_root_pa;
-            vmcb.control.clean_bits = 0;
+            if vmcb.control.n_cr3 != npt_root_pa {
+                vmcb.control.n_cr3 = npt_root_pa;
+                clean_mask &= !VMCB_CLEAN_NPT;
+            }
             vmcb.save.rax = rax;
             vmcb.save.rsp = rsp;
-            vmcb.save.efer = efer;
+            if vmcb.save.efer != efer {
+                vmcb.save.efer = efer;
+                clean_mask &= !VMCB_CLEAN_CRX;
+            }
             vmcb.control.tlb_ctl = if need_tlb_flush { 3 } else { 0 };
 
             let tpr_cr8 = (lapic.tpr() as u32) & 0xf;
@@ -1075,8 +1170,16 @@ impl SvmVcpu {
             } else {
                 vmcb.control.intercepts_1 &= !INTERCEPT_VINTR;
             }
+            let cur_i1 = vmcb.control.intercepts_1;
+            if cur_i1 != last_i1 {
+                clean_mask &= !VMCB_CLEAN_I;
+            }
+            vmcb.control.clean_bits = clean_mask;
             vmcb.control.int_ctl = int_ctl;
-        }
+            cur_i1
+        };
+        self.clean_mask = clean_mask;
+        self.last_intercepts_1 = new_i1;
 
         let vmcb_pa = self.vmcb_phys;
 
@@ -1099,28 +1202,42 @@ impl SvmVcpu {
             return Ok(FastExit::HostIntr);
         }
 
-        // VMLOAD/VMSAVE do not swap IA32_TSC_AUX (`0xc000_0103`), which guest `RDTSCP` reads directly.
-        let host_tsc_aux = rdmsr(MSR_TSC_AUX);
-        if host_tsc_aux != self.guest_tsc_aux {
+        // VMLOAD/VMSAVE do not swap IA32_TSC_AUX (`0xc000_0103`), which guest `RDTSCP`
+        // reads directly. Track per-CPU hardware TSC_AUX so the hot path avoids `rdmsr`
+        // and only writes when the guest value actually differs.
+        let cpu_idx = cur_pcpu as usize;
+        if CPU_CUR_TSC_AUX[cpu_idx].load(Ordering::Relaxed) != self.guest_tsc_aux {
             wrmsr(MSR_TSC_AUX, self.guest_tsc_aux);
+            CPU_CUR_TSC_AUX[cpu_idx].store(self.guest_tsc_aux, Ordering::Relaxed);
         }
 
+        // Load guest VMLOAD state ONCE and coalesce fast local exits (local x2APIC
+        // MSRs such as TSC_DEADLINE/EOI/TPR, CPUID, VINTR, VMMCALL, EFER/PAT) before
+        // running `VMSAVE guest` + `VMLOAD host`. Under `GIF=0` no host IRQ can run,
+        // and nothing in this inner loop accesses `GS`, locks, or allocates.
+        const MAX_COALESCED_EXITS: u32 = 32;
         unsafe {
-            svm_vmrun_asm(&mut self.gprs, vmcb_pa, host_vmsave_pa);
+            core::arch::asm!("vmload rax", in("rax") vmcb_pa, options(nostack, preserves_flags));
         }
 
-        if host_tsc_aux != self.guest_tsc_aux {
-            wrmsr(MSR_TSC_AUX, host_tsc_aux);
-        }
+        let mut fast_iters = 0u32;
+        loop {
+            lapic.sync_pv_eoi_to_guest(stage2);
 
-        {
-            let (rax_out, rsp_out, efer_out, int_ctl_out) = {
+            unsafe {
+                svm_vmrun_only_asm(&mut self.gprs, vmcb_pa);
+            }
+            self.clean_mask = VMCB_CLEAN_SAFE_ALL;
+
+            let (rax_out, rsp_out, efer_out, int_ctl_out, exit_code, info1) = {
                 let vmcb = self.vmcb();
                 (
                     vmcb.save.rax,
                     vmcb.save.rsp,
                     vmcb.save.efer,
                     vmcb.control.int_ctl,
+                    vmcb.control.exit_code,
+                    vmcb.control.exit_info_1,
                 )
             };
             self.gprs[GPR_RAX] = rax_out;
@@ -1128,6 +1245,185 @@ impl SvmVcpu {
             // Sync hardware-updated EFER bits (such as EFER.LMA set when CR0.PG is enabled).
             self.guest_efer = efer_out & !EFER_SVME;
             lapic.set_tpr_cr8((int_ctl_out & 0xf) as u64);
+
+            lapic.sync_pv_eoi_from_guest(stage2);
+
+            // Preserve any interrupted event vectoring across intercepts (e.g., NPF during IDT push).
+            {
+                let vmcb = self.vmcb_mut();
+                let exit_int = vmcb.control.exit_int_info;
+                if (exit_int & EVENT_INJ_VALID) != 0
+                    && (vmcb.control.event_inj & EVENT_INJ_VALID) == 0
+                {
+                    let int_type = (exit_int >> 8) & 0x7;
+                    if int_type == 0 || int_type == 2 || int_type == 3 {
+                        vmcb.control.event_inj = exit_int;
+                    }
+                }
+            }
+
+            fast_iters += 1;
+            let handled_in_loop = if fast_iters < MAX_COALESCED_EXITS {
+                match exit_code {
+                    VMEXIT_VINTR => {
+                        self.vmcb_mut().control.intercepts_1 &= !INTERCEPT_VINTR;
+                        true
+                    }
+                    VMEXIT_CPUID => {
+                        let func = self.gprs[GPR_RAX] as u32;
+                        let index = self.gprs[GPR_RCX] as u32;
+                        let (eax, ebx, ecx, edx) = self.lookup_cpuid(func, index);
+                        let rax_new = eax as u64;
+                        self.gprs[GPR_RAX] = rax_new;
+                        self.gprs[GPR_RBX] = ebx as u64;
+                        self.gprs[GPR_RCX] = ecx as u64;
+                        self.gprs[GPR_RDX] = edx as u64;
+                        let step = Self::insn_step(self.vmcb(), 2);
+                        let vmcb = self.vmcb_mut();
+                        vmcb.save.rax = rax_new;
+                        vmcb.save.rip = vmcb.save.rip.wrapping_add(step);
+                        vmcb.control.int_state &= !1;
+                        true
+                    }
+                    VMEXIT_VMMCALL => {
+                        let step = Self::insn_step(self.vmcb(), 3);
+                        let ret = if self.vmcb().save.cpl == 0 {
+                            (-1000i64) as u64
+                        } else {
+                            (-1i64) as u64
+                        };
+                        self.gprs[GPR_RAX] = ret;
+                        let vmcb = self.vmcb_mut();
+                        vmcb.save.rax = ret;
+                        vmcb.save.rip = vmcb.save.rip.wrapping_add(step);
+                        vmcb.control.int_state &= !1;
+                        true
+                    }
+                    VMEXIT_MSR => {
+                        let msr = self.gprs[GPR_RCX] as u32;
+                        let insn_len = Self::insn_step(self.vmcb(), 2) as u8;
+                        if (info1 & 1) != 0 {
+                            let val = ((self.gprs[GPR_RDX] & 0xffff_ffff) << 32)
+                                | (self.gprs[GPR_RAX] & 0xffff_ffff);
+                            if lapic.try_wrmsr_local_fast(msr, val) {
+                                self.advance_rip(insn_len);
+                                true
+                            } else if msr == MSR_IA32_EFER {
+                                let pg = (self.vmcb().save.cr0 & (1 << 31)) != 0;
+                                let mut new_efer = val & !(EFER_SVME | EFER_LMA);
+                                if pg && (new_efer & EFER_LME) != 0 {
+                                    new_efer |= EFER_LMA;
+                                }
+                                self.guest_efer = new_efer;
+                                let vmcb = self.vmcb_mut();
+                                vmcb.save.efer = new_efer | EFER_SVME;
+                                vmcb.save.rip = vmcb.save.rip.wrapping_add(insn_len as u64);
+                                vmcb.control.int_state &= !1;
+                                self.clean_mask &= !VMCB_CLEAN_CRX;
+                                true
+                            } else if msr == MSR_PAT {
+                                let vmcb = self.vmcb_mut();
+                                vmcb.save.g_pat = val;
+                                vmcb.save.rip = vmcb.save.rip.wrapping_add(insn_len as u64);
+                                vmcb.control.int_state &= !1;
+                                self.clean_mask &= !VMCB_CLEAN_NPT;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if let Some(val) = lapic.try_rdmsr(msr) {
+                            self.complete_rdmsr(val, insn_len);
+                            true
+                        } else {
+                            match msr {
+                                MSR_IA32_EFER => {
+                                    self.complete_rdmsr(self.guest_efer, insn_len);
+                                    true
+                                }
+                                MSR_PAT => {
+                                    let pat = self.vmcb().save.g_pat;
+                                    self.complete_rdmsr(pat, insn_len);
+                                    true
+                                }
+                                MSR_TSC_AUX => {
+                                    self.complete_rdmsr(self.guest_tsc_aux, insn_len);
+                                    true
+                                }
+                                MSR_IA32_TSC => {
+                                    let tsc = crate::arch::time::rdtsc_now()
+                                        .wrapping_add(self.guest_tsc_offset);
+                                    self.complete_rdmsr(tsc, insn_len);
+                                    true
+                                }
+                                MSR_IA32_TSC_ADJUST => {
+                                    self.complete_rdmsr(self.guest_tsc_adjust, insn_len);
+                                    true
+                                }
+                                _ => false,
+                            }
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            if !handled_in_loop {
+                break;
+            }
+
+            // Re-prepare VMCB control fields for the next coalesced `VMRUN`.
+            let rax = self.gprs[GPR_RAX];
+            let rsp = self.gprs[GPR_RSP];
+            let mut clean_mask = self.clean_mask;
+            let last_i1 = self.last_intercepts_1;
+            let new_i1 = {
+                let vmcb = self.vmcb_mut();
+                vmcb.save.rax = rax;
+                vmcb.save.rsp = rsp;
+                vmcb.control.tlb_ctl = 0;
+
+                let tpr_cr8 = (lapic.tpr() as u32) & 0xf;
+                let mut int_ctl = V_INTR_MASKING | tpr_cr8;
+
+                if (vmcb.control.event_inj & EVENT_INJ_VALID) == 0 {
+                    let in_shadow = (vmcb.control.int_state & 1) != 0;
+                    let guest_if = (vmcb.save.rflags & (1 << 9)) != 0 && !in_shadow;
+                    let (inject_vec, need_window) = lapic.pop_injectable_interrupt(guest_if);
+                    if let Some(vec) = inject_vec {
+                        vmcb.control.event_inj = EVENT_INJ_VALID | EVENT_TYPE_INTR | (vec as u64);
+                    }
+                    if need_window {
+                        vmcb.control.intercepts_1 |= INTERCEPT_VINTR;
+                        int_ctl |= V_IRQ | V_IGN_TPR | V_INTR_PRIO_MAX;
+                    } else {
+                        vmcb.control.intercepts_1 &= !INTERCEPT_VINTR;
+                    }
+                } else {
+                    vmcb.control.intercepts_1 &= !INTERCEPT_VINTR;
+                }
+                let cur_i1 = vmcb.control.intercepts_1;
+                if cur_i1 != last_i1 {
+                    clean_mask &= !VMCB_CLEAN_I;
+                }
+                vmcb.control.clean_bits = clean_mask;
+                vmcb.control.int_ctl = int_ctl;
+                cur_i1
+            };
+            self.clean_mask = clean_mask;
+            self.last_intercepts_1 = new_i1;
+        }
+
+        unsafe {
+            core::arch::asm!(
+                "vmsave rax",
+                "mov rax, {host}",
+                "vmload rax",
+                in("rax") vmcb_pa,
+                host = in(reg) host_vmsave_pa,
+                options(nostack, preserves_flags)
+            );
         }
 
         thread.process_stats.stop_cpu_usage_uspace();
@@ -1137,19 +1433,6 @@ impl SvmVcpu {
         // Any host IRQ that caused VMEXIT_INTR vectors cleanly right here.
         unsafe {
             core::arch::asm!("stgi", options(nomem, nostack));
-        }
-
-        // Preserve any interrupted event vectoring across intercepts (e.g., NPF during IDT push).
-        {
-            let vmcb = self.vmcb_mut();
-            let exit_int = vmcb.control.exit_int_info;
-            if (exit_int & EVENT_INJ_VALID) != 0 && (vmcb.control.event_inj & EVENT_INJ_VALID) == 0
-            {
-                let int_type = (exit_int >> 8) & 0x7;
-                if int_type == 0 || int_type == 2 || int_type == 3 {
-                    vmcb.control.event_inj = exit_int;
-                }
-            }
         }
 
         let (exit_code, info1, info2) = {
@@ -1260,6 +1543,7 @@ impl SvmVcpu {
                             vmcb.save.efer = new_efer | EFER_SVME;
                             vmcb.save.rip = vmcb.save.rip.wrapping_add(insn_len as u64);
                             vmcb.control.int_state &= !1;
+                            self.clean_mask &= !VMCB_CLEAN_CRX;
                             Ok(FastExit::EmulateHandled)
                         }
                         MSR_PAT => {
@@ -1267,6 +1551,7 @@ impl SvmVcpu {
                             vmcb.save.g_pat = val;
                             vmcb.save.rip = vmcb.save.rip.wrapping_add(insn_len as u64);
                             vmcb.control.int_state &= !1;
+                            self.clean_mask &= !VMCB_CLEAN_NPT;
                             Ok(FastExit::EmulateHandled)
                         }
                         MSR_TSC_AUX => {
@@ -1280,6 +1565,7 @@ impl SvmVcpu {
                             self.guest_tsc_offset = new_off;
                             self.guest_tsc_adjust = self.guest_tsc_adjust.wrapping_add(delta);
                             self.vmcb_mut().control.tsc_offset = new_off;
+                            self.clean_mask &= !VMCB_CLEAN_I;
                             self.advance_rip(insn_len);
                             Ok(FastExit::EmulateHandled)
                         }
@@ -1288,6 +1574,7 @@ impl SvmVcpu {
                             self.guest_tsc_adjust = val;
                             self.guest_tsc_offset = self.guest_tsc_offset.wrapping_add(delta);
                             self.vmcb_mut().control.tsc_offset = self.guest_tsc_offset;
+                            self.clean_mask &= !VMCB_CLEAN_I;
                             self.advance_rip(insn_len);
                             Ok(FastExit::EmulateHandled)
                         }
@@ -1338,6 +1625,7 @@ impl SvmVcpu {
                 if valid {
                     self.guest_xcr0 = val;
                     unsafe { xsetbv_raw(0, val) };
+                    crate::vmm::vcpu_thread::record_active_xcr0(val);
                     self.advance_rip(insn_len);
                 } else {
                     self.inject_gp0();

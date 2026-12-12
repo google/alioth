@@ -290,6 +290,10 @@ const TLB_OWNER_SLOTS: usize = 4096;
 
 static CPU_VMXON_PA: [AtomicU64; MAX_CPUS as usize] =
     [const { AtomicU64::new(0) }; MAX_CPUS as usize];
+static CPU_HOST_TSC_AUX: [AtomicU64; MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; MAX_CPUS as usize];
+static CPU_CUR_TSC_AUX: [AtomicU64; MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; MAX_CPUS as usize];
 static NEXT_VMX_VCPU_UID: AtomicU64 = AtomicU64::new(1);
 static NEXT_VPID: AtomicU32 = AtomicU32::new(1);
 static VPID_OWNERS: [[AtomicU64; TLB_OWNER_SLOTS]; MAX_CPUS as usize] =
@@ -784,6 +788,9 @@ fn ensure_cpu_vmx_enabled(ctls: &VmxControlConfig) -> HvResult<()> {
         return Err(e);
     }
 
+    let host_tsc_aux = rdmsr(MSR_TSC_AUX);
+    CPU_HOST_TSC_AUX[cpu].store(host_tsc_aux, Ordering::Relaxed);
+    CPU_CUR_TSC_AUX[cpu].store(host_tsc_aux, Ordering::Relaxed);
     CPU_VMXON_PA[cpu].store(vmxon_pa, Ordering::Release);
     Ok(())
 }
@@ -1390,6 +1397,14 @@ impl VmxVcpu {
 
     pub fn on_schedule_out(&mut self) {
         let cur_cpu = current_cpu() as u32;
+        let cpu_idx = cur_cpu as usize;
+        if CPU_VMXON_PA[cpu_idx].load(Ordering::Relaxed) != 0 {
+            let host = CPU_HOST_TSC_AUX[cpu_idx].load(Ordering::Relaxed);
+            if CPU_CUR_TSC_AUX[cpu_idx].load(Ordering::Relaxed) != host {
+                wrmsr(MSR_TSC_AUX, host);
+                CPU_CUR_TSC_AUX[cpu_idx].store(host, Ordering::Relaxed);
+            }
+        }
         if self.loaded_on_cpu == Some(cur_cpu) {
             self.sync_guest_state(STALE_ALL);
             x86_64::instructions::interrupts::without_interrupts(|| {
@@ -2331,10 +2346,13 @@ impl VmxVcpu {
             wrmsr(MSR_KERNEL_GS_BASE, self.kernel_gs_base);
         }
 
-        let host_tsc_aux = rdmsr(MSR_TSC_AUX);
-        if host_tsc_aux != self.tsc_aux {
+        let cpu_idx = cur_cpu as usize;
+        if CPU_CUR_TSC_AUX[cpu_idx].load(Ordering::Relaxed) != self.tsc_aux {
             wrmsr(MSR_TSC_AUX, self.tsc_aux);
+            CPU_CUR_TSC_AUX[cpu_idx].store(self.tsc_aux, Ordering::Relaxed);
         }
+
+        lapic.sync_pv_eoi_to_guest(stage2);
 
         let launched = u64::from(self.launched);
         let enter_rc = unsafe {
@@ -2346,9 +2364,7 @@ impl VmxVcpu {
             load_idt(&host_idt);
         }
 
-        if host_tsc_aux != self.tsc_aux {
-            wrmsr(MSR_TSC_AUX, host_tsc_aux);
-        }
+        lapic.sync_pv_eoi_from_guest(stage2);
 
         self.cr2 = read_cr2();
         if self.cr2 != host_cr2 {
@@ -2665,6 +2681,7 @@ impl VmxVcpu {
                 if valid {
                     self.guest_xcr0 = val;
                     unsafe { xsetbv_raw(0, val) };
+                    crate::vmm::vcpu_thread::record_active_xcr0(val);
                     self.advance_rip(insn_len);
                 } else {
                     self.inject_gp0();

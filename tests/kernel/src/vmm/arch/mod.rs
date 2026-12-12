@@ -210,7 +210,7 @@ impl ArchVcpu {
 
     pub fn on_schedule_out(&mut self) {
         match self {
-            Self::Svm(_) => {}
+            Self::Svm(v) => v.on_schedule_out(),
             Self::Vmx(v) => v.on_schedule_out(),
         }
     }

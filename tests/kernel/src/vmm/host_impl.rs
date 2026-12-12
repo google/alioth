@@ -341,12 +341,13 @@ impl VmmHostCore for MotorHvCore {
             0x0000_004d,
         );
         // KVM_FEATURE_CLOCKSOURCE (0) | KVM_FEATURE_NOP_IO_DELAY (1)
-        // | KVM_FEATURE_CLOCKSOURCE2 (3) | KVM_FEATURE_CLOCKSOURCE_STABLE_BIT (24)
+        // | KVM_FEATURE_CLOCKSOURCE2 (3) | KVM_FEATURE_PV_EOI (6)
+        // | KVM_FEATURE_CLOCKSOURCE_STABLE_BIT (24)
         push_cpuid(
             &mut leaves,
             0x4000_0001,
             None,
-            (1 << 0) | (1 << 1) | (1 << 3) | (1 << 24),
+            (1 << 0) | (1 << 1) | (1 << 3) | (1 << 6) | (1 << 24),
             0,
             0,
             0,

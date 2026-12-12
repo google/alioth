@@ -1,7 +1,7 @@
 // Kernel-only vCPU `process::Thread` execution loop (`VcpuRunner`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use vmm_core::host::abi::{
     BridgeShm, CoreToIoEntry, PushOutcome, VcpuCommPage, VmEntryAbi, VmExitAbi, CORE_MSG_SERIAL_TX,
@@ -9,6 +9,7 @@ use vmm_core::host::abi::{
 };
 use vmm_core::host::{HvError, MpState, VmAction, VmEntry, VmExit};
 
+use crate::config::MAX_CPUS;
 use crate::mm::PAGING_DIRECT_MAP_OFFSET;
 use crate::uspace::process::{Thread, VcpuThreadHandler};
 use crate::util::SpinLock;
@@ -19,6 +20,34 @@ use super::stage2::Stage2Mmu;
 use super::wasm_runtime::{MotorWasmRuntime, VcpuWasmWorker};
 
 const HOST_XCR0: u64 = 0x7;
+
+/// Per-pCPU lazy FPU owner (vCPU `ThreadId::as_u64()`, or `0` when host/userspace owns FPU).
+static CPU_FPU_OWNER_TID: [AtomicU64; MAX_CPUS as usize] =
+    [const { AtomicU64::new(0) }; MAX_CPUS as usize];
+/// Per-pCPU currently loaded hardware `XCR0` value (starts at `HOST_XCR0`).
+static CPU_ACTIVE_XCR0: [AtomicU64; MAX_CPUS as usize] =
+    [const { AtomicU64::new(HOST_XCR0) }; MAX_CPUS as usize];
+
+/// Ensures host `XCR0` (`0x7`) is active and invalidates any cached guest FPU ownership
+/// on the current pCPU before returning to a non-vCPU userspace thread.
+#[inline]
+pub fn ensure_host_fpu_state() {
+    let cpu = crate::arch::current_cpu() as usize;
+    if CPU_FPU_OWNER_TID[cpu].load(Ordering::Relaxed) != 0 {
+        CPU_FPU_OWNER_TID[cpu].store(0, Ordering::Relaxed);
+    }
+    if CPU_ACTIVE_XCR0[cpu].load(Ordering::Relaxed) != HOST_XCR0 {
+        unsafe { xsetbv_raw(0, HOST_XCR0) };
+        CPU_ACTIVE_XCR0[cpu].store(HOST_XCR0, Ordering::Relaxed);
+    }
+}
+
+/// Records that the current pCPU updated hardware `XCR0` via guest `XSETBV`.
+#[inline]
+pub fn record_active_xcr0(val: u64) {
+    let cpu = crate::arch::current_cpu() as usize;
+    CPU_ACTIVE_XCR0[cpu].store(val, Ordering::Relaxed);
+}
 
 /// Field drop order is load-bearing: `vcpu_wasm` (`Store` + `Instance`) drops BEFORE `wasm`.
 pub struct VcpuRunner {
@@ -52,27 +81,45 @@ impl VcpuRunner {
     #[inline]
     fn on_schedule_in(&self, thread: &Thread) {
         let cpu = crate::arch::current_cpu();
+        let cpu_idx = cpu as usize;
+        let tid = thread.tid().as_u64();
         thread.set_last_cpu(cpu);
         self.slot.lapic.set_on_cpu(Some(cpu as u32));
-        // Always execute XRSTOR with full host XCR0 (0x7) before narrowing to guest XCR0.
-        thread.tcb_xrstor();
         let gx = self.slot.arch.lock(line!()).guest_xcr0();
-        if gx != HOST_XCR0 {
+        if CPU_FPU_OWNER_TID[cpu_idx].load(Ordering::Relaxed) != tid {
+            // Always execute XRSTOR with full host XCR0 (0x7) before narrowing to guest XCR0.
+            if CPU_ACTIVE_XCR0[cpu_idx].load(Ordering::Relaxed) != HOST_XCR0 {
+                unsafe { xsetbv_raw(0, HOST_XCR0) };
+                CPU_ACTIVE_XCR0[cpu_idx].store(HOST_XCR0, Ordering::Relaxed);
+            }
+            thread.tcb_xrstor();
+            CPU_FPU_OWNER_TID[cpu_idx].store(tid, Ordering::Relaxed);
+        }
+        if CPU_ACTIVE_XCR0[cpu_idx].load(Ordering::Relaxed) != gx {
             unsafe { xsetbv_raw(0, gx) };
+            CPU_ACTIVE_XCR0[cpu_idx].store(gx, Ordering::Relaxed);
         }
     }
 
     #[inline]
     fn on_schedule_out(&self, thread: &Thread) {
-        {
+        let gx = {
             let mut arch = self.slot.arch.lock(line!());
-            if arch.guest_xcr0() != HOST_XCR0 {
-                unsafe { xsetbv_raw(0, HOST_XCR0) };
-            }
+            let gx = arch.guest_xcr0();
             arch.on_schedule_out();
+            gx
+        };
+        // Save guest FPU state in case this vCPU migrates while asleep, without widening
+        // XCR0 (avoiding an L0 XSETBV VMEXIT on every HLT): `xsave` saves all enabled
+        // components when SSE is enabled in XCR0 (`gx & 0x2 != 0`), while `fxsave64`
+        // preserves x87+SSE into the XSAVE area directly when `gx == 0x1` (AVX disabled).
+        if (gx & 0x2) != 0 {
+            thread.tcb_xsave();
+        } else {
+            thread.tcb_fxsave_xstate();
         }
-        thread.tcb_xsave();
         self.slot.lapic.set_on_cpu(None);
+        crate::sched::clear_tickless_vcpu();
     }
 
     fn terminate_vm_and_exit(&self, thread: &Thread) -> ! {
@@ -89,6 +136,7 @@ impl VcpuRunner {
             self.hv.signal_shutdown();
         }
         self.on_schedule_out(thread);
+        ensure_host_fpu_state();
         thread.finish()
     }
 
@@ -132,6 +180,7 @@ impl VcpuThreadHandler for VcpuRunner {
         loop {
             if self.hv.shutting_down.load(Ordering::Acquire) {
                 self.on_schedule_out(thread);
+                ensure_host_fpu_state();
                 thread.finish();
             }
 
@@ -198,6 +247,10 @@ impl VcpuThreadHandler for VcpuRunner {
                     as *mut VcpuCommPage)
             };
 
+            if self.slot.lapic.needs_pv_eoi_refresh(&self.hv.stage2) {
+                self.slot.lapic.refresh_pv_eoi_cache(&self.hv.stage2);
+            }
+
             let fast_exit = {
                 let mut arch = self.slot.arch.lock(line!());
                 arch.enter_guest(thread, &self.slot.lapic, &self.hv.stage2, comm)
@@ -206,10 +259,15 @@ impl VcpuThreadHandler for VcpuRunner {
             let fast_exit = match fast_exit {
                 Ok(ex) => ex,
                 Err(err) => {
+                    crate::sched::exit_tickless_vcpu_and_arm_tick();
                     log::error!("vcpu {} enter_guest failed: {err:?}", self.vcpu_id);
                     self.terminate_vm_and_exit(thread);
                 }
             };
+
+            if !matches!(fast_exit, FastExit::Hlt) {
+                crate::sched::exit_tickless_vcpu_and_arm_tick();
+            }
 
             match fast_exit {
                 FastExit::HostIntr | FastExit::Cpuid | FastExit::EmulateHandled => {}
@@ -223,6 +281,8 @@ impl VcpuThreadHandler for VcpuRunner {
                 }
                 FastExit::MsrRead { msr, insn_len } => {
                     if let Some(val) = self.slot.lapic.try_rdmsr(msr) {
+                        self.slot.arch.lock(line!()).complete_rdmsr(val, insn_len);
+                    } else if let Some(val) = self.slot.lapic.try_rdmsr_pv_eoi(msr) {
                         self.slot.arch.lock(line!()).complete_rdmsr(val, insn_len);
                     } else if let Some(val) = self.hv.pvclock.try_rdmsr(self.vcpu_id as usize, msr)
                     {
@@ -254,6 +314,15 @@ impl VcpuThreadHandler for VcpuRunner {
                     if let Some(ipi_action) = self.slot.lapic.try_wrmsr(msr, val) {
                         self.slot.arch.lock(line!()).advance_rip(insn_len);
                         self.hv.dispatch_ipi(self.vcpu_id, ipi_action);
+                    } else if let Some(pv_res) =
+                        self.slot.lapic.try_wrmsr_pv_eoi(msr, val, &self.hv.stage2)
+                    {
+                        let mut arch = self.slot.arch.lock(line!());
+                        if pv_res.is_ok() {
+                            arch.advance_rip(insn_len);
+                        } else {
+                            arch.inject_gp0();
+                        }
                     } else if self.hv.pvclock.try_wrmsr(
                         self.vcpu_id as usize,
                         msr,
@@ -292,6 +361,7 @@ impl VcpuThreadHandler for VcpuRunner {
                         let byte = [val as u8];
                         let Some(should_wake) = self.push_serial_tx_chunk(thread, &byte) else {
                             self.on_schedule_out(thread);
+                            ensure_host_fpu_state();
                             thread.finish();
                         };
                         self.slot.arch.lock(line!()).advance_rip(insn_len);
@@ -358,6 +428,7 @@ impl VcpuThreadHandler for VcpuRunner {
                         self.slot.arch.lock(line!()).inject_gp0();
                     } else if !self.handle_debugcon_string_out(thread, addr_size, rep, insn_len) {
                         self.on_schedule_out(thread);
+                        ensure_host_fpu_state();
                         thread.finish();
                     }
                 }

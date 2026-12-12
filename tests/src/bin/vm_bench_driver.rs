@@ -63,6 +63,8 @@ struct Args {
     linux_kernel: PathBuf,
     linux_initrd: PathBuf,
     pvh_image: Option<PathBuf>,
+    #[allow(dead_code)]
+    profile: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -102,6 +104,7 @@ fn parse_args() -> Result<Args, String> {
     let mut linux_kernel: Option<PathBuf> = None;
     let mut linux_initrd: Option<PathBuf> = None;
     let mut pvh_image: Option<PathBuf> = None;
+    let mut profile = false;
 
     let mut i = 0;
     while i < raw.len() {
@@ -166,6 +169,7 @@ fn parse_args() -> Result<Args, String> {
                     pvh_image = Some(PathBuf::from(v));
                 }
             }
+            "--profile" => profile = true,
             other => return Err(format!("unknown argument '{other}'")),
         }
         i += 1;
@@ -185,6 +189,7 @@ fn parse_args() -> Result<Args, String> {
         linux_kernel: linux_kernel.ok_or("missing --linux-kernel")?,
         linux_initrd: linux_initrd.ok_or("missing --linux-initrd")?,
         pvh_image,
+        profile,
     })
 }
 
@@ -316,6 +321,134 @@ struct L1Sampler {
     cpu: moto_sys::stats::CpuStatsV1,
     base_wall_tsc: u64,
     base_idle_tsc: u64,
+}
+
+#[cfg(target_os = "motor")]
+struct MotorProfileSnap {
+    per_pid: Vec<(u64, String, u64, u64, u64, u64)>, // (pid, name, kern_tsc, user_tsc, waits, wakes)
+    metrics: Vec<(String, u64)>,
+}
+
+#[cfg(target_os = "motor")]
+fn capture_motor_profile(cpu: &mut moto_sys::stats::CpuStatsV1) -> MotorProfileSnap {
+    cpu.tick();
+    let mut infos = vec![moto_sys::stats::ProcessInfoV1::default(); 64];
+    let ninfo = moto_sys::stats::ProcessInfoV1::list(0, &mut infos).unwrap_or(0);
+    let name_of = |pid: u64| -> String {
+        if pid == 0 {
+            return "idle".to_string();
+        }
+        if pid == 1 {
+            return "kernel".to_string();
+        }
+        for info in &infos[..ninfo] {
+            if info.pid == pid {
+                return info.debug_name().to_string();
+            }
+        }
+        "?".to_string()
+    };
+
+    let mut descs = vec![moto_sys::stats::MetricDescWire::new(0, ""); 128];
+    let mut vals = vec![moto_sys::stats::MetricEntry::default(); 128];
+    let nd = moto_sys::SysRay::query_stats_describe(&mut descs)
+        .map(|(n, _)| n)
+        .unwrap_or(0);
+    let id_of = |target: &str| -> Option<u32> {
+        descs[..nd]
+            .iter()
+            .find(|d| d.name_str() == target)
+            .map(|d| d.metric)
+    };
+    let wait_id = id_of("sys_cpu_waits");
+    let wake_id = id_of("sys_cpu_wakes");
+
+    let mut per_pid = Vec::new();
+    for info in &infos[..ninfo] {
+        let pid = info.pid;
+        let mut k = 0u64;
+        let mut u = 0u64;
+        for idx in 0..(cpu.num_entries() as usize) {
+            let entry = cpu.entry(idx);
+            if entry.pid == pid {
+                for pc in entry.percpu_entries {
+                    k = k.saturating_add(pc.kernel);
+                    u = u.saturating_add(pc.uspace);
+                }
+                break;
+            }
+        }
+        let mut waits = 0u64;
+        let mut wakes = 0u64;
+        if let Ok((nv, _)) = moto_sys::SysRay::query_stats(pid, &mut vals) {
+            for v in &vals[..nv] {
+                if Some(v.metric) == wait_id {
+                    waits = v.value;
+                } else if Some(v.metric) == wake_id {
+                    wakes = v.value;
+                }
+            }
+        }
+        per_pid.push((pid, name_of(pid), k, u, waits, wakes));
+    }
+
+    let mut metrics = Vec::new();
+    if let Ok((nv, _)) = moto_sys::SysRay::query_stats(moto_sys::stats::PID_KERNEL, &mut vals) {
+        for v in &vals[..nv] {
+            if let Some(d) = descs[..nd].iter().find(|d| d.metric == v.metric) {
+                metrics.push((d.name_str().to_string(), v.value));
+            }
+        }
+    }
+    MotorProfileSnap { per_pid, metrics }
+}
+
+#[cfg(target_os = "motor")]
+fn print_motor_profile_delta(label: &str, a: &MotorProfileSnap, b: &MotorProfileSnap) {
+    let tsc_in_sec = moto_sys::KernelStaticPage::get().tsc_in_sec.max(1) as f64;
+    for (pid, name, bk, bu, bwa, bwk) in &b.per_pid {
+        let (ak, au, awa, awk) = a
+            .per_pid
+            .iter()
+            .find(|(p, ..)| p == pid)
+            .map(|&(_, _, k, u, wa, wk)| (k, u, wa, wk))
+            .unwrap_or((0, 0, 0, 0));
+        let dk_ms = (bk.saturating_sub(ak) as f64) * 1000.0 / tsc_in_sec;
+        let du_ms = (bu.saturating_sub(au) as f64) * 1000.0 / tsc_in_sec;
+        let dwa = bwa.saturating_sub(awa);
+        let dwk = bwk.saturating_sub(awk);
+        if dk_ms >= 0.5 || du_ms >= 0.5 || dwa > 0 || dwk > 0 {
+            println!(
+                "BENCH_PROFILE_{label}_PID pid={pid} name={name:?} kern_ms={dk_ms:.1} user_ms={du_ms:.1} waits={dwa} wakes={dwk}"
+            );
+        }
+    }
+    let mut mline = String::new();
+    for (name, bv) in &b.metrics {
+        let av = a
+            .metrics
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| *v)
+            .unwrap_or(0);
+        let d = bv.saturating_sub(av);
+        if d > 0
+            && (name.contains("poll")
+                || name.contains("irq")
+                || name.contains("wait")
+                || name.contains("wake")
+                || name.contains("ipi")
+                || name.contains("placement")
+                || name.contains("yield")
+                || name.contains("switch")
+                || name.contains("tlb")
+                || name.contains("sys_"))
+        {
+            mline.push_str(&format!(" {name}={d}"));
+        }
+    }
+    println!("BENCH_PROFILE_{label}_METRICS{mline}");
+    let _ = io::stdout().flush();
 }
 
 #[cfg(target_os = "motor")]
@@ -559,7 +692,10 @@ fn run_phase(
             cmd.arg("--airlock");
         } else {
             // CAP_VMM | CAP_FS_WRITE | CAP_NET | CAP_INTERACTIVE | CAP_SPAWN
-            cmd.env("MOTOR_OS_CAPS", "0x4344");
+            // Decline session terminal forwarding for piped background VM children so
+            // Motor OS rt.vdso does not spawn competing 1 ms-polling terminal relays.
+            cmd.env("MOTOR_OS_CAPS", "0x4344")
+                .env("MOTURUS_STDIO_NO_TERMINAL", "true");
         }
         cmd.arg("-c")
             .arg(&toml_paths[i])
@@ -759,6 +895,10 @@ fn run_phase(
     thread::sleep(Duration::from_millis(500));
 
     let steady_start = sampler.sample();
+    #[cfg(target_os = "motor")]
+    let prof_steady_start = args
+        .profile
+        .then(|| capture_motor_profile(&mut sampler.cpu));
     let t_steady_start = Instant::now();
     println!(
         "BENCH_PHASE_SAMPLE_START phase={phase} sample_secs={}",
@@ -776,6 +916,10 @@ fn run_phase(
     }
 
     let steady_end = sampler.sample();
+    #[cfg(target_os = "motor")]
+    let prof_steady_end = prof_steady_start
+        .as_ref()
+        .map(|_| capture_motor_profile(&mut sampler.cpu));
     let steady_wall_us = t_steady_start.elapsed().as_micros();
     let mut alive = 0usize;
     for vm in &mut vms {
@@ -807,6 +951,11 @@ fn run_phase(
         steady_mem_delta_kib,
     );
     let _ = io::stdout().flush();
+
+    #[cfg(target_os = "motor")]
+    if let (Some(ps), Some(pe)) = (prof_steady_start.as_ref(), prof_steady_end.as_ref()) {
+        print_motor_profile_delta(&format!("{phase}_STEADY"), ps, pe);
+    }
 
     if alive != n {
         for vm in &mut vms {

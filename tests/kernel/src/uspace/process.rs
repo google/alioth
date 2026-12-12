@@ -1355,6 +1355,16 @@ impl Thread {
         tcb.xsave();
     }
 
+    /// Saves x87+SSE state via `fxsave64` into `self.tcb.xsave` without widening `XCR0`.
+    pub fn tcb_fxsave_xstate(&self) {
+        let tcb = unsafe {
+            (core::ptr::addr_of!(self.tcb) as *mut ThreadControlBlock)
+                .as_mut()
+                .unwrap()
+        };
+        tcb.fxsave_xstate();
+    }
+
     /// Restores extended FP/SIMD state from `self.tcb.xsave` (must be called by `self` on-CPU).
     pub fn tcb_xrstor(&self) {
         self.tcb.xrstor();
@@ -2475,7 +2485,9 @@ impl Thread {
             *status = ThreadStatus::Live(LiveThreadStatus::Runnable(nr, op));
 
             self.timed_out.store(true, Ordering::Release);
-            self.post_wake_locked(false);
+            let aff = self.get_cpu_affinity();
+            let this_cpu = aff == uCpus::MAX || aff == current_cpu();
+            self.post_wake_locked(this_cpu);
         }
     }
 

@@ -126,8 +126,9 @@ struct Scheduler {
     // True while this idle CPU polls `wake` before halting; wake() then
     // skips the IPI (see halt_poll).
     polling: AtomicBool,
-    // Consecutive polls that expired without a wake.
-    poll_misses: AtomicU32,
+    // Adaptive halt-poll window (nanoseconds, 0 or HALT_POLL_MIN_NS..=HALT_POLL_MAX_NS).
+    // Grows when HLT sleeps end within HALT_POLL_MAX_NS; shrinks on poll miss or long sleep.
+    poll_window_ns: u64,
 
     local_queue: SpinLock<VecDeque<Job>>,
 
@@ -159,7 +160,7 @@ impl Scheduler {
             queue_length: AtomicU32::new(0),
             idle: AtomicBool::new(false),
             polling: AtomicBool::new(false),
-            poll_misses: AtomicU32::new(0),
+            poll_window_ns: 0,
             local_queue: SpinLock::new(VecDeque::with_capacity(INITIAL_QUEUE_SIZE)),
             timers: Timers::new(),
 
@@ -288,16 +289,15 @@ impl Scheduler {
     // those four accesses are SeqCst: with weaker ones both sides can read
     // stale values and the wake is lost until the next interrupt. The
     // loop's loads only need eventual visibility.
-    fn halt_poll(&self) -> bool {
-        if HALT_POLL.is_zero() || self.wake.load(Ordering::Acquire) {
+    fn halt_poll(&mut self) -> bool {
+        if self.poll_window_ns == 0
+            || self.wake.load(Ordering::Acquire)
+            || GLOBAL_QUEUE_LENGTH.load(Ordering::Relaxed) != 0
+        {
             return false;
         }
-        let window = if self.poll_misses.load(Ordering::Relaxed) >= HALT_POLL_IDLE_AFTER {
-            HALT_POLL_IDLE
-        } else {
-            HALT_POLL
-        };
-        let deadline = (Instant::now() + window).as_u64();
+        let deadline = (Instant::now() + core::time::Duration::from_nanos(self.poll_window_ns))
+            .as_u64();
         self.idle.store(true, Ordering::Release);
         self.polling.store(true, Ordering::Release);
         let mut hit = false;
@@ -315,14 +315,29 @@ impl Scheduler {
         self.polling.store(false, Ordering::SeqCst);
         self.idle.store(false, Ordering::Release);
         let metric = if hit {
-            self.poll_misses.store(0, Ordering::Relaxed);
             crate::xray::stats::MetricType::SchedPollHit
         } else {
-            self.poll_misses.fetch_add(1, Ordering::Relaxed);
+            let next = self.poll_window_ns >> 1;
+            self.poll_window_ns = if next < HALT_POLL_MIN_NS { 0 } else { next };
             crate::xray::stats::MetricType::SchedPollMiss
         };
         crate::xray::stats::kernel_stats().adjust_metric(metric, 1);
         hit
+    }
+
+    #[inline]
+    fn update_poll_window_after_hlt(&mut self, sleep_tsc: u64) {
+        let sleep_ns = crate::arch::time::tsc_delta_to_nanos(sleep_tsc);
+        if sleep_ns > 0 && sleep_ns <= HALT_POLL_MAX_NS {
+            self.poll_window_ns = if self.poll_window_ns == 0 {
+                HALT_POLL_MIN_NS
+            } else {
+                (self.poll_window_ns.saturating_mul(2)).min(HALT_POLL_MAX_NS)
+            };
+        } else if self.poll_window_ns != 0 {
+            let next = self.poll_window_ns >> 1;
+            self.poll_window_ns = if next < HALT_POLL_MIN_NS { 0 } else { next };
+        }
     }
 
     fn local_wake(&self) {
@@ -388,14 +403,19 @@ impl Scheduler {
     // happen: PERCPU_TIMERS may only hold a future deadline if the hardware
     // timer is actually armed for it.
     fn program_idle_timer(&self) {
-        if self.cpu == crate::arch::bsp() {
-            return;
-        }
-
         let percpu_timer = PERCPU_TIMERS.get_per_cpu();
         // Instant::nan() is raw TSC zero, and writing zero to the TSC-deadline
         // MSR disarms the timer, so set_timer(nan) means "no timer IRQs at all".
-        let deadline = self.timers.next_deadline().unwrap_or(Instant::nan());
+        // On the BSP, keep a 1 Hz housekeeping wake for `update_system_time()`
+        // (and debug watchdog scans) rather than firing every 10 ms while idle.
+        let mut deadline = self.timers.next_deadline().unwrap_or(Instant::nan());
+        if self.cpu == crate::arch::bsp() {
+            let sys_due = Instant::from_u64(LAST_SYSTEM_TIME_UPDATE.load(Ordering::Relaxed))
+                + SYSTEM_TIME_UPDATE_INTERVAL;
+            if deadline.is_nan() || sys_due < deadline {
+                deadline = sys_due;
+            }
+        }
         if *percpu_timer != deadline {
             crate::arch::irq::set_timer(deadline);
             *percpu_timer = deadline;
@@ -466,8 +486,6 @@ impl Scheduler {
                 let maybe_job = self.local_queue.lock(line!()).pop_front();
                 if let Some(job) = maybe_job {
                     self.queue_length.fetch_sub(1, Ordering::Relaxed);
-                    // A CPU that runs jobs keeps the full poll window.
-                    self.poll_misses.store(0, Ordering::Relaxed);
                     job.run();
                     last_job_iter = curr_iteration;
                     continue;
@@ -478,7 +496,6 @@ impl Scheduler {
                 let maybe_job = { GLOBAL_READY_QUEUE_NORMAL.lock(line!()).pop_front() };
                 if let Some(job) = maybe_job {
                     GLOBAL_QUEUE_LENGTH.fetch_sub(1, Ordering::Relaxed);
-                    self.poll_misses.store(0, Ordering::Relaxed);
                     job.run();
                     last_job_iter = curr_iteration;
                     continue;
@@ -541,15 +558,15 @@ impl Scheduler {
                             // can be reprogrammed without racing on_timer_irq().
                             self.program_idle_timer();
                             crate::xray::tracing::trace("scheduler hlt", 0, 0, 0);
+                            let hlt_start = Instant::now().as_u64();
                             crate::xray::stats::system_stats_ref().start_cpu_usage_kernel();
                             interrupts::enable_and_hlt();
+                            let hlt_end = Instant::now().as_u64();
                             #[cfg(debug_assertions)]
-                            self.last_alive_check.store(
-                                crate::arch::time::Instant::now().as_u64(),
-                                Ordering::Release,
-                            );
+                            self.last_alive_check.store(hlt_end, Ordering::Release);
                             self.idle.store(false, Ordering::Release);
                             crate::xray::stats::system_stats_ref().stop_cpu_usage_kernel();
+                            self.update_poll_window_after_hlt(hlt_end.saturating_sub(hlt_start));
                             crate::xray::tracing::trace("scheduler hlt wake", 0, 0, 0);
                         }
                     }
@@ -648,12 +665,11 @@ fn update_system_time() {
     crate::arch::time::populate_kernel_static_page(shared_page);
 }
 
-// Guest halt polling (see Scheduler::halt_poll): how long an idle CPU polls
-// for a wake before hlt (zero disables), and the short window it drops to
-// after HALT_POLL_IDLE_AFTER polls in a row expired.
-const HALT_POLL: core::time::Duration = core::time::Duration::from_micros(200);
-const HALT_POLL_IDLE: core::time::Duration = core::time::Duration::from_micros(10);
-const HALT_POLL_IDLE_AFTER: u32 = 3;
+// Adaptive guest halt polling (see Scheduler::halt_poll): starts at 0 ns so
+// idle/timer-driven CPUs enter HLT immediately, grows up to HALT_POLL_MAX_NS
+// when real HLT sleeps end within HALT_POLL_MAX_NS, and halves on miss/long sleep.
+const HALT_POLL_MIN_NS: u64 = 10_000;
+const HALT_POLL_MAX_NS: u64 = 200_000;
 
 pub fn post(job: Job) {
     if job.cpu == uCpus::MAX {
@@ -696,11 +712,16 @@ pub fn post(job: Job) {
             }
         }
 
-        // No idle CPUs: post to the global queue. It's OK that nobody is
-        // woken, because _this_ cpu, the cpu on which this code is currently
-        // running, is not sleeping and will eventually pop the job.
+        // No idle CPUs: post to the global queue. Wake one tickless vCPU CPU
+        // (if any) so global work is not delayed until a timer fires.
         GLOBAL_READY_QUEUE_NORMAL.lock(line!()).push_back(job);
         GLOBAL_QUEUE_LENGTH.fetch_add(1, Ordering::Release);
+        for cpu in 0..num_cpus {
+            if CPU_TICKLESS_VCPU[cpu].load(Ordering::Acquire) {
+                PERCPU_SCHEDULERS.get_for_cpu(cpu as uCpus).wake();
+                break;
+            }
+        }
         crate::xray::stats::kernel_stats()
             .adjust_metric(crate::xray::stats::MetricType::PlacementQueueGlobal, 1);
     } else {
@@ -723,7 +744,6 @@ pub fn post_timer(timer: Timer) {
 
     scheduler.timers.add_timer(timer);
     maybe_program_timer(when);
-    scheduler.wake();
 }
 
 pub fn cancel_timer(timer_id: u64, cpu: uCpus) {
@@ -791,6 +811,18 @@ pub fn on_timer_irq() {
     let scheduler = PERCPU_SCHEDULERS.get_per_cpu();
     scheduler.timer_irq_tick.store(true, Ordering::Relaxed);
 
+    if scheduler.idle.load(Ordering::Relaxed) {
+        // The one-shot APIC timer just fired while this CPU was halted in
+        // `sched_loop`: hardware timer is already disarmed, and any thread
+        // subsequently scheduled will arm a preemption tick via
+        // `ensure_preemption_timer()`, while pure idle wakes (e.g. BSP 1 Hz
+        // housekeeping) reprogram the next deadline in `program_idle_timer()`
+        // without an intermediate `WRMSR(TSC_DEADLINE)`.
+        *PERCPU_TIMERS.get_per_cpu() = Instant::nan();
+        scheduler.local_wake();
+        return;
+    }
+
     let when =
         crate::arch::time::Instant::now() + core::time::Duration::from_millis(SCHED_TICK_MILLIS);
 
@@ -807,6 +839,38 @@ pub fn on_timer_irq() {
     *PERCPU_TIMERS.get_per_cpu() = when;
 
     scheduler.local_wake();
+}
+
+static CPU_TICKLESS_VCPU: [AtomicBool; crate::config::MAX_CPUS as usize] =
+    [const { AtomicBool::new(false) }; crate::config::MAX_CPUS as usize];
+
+// Called when resuming a kernel-only vCPU thread: if this non-BSP CPU has no
+// other queued work, defer arming the 10 ms preemption tick until a non-HLT
+// exit occurs so short idle timer wakeups only program `TSC_DEADLINE` once.
+pub fn enter_tickless_vcpu_if_idle_queues() {
+    let cpu = crate::arch::current_cpu();
+    if cpu != crate::arch::bsp() && this_cpu_queues_empty() {
+        CPU_TICKLESS_VCPU[cpu as usize].store(true, Ordering::Release);
+    } else {
+        ensure_preemption_timer();
+    }
+}
+
+#[inline]
+pub fn exit_tickless_vcpu_and_arm_tick() {
+    let cpu = crate::arch::current_cpu() as usize;
+    if CPU_TICKLESS_VCPU[cpu].load(Ordering::Relaxed) {
+        CPU_TICKLESS_VCPU[cpu].store(false, Ordering::Relaxed);
+        ensure_preemption_timer();
+    }
+}
+
+#[inline]
+pub fn clear_tickless_vcpu() {
+    let cpu = crate::arch::current_cpu() as usize;
+    if CPU_TICKLESS_VCPU[cpu].load(Ordering::Relaxed) {
+        CPU_TICKLESS_VCPU[cpu].store(false, Ordering::Relaxed);
+    }
 }
 
 // Called before (re)entering userspace: makes sure the preemption tick is

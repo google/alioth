@@ -286,7 +286,10 @@ impl ThreadControlBlock {
         assert!(self.in_syscall.load(Ordering::Relaxed));
 
         super::install_page_table(self.user_page_table);
-        self.restore_fp_env();
+        if !self.owner().is_vcpu() {
+            crate::vmm::vcpu_thread::ensure_host_fpu_state();
+            self.restore_fp_env();
+        }
 
         let mut ret: u64;
         let mut maybe_addr: u64;
@@ -359,6 +362,7 @@ impl ThreadControlBlock {
 
         super::install_page_table(self.user_page_table);
         self.set_fs();
+        crate::vmm::vcpu_thread::ensure_host_fpu_state();
         self.xrstor();
 
         let mut ret: u64;
@@ -465,7 +469,9 @@ impl ThreadControlBlock {
         self.owner().process_stats.start_cpu_usage_uspace(); // see tocr re: why
         debug_assert!(self.in_syscall.load(Ordering::Relaxed));
         self.owner().trace("pause", self.syscall_rsp, 0);
-        self.save_fp_env();
+        if !self.owner().is_vcpu() {
+            self.save_fp_env();
+        }
         crate::util::full_fence();
         self.validate_gs();
         unsafe {
@@ -480,7 +486,11 @@ impl ThreadControlBlock {
     #[inline(never)]
     pub fn resume(&self) -> ThreadOffCpuReason {
         self.owner().process_stats.start_cpu_usage_kernel();
-        crate::sched::ensure_preemption_timer();
+        if self.owner().is_vcpu() {
+            crate::sched::enter_tickless_vcpu_if_idle_queues();
+        } else {
+            crate::sched::ensure_preemption_timer();
+        }
         self.owner().trace("tcb::resume", self.syscall_rsp, 0);
         self.validate_rsp();
         self.check_sti();
@@ -491,7 +501,10 @@ impl ThreadControlBlock {
         // CR3 switch (W6b) — install its page table now (no-op when it is
         // already current, e.g. same-process lockstep on one CPU).
         super::install_page_table(self.user_page_table);
-        self.restore_fp_env();
+        if !self.owner().is_vcpu() {
+            crate::vmm::vcpu_thread::ensure_host_fpu_state();
+            self.restore_fp_env();
+        }
 
         // Note: we don't call self.set_fs() here because it is called
         // in syscall handler (after resume)
@@ -541,12 +554,33 @@ impl ThreadControlBlock {
             this_tcb.pf_addr = None;
             this_tcb.xsave();
         }
+        super::irq::eoi();
         crate::util::full_fence();
         preempt_current_thread_asm()
     }
 
     pub fn xsave(&mut self) {
         self.xsave.save();
+    }
+
+    /// Saves x87 + SSE state using `fxsave64` and formats the XSAVE header with
+    /// `XSTATE_BV = 0x3` (x87 | SSE), `XCOMP_BV = 0` so a subsequent `xrstor`
+    /// restores both x87 and XMM0..15 without requiring `XCR0` to be widened via
+    /// `xsetbv` first (valid when `guest_xcr0 == 0x1`, where AVX is disabled).
+    pub fn fxsave_xstate(&mut self) {
+        let base = &mut self.xsave as *mut xsave::XSave as *mut u8;
+        unsafe {
+            asm!(
+                "fxsave64 [{}]",
+                in(reg) base,
+                options(nostack, preserves_flags)
+            );
+            let hdr = base.add(512) as *mut u64;
+            core::ptr::write(hdr, 0x3u64); // XSTATE_BV = x87 | SSE
+            for i in 1..8usize {
+                core::ptr::write(hdr.add(i), 0u64);
+            }
+        }
     }
 
     pub fn xrstor(&self) {
@@ -589,6 +623,7 @@ impl ThreadControlBlock {
 
         super::install_page_table(self.user_page_table);
         self.set_fs();
+        crate::vmm::vcpu_thread::ensure_host_fpu_state();
         self.xrstor();
 
         let mut ret: u64;
@@ -652,7 +687,9 @@ impl ThreadControlBlock {
         debug_assert!(self.in_syscall.load(Ordering::Relaxed));
         self.owner()
             .trace("tcb::switch_to", next as usize as u64, 0);
-        self.save_fp_env();
+        if !self.owner().is_vcpu() {
+            self.save_fp_env();
+        }
         // ...and resume() for next. End this borrow before switching.
         {
             let next = unsafe { next.as_ref() }.unwrap();
@@ -662,7 +699,10 @@ impl ThreadControlBlock {
             next.check_sti();
             debug_assert!(next.in_syscall.load(Ordering::Relaxed));
             super::install_page_table(next.user_page_table);
-            next.restore_fp_env();
+            if !next.owner().is_vcpu() {
+                crate::vmm::vcpu_thread::ensure_host_fpu_state();
+                next.restore_fp_env();
+            }
         }
 
         crate::util::full_fence();
@@ -1020,14 +1060,9 @@ pub extern "C" fn kill_current_thread(tocr: u64 /* rdi */, addr: u64 /* rsi */) 
         "mov gs:[64], rax",
         "mov cr3, rax",
         // Restore kernel RSP.
+        // External IRQ callers (`preempt_current_thread_irq`) already sent EOI
+        // via `irq::eoi()` (honoring KVM PV EOI); `#PF` callers do not need EOI.
         "mov rsp, gs:[40]",
-        // eoi.
-        "
-        mov ecx, 0x80b
-        mov eax, 0
-        mov edx, 0
-        wrmsr
-        ",
         pop_preserved_registers!(),
         "mov rax, rdi",
         "sti",
@@ -1044,14 +1079,9 @@ pub extern "C" fn preempt_current_thread_asm() -> ! {
         // resume skips the CR3 load if it is for the same address space.
         // Dying page tables are evicted via tlb::evict_user_page_table().
         // Restore kernel RSP.
+        // External IRQ callers (`preempt_current_thread_irq`) already sent EOI
+        // via `irq::eoi()` (honoring KVM PV EOI); `#PF` callers do not need EOI.
         "mov rsp, gs:[40]",
-        // eoi.
-        "
-        mov ecx, 0x80b
-        mov eax, 0
-        mov edx, 0
-        wrmsr
-        ",
         pop_preserved_registers!(),
         "mov rax, {RESULT}",
         "sti",

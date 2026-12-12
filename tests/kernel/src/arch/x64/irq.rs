@@ -41,6 +41,50 @@ const IRQ_TLB_SHOOTDOWN: u8 = IRQ_WAKEUP + 1; // 194 = 0xc2.
 static IDT: StaticRef<StaticPerCpu<InterruptDescriptorTable>> = StaticRef::default_const();
 static X2APIC: StaticRef<StaticPerCpu<x86::apic::x2apic::X2APIC>> = StaticRef::default_const();
 
+const MSR_KVM_PV_EOI_EN: u32 = 0x4b56_4d04;
+
+#[repr(C, align(64))]
+struct PvEoiSlot {
+    val: core::sync::atomic::AtomicU32,
+    enabled: core::sync::atomic::AtomicBool,
+}
+
+static PV_EOI_SLOTS: [PvEoiSlot; crate::config::MAX_CPUS as usize] = [const {
+    PvEoiSlot {
+        val: core::sync::atomic::AtomicU32::new(0),
+        enabled: core::sync::atomic::AtomicBool::new(false),
+    }
+}; crate::config::MAX_CPUS as usize];
+
+fn init_kvm_pv_eoi(cpu: usize) {
+    if cpu >= crate::config::MAX_CPUS as usize {
+        return;
+    }
+    let l0 = core::arch::x86_64::__cpuid(0x4000_0000);
+    // "KVMKVMKVM\0\0\0"
+    if l0.ebx != 0x4b4d_564b
+        || l0.ecx != 0x564b_4d56
+        || l0.edx != 0x0000_004d
+        || l0.eax < 0x4000_0001
+    {
+        return;
+    }
+    let l1 = core::arch::x86_64::__cpuid(0x4000_0001);
+    // KVM_FEATURE_PV_EOI (bit 6)
+    if (l1.eax & (1 << 6)) == 0 {
+        return;
+    }
+    let slot = &PV_EOI_SLOTS[cpu];
+    slot.val.store(0, core::sync::atomic::Ordering::Relaxed);
+    if let Some(pa) = crate::arch::paging::virt_to_phys(slot.val.as_ptr() as u64) {
+        if (pa & 3) == 0 {
+            super::wrmsr(MSR_KVM_PV_EOI_EN, pa | 1);
+            slot.enabled
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 // Logs a byte to chv's log.
 fn _log_to_cloud_hypervisor(c: u8) {
     unsafe {
@@ -417,6 +461,7 @@ pub fn init() {
             ioapic_enable_irq(IRQ_SERIAL - IRQ_BASE, cpu);
         }
     }
+    init_kvm_pv_eoi(cpu as usize);
     // crate::raw_log!("amd64::irq::init() for cpu {} done", cpu);
 }
 
@@ -1047,7 +1092,29 @@ unsafe fn ioapic_enable_irq(irq: u8, cpu: u8) {
     // See also https://ethv.net/workshops/osdev/notes/notes-3.html.
 }
 
-fn eoi() {
+#[inline]
+pub fn eoi() {
+    let cpu = super::current_cpu() as usize;
+    let slot = &PV_EOI_SLOTS[cpu];
+    if slot.enabled.load(core::sync::atomic::Ordering::Relaxed) {
+        let ptr = slot.val.as_ptr();
+        let was_set: u8;
+        // Single-CPU non-locked `btr` matches Linux `kvm_guest_apic_eoi_write()`:
+        // KVM only updates this word for the local vCPU, and `btr` is atomic
+        // with respect to local interrupts/VM exits.
+        unsafe {
+            asm!(
+                "btr dword ptr [{ptr}], 0",
+                "setc {was_set}",
+                ptr = in(reg) ptr,
+                was_set = out(reg_byte) was_set,
+                options(nostack)
+            );
+        }
+        if was_set != 0 {
+            return;
+        }
+    }
     const IA32_X2APIC_EOI: u32 = 0x80b;
     super::wrmsr(IA32_X2APIC_EOI, 0);
 }

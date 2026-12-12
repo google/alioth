@@ -11,47 +11,47 @@ down each wave.
 
 ---
 
-## 1. At-a-Glance Summary (AMD Zen 4, 8x L2 VMs, `5s` Steady Sample)
+## 1. At-a-Glance Summary (AMD Zen 4, 8x L2 VMs, `15s` Steady Sample)
 
 ```text
 +-----------------------------------+-----------------------+-----------------------+
 | L1 Baseline (16 vCPU, 4096 MiB)   | Airlock (Linux L1)    | Motor OS VMM (L1)     |
 +-----------------------------------+-----------------------+-----------------------+
-| L1 boot to benchmark ready        | 0.25 s                | 0.33 s                |
-| L1 base L0 RSS / PSS              | 339.7 / 339.7 MiB     | 50.0 / 50.0 MiB       |
-| L1 base internal memory used      | 201.1 MiB             | 29.9 MiB              |
+| L1 boot to benchmark ready        | 0.25 s                | 0.32 s                |
+| L1 base L0 RSS / PSS              | 335.7 / 335.7 MiB     | 43.9 / 43.9 MiB       |
+| L1 base internal memory used      | 205.7 MiB             | 30.0 MiB              |
 +-----------------------------------+-----------------------+-----------------------+
 
 +-----------------------------------+-----------------------+-----------------------+
 | Phase 1: 8x L2 Linux (2c, 256M)   | Airlock (Linux L1)    | Motor OS VMM (L1)     |
 +-----------------------------------+-----------------------+-----------------------+
-| Boot wall / min / med / max (ms)  | 325 / 311 / 324 / 325 | 567 / 536 / 546 / 564 |
-| Boot CPU L0 / L1 (s)              | 3.01 / 2.91           | 5.47 / 5.57           |
-| Idle CPU L0 (%/1core)             | 1.80%                 | 52.16%                |
-| Idle CPU L1 (%/1core)             | 10.20%                | 48.56%                |
-| Idle CPU/VM L0 / L1 (%)           | 0.22% / 1.27%         | 6.52% / 6.07%         |
-| Mem steady L0 RSS (MiB)           | 1037.7                | 2674.0                |
-| Mem delta L0 RSS / PSS (MiB)      | 698.0 / 698.0         | 2624.0 / 2624.0       |
-| Mem delta L1 total (MiB)          | 733.7                 | 2372.0                |
-| Mem/VM L0 PSS / L1 (MiB)          | 87.2 / 91.7           | 328.0 / 296.5         |
-| L1 mem after shutdown (MiB)       | 230.1                 | 57.7                  |
-| Shutdown wall / ok (ms)           | 20 (8/8)              | 60 (8/8)              |
+| Boot wall / min / med / max (ms)  | 325 / 308 / 317 / 324 | 543 / 491 / 521 / 542 |
+| Boot CPU L0 / L1 (s)              | 3.03 / 2.90           | 4.60 / 4.29           |
+| Idle CPU L0 (%/1core)             | 1.07%                 | 0.93%                 |
+| Idle CPU L1 (%/1core)             | 18.40%                | 0.62%                 |
+| Idle CPU/VM L0 / L1 (%)           | 0.13% / 2.30%         | 0.12% / 0.08%         |
+| Mem steady L0 RSS (MiB)           | 1035.7                | 2672.0                |
+| Mem delta L0 RSS / PSS (MiB)      | 700.0 / 700.0         | 2626.0 / 2626.0       |
+| Mem delta L1 total (MiB)          | 721.7                 | 2371.8                |
+| Mem/VM L0 PSS / L1 (MiB)          | 87.5 / 90.2           | 328.3 / 296.5         |
+| L1 mem after shutdown (MiB)       | 211.8                 | 57.8                  |
+| Shutdown wall / ok (ms)           | 20 (8/8)              | 65 (8/8)              |
 +-----------------------------------+-----------------------+-----------------------+
 
 +-----------------------------------+-----------------------+-----------------------+
 | Phase 2: 8x L2 PVH (2c, 256M)     | Airlock (Linux L1)    | Motor OS VMM (L1)     |
 +-----------------------------------+-----------------------+-----------------------+
-| Boot wall / min / med / max (ms)  | 19 / 15 / 17 / 19     | 166 / 155 / 159 / 164 |
-| Boot CPU L0 / L1 (s)              | 0.16 / 0.15           | 1.76 / 1.76           |
-| Idle CPU L0 (%/1core)             | 1.40%                 | 49.33%                |
-| Idle CPU L1 (%/1core)             | 1.80%                 | 45.78%                |
-| Idle CPU/VM L0 / L1 (%)           | 0.17% / 0.22%         | 6.17% / 5.72%         |
-| Mem steady L0 RSS (MiB)           | 1051.7                | 2678.0                |
-| Mem delta L0 RSS / PSS (MiB)      | 14.0 / 14.0           | 4.0 / 4.0             |
-| Mem delta L1 total (MiB)          | 214.4                 | 2269.8                |
-| Mem/VM L0 PSS / L1 (MiB)          | 1.8 / 26.8            | 0.5 / 283.7           |
-| L1 mem after shutdown (MiB)       | 219.3                 | 64.2                  |
-| Shutdown wall / ok (ms)           | 20 (8/8)              | 60 (8/8)              |
+| Boot wall / min / med / max (ms)  | 17 / 13 / 15 / 17     | 190 / 159 / 175 / 190 |
+| Boot CPU L0 / L1 (s)              | 0.15 / 0.14           | 1.66 / 1.23           |
+| Idle CPU L0 (%/1core)             | 1.27%                 | 1.07%                 |
+| Idle CPU L1 (%/1core)             | 2.73%                 | 0.71%                 |
+| Idle CPU/VM L0 / L1 (%)           | 0.16% / 0.34%         | 0.13% / 0.09%         |
+| Mem steady L0 RSS (MiB)           | 1043.7                | 2678.0                |
+| Mem delta L0 RSS / PSS (MiB)      | 8.0 / 8.0             | 6.0 / 6.0             |
+| Mem delta L1 total (MiB)          | 217.3                 | 2269.5                |
+| Mem/VM L0 PSS / L1 (MiB)          | 1.0 / 27.2            | 0.8 / 283.7           |
+| L1 mem after shutdown (MiB)       | 217.3                 | 64.1                  |
+| Shutdown wall / ok (ms)           | 20 (8/8)              | 40 (8/8)              |
 +-----------------------------------+-----------------------+-----------------------+
 ```
 
@@ -59,40 +59,45 @@ down each wave.
 
 ## 2. Key Findings
 
-- **L1 footprint:** Motor OS L1 starts with a much smaller base footprint (`29.9 MiB` L1 used /
-  `50.0 MiB` L0 RSS) than Linux + initramfs + `airlock.ko` (`201.1 MiB` L1 used / `339.7 MiB` L0
+- **L1 footprint:** Motor OS L1 starts with a much smaller base footprint (`30.0 MiB` L1 used /
+  `43.9 MiB` L0 RSS) than Linux + initramfs + `airlock.ko` (`205.7 MiB` L1 used / `335.7 MiB` L0
   RSS).
+- **Steady-state idle CPU (Motor OS now beats Airlock on both L0 and L1):**
+  - **8x Linux:** Motor OS idles at **`0.93%`** L0 / **`0.62%`** L1 of 1 core (`0.12%` / `0.08%`
+    per VM), beating Airlock's **`1.07%`** L0 / **`18.40%`** L1 (`0.13%` / `2.30%` per VM).
+  - **8x PVH:** Motor OS idles at **`1.07%`** L0 / **`0.71%`** L1 of 1 core (`0.13%` / `0.09%`
+    per VM), beating Airlock's **`1.27%`** L0 / **`2.73%`** L1 (`0.16%` / `0.34%` per VM).
+  - Driven by Motor OS scheduler & Ring-0 VMM optimizations: adaptive `Scheduler::halt_poll`
+    (`0–200 us`), tickless BSP idle (`1 Hz`) and tickless AP vCPU wakeups, local-CPU timer
+    wakeups (`wake_by_timeout`), `MOTURUS_STDIO_NO_TERMINAL=true` for piped child hosts,
+    `L0->L1` and `L1->L2` KVM `PV_EOI`, once-per-CPU host `VMSAVE`, hoisted `MSR_TSC_AUX`, lazy
+    FPU/`XCR0` (`fxsave64` when `guest_xcr0 == 0x1`), VMCB `clean_bits`, and coalesced
+    `VMLOAD`/`VMSAVE` across fast local exits (`TSC_DEADLINE`, `EOI`, `CPUID`, `VINTR`).
 - **Boot latency & boot CPU:**
-  - **8x Linux:** Airlock boots all 8 VMs concurrently in **`325 ms`** wall (`3.01 s` L0 CPU) vs.
-    Motor OS's **`567 ms`** (`5.47 s` L0 CPU) — `1.74x` faster wall time and `45%` less CPU.
-  - **8x PVH:** Airlock boots all 8 VMs concurrently in **`19 ms`** wall (`17 ms` median,
-    `0.16 s` L0 CPU) vs. Motor OS's **`166 ms`** (`159 ms` median, `1.76 s` L0 CPU) — `8.7x` faster
-    wall time and `11x` less CPU. The gap is driven primarily by `motor-io-host` eagerly zeroing
-    and pinning all `256 MiB` of guest RAM per VM (`2048 MiB` across 8 VMs) before `create_vm`,
-    whereas Linux Airlock demand-pages guest RAM lazily.
-- **Steady-state idle CPU:**
-  - Airlock idles at **`1.4%–1.8%`** of 1 host core across 8 VMs (`~0.17%–0.22%/VM` on L0).
-  - Motor OS idles at **`49.3%–52.2%`** of 1 host core across 8 VMs (`~6.2%–6.5%/VM` on L0;
-    `45.8%–48.6%` inside L1). This comes from Motor OS's fixed `200 us` `Scheduler::halt_poll`
-    spin after every job wakeup (such as guest timer ticks), whereas `airlock.ko` uses adaptive
-    halt-polling that shrinks to `0 ns` on idle timers.
+  - **8x Linux:** Airlock boots all 8 VMs concurrently in **`325 ms`** wall (`3.03 s` L0 CPU) vs.
+    Motor OS's **`543 ms`** (`4.60 s` L0 CPU).
+  - **8x PVH:** Airlock boots all 8 VMs concurrently in **`17 ms`** wall (`15 ms` median,
+    `0.15 s` L0 CPU) vs. Motor OS's **`190 ms`** (`175 ms` median, `1.66 s` L0 CPU). The gap is
+    driven primarily by `motor-io-host` eagerly zeroing and pinning all `256 MiB` of guest RAM
+    per VM (`2048 MiB` across 8 VMs) before `create_vm`, whereas Linux Airlock demand-pages guest
+    RAM lazily.
 - **Memory usage & reclamation:**
-  - Under Airlock, demand-paged L1 memory is **`91.7 MiB/VM`** for Linux and **`26.8 MiB/VM`** for
+  - Under Airlock, demand-paged L1 memory is **`90.2 MiB/VM`** for Linux and **`27.2 MiB/VM`** for
     PVH. Under Motor OS, eager guest-RAM pinning consumes **`296.5 MiB/VM`** (Linux) and
     **`283.7 MiB/VM`** (PVH).
-  - Phase 2 L0 RSS delta is small (`14.0 MiB` Airlock / `4.0 MiB` Motor OS) because L1 reuses
+  - Phase 2 L0 RSS delta is small (`8.0 MiB` Airlock / `6.0 MiB` Motor OS) because L1 reuses
     guest physical pages already faulted in from L0 during Phase 1; `Mem delta L1 total` reflects
     actual per-phase allocation.
-  - Both hypervisors cleanly reclaim memory after shutdown (`230.1 -> 219.3 MiB` on Airlock;
-    `57.7 -> 64.2 MiB` on Motor OS, down from `2402 MiB` peak).
+  - Both hypervisors cleanly reclaim memory after shutdown (`211.8 -> 217.3 MiB` on Airlock;
+    `57.8 -> 64.1 MiB` on Motor OS, down from `2402 MiB` peak).
 - **Shutdown:** All 8 VMs shut down cleanly (`8/8` exit code `0`) in `20 ms` on Airlock and
-  `60 ms` on Motor OS across both phases.
+  `40–65 ms` on Motor OS across both phases.
 
 ---
 
 ## 3. Environment & How to Reproduce
 
-- **Date:** `2026-12-11`
+- **Date:** `2026-12-12`
 - **L0 Host:** AMD Ryzen Threadripper PRO 7985WX (64 physical CPUs, Zen 4, `kvm_amd`), Linux
   `7.1.6`, `cloud-hypervisor-static` (`nested=on`, `thp=on`).
 - **L1 Hypervisors:** `16` vCPUs, `4096 MiB` RAM each:
@@ -109,7 +114,7 @@ down each wave.
 - **Command (runnable directly without an agent):**
 
 ```sh
-cargo test --release -p vmm-tests --test bench_airlock_vs_motor -- --nocapture
+BENCH_SAMPLE_SECS=15 cargo test --release -p vmm-tests --test bench_airlock_vs_motor -- --nocapture
 ```
 
 | Env Variable        | Default                                         | Purpose                 |

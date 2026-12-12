@@ -948,6 +948,9 @@ pub fn run_motor_os_l1(cfg: &BenchConfig) -> L1RunResult {
         args_lines.push("--pvh-image".to_string());
         args_lines.push("/user/vm/pvh.img".to_string());
     }
+    if std::env::var_os("BENCH_PROFILE").is_some_and(|v| v != "0" && !v.is_empty()) {
+        args_lines.push("--profile".to_string());
+    }
     let args_file = tmp.path().join("bench.args");
     fs::write(&args_file, format!("{}\n", args_lines.join("\n")))
         .expect("failed to write Motor OS bench.args");
