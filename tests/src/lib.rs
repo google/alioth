@@ -35,6 +35,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+pub mod bench_compare;
 pub mod many_native;
 pub mod many_nested;
 
@@ -584,7 +585,7 @@ pub struct NestedMotorOsArtifacts {
     pub ssh_key: PathBuf,
 }
 
-fn run_imager(imager: &Path, args: &[&str]) {
+pub(crate) fn run_imager(imager: &Path, args: &[&str]) {
     let status = Command::new(imager)
         .args(args)
         .status()
@@ -7431,14 +7432,16 @@ pub fn boot_airlock_linux_passthrough_all_motor_os_with_l0(
 }
 
 #[derive(Debug, Clone)]
-struct AirlockBaseArtifacts {
-    dir: PathBuf,
-    bzimage: PathBuf,
-    airlock_ko: PathBuf,
-    ssh_key: PathBuf,
+pub(crate) struct AirlockBaseArtifacts {
+    #[allow(dead_code)]
+    pub(crate) dir: PathBuf,
+    pub(crate) bzimage: PathBuf,
+    pub(crate) airlock_ko: PathBuf,
+    #[allow(dead_code)]
+    pub(crate) ssh_key: PathBuf,
 }
 
-fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
+pub(crate) fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
     static BASE: OnceLock<AirlockBaseArtifacts> = OnceLock::new();
     BASE.get_or_init(|| {
         let _ = ensure_vmm_artifacts();

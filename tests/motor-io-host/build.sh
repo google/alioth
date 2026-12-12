@@ -16,12 +16,13 @@ export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
 
 mkdir -p "$OUT_DIR"
 
-echo "Building motor-io-host-cwasm (runtime-only, x86_64-unknown-motor)..."
-CARGO_TARGET_DIR="$TARGET_DIR/cwasm" cargo build --release --target x86_64-unknown-motor
+echo "Building motor-io-host-cwasm and vm-bench-driver (runtime-only, x86_64-unknown-motor)..."
+CARGO_TARGET_DIR="$TARGET_DIR/cwasm" cargo build --release --target x86_64-unknown-motor --bin motor-io-host --bin vm-bench-driver
 cp "$TARGET_DIR/cwasm/x86_64-unknown-motor/release/motor-io-host" "$OUT_DIR/motor-io-host-cwasm"
+cp "$TARGET_DIR/cwasm/x86_64-unknown-motor/release/vm-bench-driver" "$OUT_DIR/vm-bench-driver"
 
 echo "Building motor-io-host-wasm (with Cranelift JIT, x86_64-unknown-motor)..."
-CARGO_TARGET_DIR="$TARGET_DIR/wasm" cargo build --release --features compiler --target x86_64-unknown-motor
+CARGO_TARGET_DIR="$TARGET_DIR/wasm" cargo build --release --features compiler --target x86_64-unknown-motor --bin motor-io-host
 cp "$TARGET_DIR/wasm/x86_64-unknown-motor/release/motor-io-host" "$OUT_DIR/motor-io-host-wasm"
 
 if [[ -f "$REPO_ROOT/target/wasm32-wasip1/release/vmm-io.wasm" ]]; then

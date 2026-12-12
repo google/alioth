@@ -5,6 +5,14 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+[[bin]]
+name = "motor-io-host"
+path = "src/main.rs"
+
+[[bin]]
+name = "vm-bench-driver"
+path = "../src/bin/vm_bench_driver.rs"
+
 [features]
 compiler = ["wasmtime/cranelift"]
 
