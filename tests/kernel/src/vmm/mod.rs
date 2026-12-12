@@ -49,7 +49,7 @@ use host_impl::{MotorCoreBridge, MotorHvCore};
 use vcpu_thread::VcpuRunner;
 use wasm_runtime::{CwasmCodeBacking, MotorWasmRuntime, RxWasmWorker};
 
-struct ShmKernelMapping {
+pub(crate) struct ShmKernelMapping {
     seg: MemorySegment,
     phys_addrs: Vec<u64>,
     _pinned_pages: Vec<PinnedUserPage>,
@@ -97,7 +97,7 @@ pub struct VmInstance {
     pub wasm: Arc<MotorWasmRuntime<MotorHvCore, MotorCoreBridge>>,
     pub bridge: Arc<MotorCoreBridge>,
     pub hv: Arc<MotorHvCore>,
-    _shm_mapping: ShmKernelMapping,
+    _shm_mapping: Arc<ShmKernelMapping>,
 }
 
 fn parse_u64_arg(s: &str) -> Result<u64, AllocationFailure> {
@@ -215,7 +215,7 @@ pub(crate) fn create_vm(
         })?
     };
 
-    let shm_mapping = ShmKernelMapping::map_from_user(space, shm_addr)?;
+    let shm_mapping = Arc::new(ShmKernelMapping::map_from_user(space, shm_addr)?);
     let ram_pages = pin_user_range(space, ram_addr, ram_size, true)?;
     let payload_pages = pin_user_range(space, payload_addr, payload_size, false)?;
 
@@ -227,7 +227,7 @@ pub(crate) fn create_vm(
     );
     hv.pci.set_self_hv(&hv);
     let bridge = Arc::new(MotorCoreBridge::new(
-        shm_mapping.ptr(),
+        shm_mapping.clone(),
         payload_pages,
         payload_size,
         hv.clone(),

@@ -26,10 +26,11 @@ use std::thread;
 use moto_sys::sys_mem::{PAGE_SIZE_MID, PAGE_SIZE_SMALL};
 use moto_sys::{SysCpu, SysHandle, SysMem, SysObj};
 use vmm_core::host::abi::{
-    BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_CONFIG_WRITE,
-    CORE_MSG_VIRTIO_NOTIFY, CORE_MSG_VIRTIO_RESET, CORE_MSG_VIRTIO_START, IO_MSG_REQUEST_SHUTDOWN,
-    IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ, IoToCoreEntry, MAX_QUEUES_PER_DEV, MAX_RAM_SLOTS,
-    MAX_VIRTIO_DEVS, ShmBootInfo, spin_lock, spin_unlock,
+    BOOT_FLAG_NO_SERIAL, BridgeShm, CORE_MSG_SERIAL_TX, CORE_MSG_SHUTDOWN,
+    CORE_MSG_VIRTIO_CONFIG_WRITE, CORE_MSG_VIRTIO_NOTIFY, CORE_MSG_VIRTIO_RESET,
+    CORE_MSG_VIRTIO_START, IO_MSG_REQUEST_SHUTDOWN, IO_MSG_SERIAL_RX, IO_MSG_VIRTIO_IRQ,
+    IoToCoreEntry, MAX_QUEUES_PER_DEV, MAX_RAM_SLOTS, MAX_VIRTIO_DEVS, ShmBootInfo, spin_lock,
+    spin_unlock,
 };
 use vmm_io::host::abi::{
     EXEC_TYPE_LINUX, EXEC_TYPE_NONE, EXEC_TYPE_PVH, IO_BRIDGE_EVENT_POLL,
@@ -708,6 +709,10 @@ impl VmmHostIo for MotorIoHost {
                 Some(ExecKind::Linux) => EXEC_TYPE_LINUX,
                 Some(ExecKind::Pvh) => EXEC_TYPE_PVH,
                 None => EXEC_TYPE_NONE,
+            } | if boot_cfg.enable_serial {
+                0
+            } else {
+                BOOT_FLAG_NO_SERIAL
             },
             mem_size: ram_size as u64,
             kernel_size,

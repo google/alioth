@@ -73,12 +73,15 @@ pub trait VcpuThreadHandler: Send + Sync + 'static {
 }
 
 extern "C" fn vcpu_thread_trampoline(thread_ptr: *const Thread) -> ! {
+    // Borrow `vcpu_runner` directly instead of cloning its `Arc` onto this stack:
+    // `tcb.exit()` / `tcb.die()` discards the kernel stack without running Rust
+    // destructors, so any owned `Arc` kept on this stack would leak permanently.
+    // `Thread` stays alive until `Thread::cleanup()` runs after this stack exits.
     let thread = unsafe { thread_ptr.as_ref().unwrap() };
     let runner = thread
         .vcpu_runner
-        .as_ref()
-        .expect("vcpu_thread_trampoline called on non-vcpu thread")
-        .clone();
+        .as_deref()
+        .expect("vcpu_thread_trampoline called on non-vcpu thread");
     runner.run(thread)
 }
 
@@ -1163,6 +1166,7 @@ pub struct Thread {
     this: Weak<Self>,
     thread_entry_point: u64,
     user_stack: Option<crate::mm::user::UserStack>,
+    is_vcpu: bool,
     vcpu_runner: Option<Arc<dyn VcpuThreadHandler>>,
     kernel_name: [u8; 32],
     kernel_name_len: u8,
@@ -1276,6 +1280,7 @@ impl Thread {
             start_posted: AtomicBool::new(false),
             thread_entry_point,
             user_stack,
+            is_vcpu: !is_user_thread,
             vcpu_runner,
             kernel_name,
             kernel_name_len: name_len as u8,
@@ -1337,7 +1342,7 @@ impl Thread {
     }
 
     pub fn is_vcpu(&self) -> bool {
-        self.vcpu_runner.is_some()
+        self.is_vcpu
     }
 
     /// Saves extended FP/SIMD state into `self.tcb.xsave` (must be called by `self` on-CPU).
@@ -2643,6 +2648,11 @@ impl Thread {
     }
 
     fn cleanup(&self) {
+        let runner = {
+            let (self_mut, _lock) = unsafe { self.get_mut() };
+            self_mut.vcpu_runner.take()
+        };
+        core::mem::drop(runner);
         self.owner()
             .address_space
             .drop_stacks(&self.user_stack, &self.kernel_stack_segment);

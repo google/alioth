@@ -34,6 +34,7 @@ use super::lapic::{IpiAction, VcpuLapic};
 use super::pci_host::PciHostManager;
 use super::pvclock::PvClockState;
 use super::stage2::Stage2Mmu;
+use super::ShmKernelMapping;
 
 pub const MAX_VM_VCPUS: usize = 64;
 
@@ -606,6 +607,7 @@ impl VmmHostCore for MotorHvCore {
 
 pub struct MotorCoreBridge {
     pub shm_ptr: u64,
+    _shm_mapping: Arc<ShmKernelMapping>,
     payload_pages: Vec<PinnedUserPage>,
     payload_len: u64,
     ctrl_rx: SpinLock<VecDeque<IoToCoreEntry>>,
@@ -613,14 +615,16 @@ pub struct MotorCoreBridge {
 }
 
 impl MotorCoreBridge {
-    pub fn new(
-        shm_ptr: u64,
+    pub(crate) fn new(
+        shm_mapping: Arc<ShmKernelMapping>,
         payload_pages: Vec<PinnedUserPage>,
         payload_len: u64,
         hv: Arc<MotorHvCore>,
     ) -> Self {
+        let shm_ptr = shm_mapping.ptr();
         Self {
             shm_ptr,
+            _shm_mapping: shm_mapping,
             payload_pages,
             payload_len,
             ctrl_rx: SpinLock::new(VecDeque::new()),

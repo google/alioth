@@ -136,6 +136,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(config_filename) = config_filename else {
         print_usage_and_exit();
     };
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+        && let Some(num_cpus) = parse_num_cpus_from_config(Path::new(&config_filename))
+    {
+        unsafe {
+            std::env::set_var("TOKIO_WORKER_THREADS", num_cpus.to_string());
+        }
+    }
     let config_path = Path::new(&config_filename);
 
     let io_component = io_wasm_path
@@ -171,4 +178,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     host.shutdown();
     run_res
+}
+
+fn parse_num_cpus_from_config(path: &Path) -> Option<usize> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "num_cpus" {
+            let num_cpus = value.trim().parse::<usize>().ok()?;
+            return Some(num_cpus.max(1));
+        }
+    }
+    None
 }

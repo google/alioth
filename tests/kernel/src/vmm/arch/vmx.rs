@@ -23,7 +23,7 @@ use crate::mm::phys::{phys_allocate_frameless, phys_deallocate_frameless};
 use crate::mm::{zero_page, AllocationClass, PageType, PAGING_DIRECT_MAP_OFFSET};
 use crate::uspace::process::Thread;
 
-use super::{xsetbv_raw, FastExit};
+use super::{xsetbv_raw, FastExit, StringPioRegs};
 use crate::vmm::lapic::VcpuLapic;
 use crate::vmm::stage2::Stage2Mmu;
 
@@ -199,6 +199,7 @@ const VMCS_EXIT_INTR_ERR: u32 = 0x4406;
 const VMCS_IDT_VEC_INFO: u32 = 0x4408;
 const VMCS_IDT_VEC_ERR: u32 = 0x440a;
 const VMCS_EXIT_INSN_LEN: u32 = 0x440c;
+const VMCS_EXIT_INSN_INFO: u32 = 0x440e;
 
 const VMCS_GUEST_ES_LIMIT: u32 = 0x4800;
 const VMCS_GUEST_CS_LIMIT: u32 = 0x4802;
@@ -1071,6 +1072,7 @@ pub struct VmxVcpu {
     idt_vectoring_info: u32,
     idt_vectoring_err: u32,
     exit_insn_len: u32,
+    exit_insn_info: u32,
     guest_phys_addr: u64,
     guest_linear_addr: u64,
 
@@ -1187,6 +1189,7 @@ impl VmxVcpu {
             idt_vectoring_info: 0,
             idt_vectoring_err: 0,
             exit_insn_len: 0,
+            exit_insn_info: 0,
             guest_phys_addr: 0,
             guest_linear_addr: 0,
 
@@ -1353,6 +1356,36 @@ impl VmxVcpu {
         }
         self.entry_intr_info = info;
         self.entry_insn_len = 0;
+    }
+
+    pub fn inject_pf(&mut self, fault_gva: u64, error_code: u32) {
+        self.cr2 = fault_gva;
+        self.inject_exception(14, Some(error_code));
+    }
+
+    pub fn string_pio_regs(&mut self) -> StringPioRegs {
+        self.sync_guest_state(STALE_SEGS);
+        StringPioRegs {
+            cr0: self.cr0,
+            cr3: self.cr3,
+            cr4: self.cr4,
+            efer: self.efer,
+            rflags: self.rflags,
+            rsi: self.gprs[GPR_RSI],
+            rcx: self.gprs[GPR_RCX],
+            ds_base: self.ds.base,
+        }
+    }
+
+    pub fn finish_string_pio(&mut self, rsi: u64, rcx: u64, insn_len: u8) {
+        self.gprs[GPR_RSI] = rsi;
+        self.gprs[GPR_RCX] = rcx;
+        self.advance_rip(insn_len);
+    }
+
+    pub fn set_string_pio_progress(&mut self, rsi: u64, rcx: u64) {
+        self.gprs[GPR_RSI] = rsi;
+        self.gprs[GPR_RCX] = rcx;
     }
 
     pub fn on_schedule_out(&mut self) {
@@ -2108,6 +2141,9 @@ impl VmxVcpu {
                 0
             };
             self.exit_insn_len = vmread_raw(VMCS_EXIT_INSN_LEN) as u32;
+            if basic_reason == EXIT_REASON_IO_INSTRUCTION {
+                self.exit_insn_info = vmread_raw(VMCS_EXIT_INSN_INFO) as u32;
+            }
 
             self.rip = vmread_raw(VMCS_GUEST_RIP);
             self.gprs[GPR_RSP] = vmread_raw(VMCS_GUEST_RSP);
@@ -2464,14 +2500,28 @@ impl VmxVcpu {
                 Ok(FastExit::EmulateHandled)
             }
             EXIT_REASON_IO_INSTRUCTION => {
-                if (qual & (1 << 4)) != 0 {
-                    // String I/O (`INS`/`OUTS`)
-                    self.inject_gp0();
-                    return Ok(FastExit::EmulateHandled);
-                }
                 let size = ((qual & 0x7) as u8) + 1;
                 let is_in = (qual & (1 << 3)) != 0;
                 let port = ((qual >> 16) & 0xffff) as u16;
+                if (qual & (1 << 4)) != 0 {
+                    if is_in {
+                        self.inject_gp0();
+                        return Ok(FastExit::EmulateHandled);
+                    }
+                    let addr_size = match (self.exit_insn_info >> 7) & 0x7 {
+                        0 => 2,
+                        1 => 4,
+                        _ => 8,
+                    };
+                    let rep = (qual & (1 << 5)) != 0;
+                    return Ok(FastExit::PioStringOut {
+                        port,
+                        size,
+                        addr_size,
+                        rep,
+                        insn_len,
+                    });
+                }
                 let write = if is_in {
                     None
                 } else {

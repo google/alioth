@@ -4,16 +4,18 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use vmm_core::host::abi::{
-    BridgeShm, CoreToIoEntry, VcpuCommPage, VmEntryAbi, VmExitAbi, CORE_MSG_SHUTDOWN,
-    CORE_MSG_VIRTIO_NOTIFY,
+    BridgeShm, CoreToIoEntry, PushOutcome, VcpuCommPage, VmEntryAbi, VmExitAbi, CORE_MSG_SERIAL_TX,
+    CORE_MSG_SHUTDOWN, CORE_MSG_VIRTIO_NOTIFY,
 };
 use vmm_core::host::{HvError, MpState, VmAction, VmEntry, VmExit};
 
+use crate::mm::PAGING_DIRECT_MAP_OFFSET;
 use crate::uspace::process::{Thread, VcpuThreadHandler};
 use crate::util::SpinLock;
 
 use super::arch::{xsetbv_raw, FastExit};
 use super::host_impl::{MotorCoreBridge, MotorHvCore, VcpuSlot};
+use super::stage2::Stage2Mmu;
 use super::wasm_runtime::{MotorWasmRuntime, VcpuWasmWorker};
 
 const HOST_XCR0: u64 = 0x7;
@@ -115,6 +117,7 @@ impl VcpuRunner {
             }
             Err(trap) => {
                 log::error!("vcpu {} vmm_on_vcpu_exit trapped: {trap}", self.vcpu_id);
+                drop(trap);
                 self.terminate_vm_and_exit(thread);
             }
         }
@@ -279,6 +282,30 @@ impl VcpuThreadHandler for VcpuRunner {
                     }
                 }
                 FastExit::Pio {
+                    port: 0xe9,
+                    write,
+                    size: 1,
+                    insn_len,
+                } => {
+                    comm.exit = VmExitAbi::default();
+                    if let Some(val) = write {
+                        let byte = [val as u8];
+                        let Some(should_wake) = self.push_serial_tx_chunk(thread, &byte) else {
+                            self.on_schedule_out(thread);
+                            thread.finish();
+                        };
+                        self.slot.arch.lock(line!()).advance_rip(insn_len);
+                        if should_wake {
+                            self.hv.wake_vm_obj();
+                        }
+                    } else {
+                        self.slot
+                            .arch
+                            .lock(line!())
+                            .complete_pio(true, 1, 0xe9, insn_len);
+                    }
+                }
+                FastExit::Pio {
                     port,
                     write,
                     size,
@@ -320,6 +347,20 @@ impl VcpuThreadHandler for VcpuRunner {
                         }
                     }
                 }
+                FastExit::PioStringOut {
+                    port,
+                    size,
+                    addr_size,
+                    rep,
+                    insn_len,
+                } => {
+                    if port != 0xe9 || size != 1 {
+                        self.slot.arch.lock(line!()).inject_gp0();
+                    } else if !self.handle_debugcon_string_out(thread, addr_size, rep, insn_len) {
+                        self.on_schedule_out(thread);
+                        thread.finish();
+                    }
+                }
                 FastExit::MmioFault { gpa, .. } => {
                     if self.slot.lapic.in_xapic_mmio_range(gpa) {
                         match self
@@ -345,4 +386,258 @@ impl VcpuThreadHandler for VcpuRunner {
             }
         }
     }
+}
+
+impl VcpuRunner {
+    fn push_serial_tx_chunk(&self, thread: &Thread, chunk: &[u8]) -> Option<bool> {
+        debug_assert!(!chunk.is_empty() && chunk.len() <= 40);
+        let mut entry = CoreToIoEntry {
+            msg_type: CORE_MSG_SERIAL_TX,
+            aux_u16: chunk.len() as u16,
+            ..Default::default()
+        };
+        entry.data[..chunk.len()].copy_from_slice(chunk);
+
+        let shm = self.bridge.shm_ptr as usize as *mut BridgeShm;
+        let mut full_retries = 0u32;
+        loop {
+            match unsafe { BridgeShm::try_push_core_to_io(shm, entry) } {
+                PushOutcome::Pushed { should_wake } => return Some(should_wake),
+                PushOutcome::Coalesced | PushOutcome::LockTimeout => return Some(false),
+                PushOutcome::Full => {
+                    self.hv.wake_vm_obj();
+                    if self.hv.shutting_down.load(Ordering::Acquire)
+                        || unsafe { (*shm).shutdown_requested.load(Ordering::Acquire) != 0 }
+                    {
+                        return None;
+                    }
+                    full_retries = full_retries.saturating_add(1);
+                    if full_retries >= 100_000 {
+                        return Some(false);
+                    }
+                    thread.check_vcpu_preempt_or_kill(
+                        || self.on_schedule_out(thread),
+                        || self.on_schedule_in(thread),
+                    );
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+
+    fn handle_debugcon_string_out(
+        &self,
+        thread: &Thread,
+        addr_size: u8,
+        rep: bool,
+        insn_len: u8,
+    ) -> bool {
+        let regs = self.slot.arch.lock(line!()).string_pio_regs();
+        let mask = addr_mask(addr_size);
+        let total = if rep { regs.rcx & mask } else { 1 };
+        if total == 0 {
+            self.slot.arch.lock(line!()).advance_rip(insn_len);
+            return true;
+        }
+
+        let df = (regs.rflags & (1 << 10)) != 0;
+        let lma = (regs.efer & (1 << 10)) != 0;
+        let mut cur_rsi = regs.rsi & mask;
+        let mut remaining = total;
+        let mut cached_page: Option<(u64, *const u8)> = None;
+        let mut buf = [0u8; 40];
+        let mut any_should_wake = false;
+
+        while remaining > 0 {
+            let off_masked = cur_rsi & mask;
+            let raw_gva = regs.ds_base.wrapping_add(off_masked);
+            let gva = if lma { raw_gva } else { raw_gva & 0xffff_ffff };
+            let page_gva = gva & !0xfff;
+            let page_off = (gva & 0xfff) as usize;
+
+            let page_va = match cached_page {
+                Some((pg, va)) if pg == page_gva => va,
+                _ => {
+                    let Some(gpa) = gva_to_gpa(
+                        &self.hv.stage2,
+                        regs.cr0,
+                        regs.cr3,
+                        regs.cr4,
+                        regs.efer,
+                        page_gva,
+                    ) else {
+                        let new_rsi = update_addr_reg(regs.rsi, cur_rsi, addr_size);
+                        let new_rcx = if rep {
+                            update_addr_reg(regs.rcx, remaining, addr_size)
+                        } else {
+                            regs.rcx
+                        };
+                        let mut arch = self.slot.arch.lock(line!());
+                        arch.set_string_pio_progress(new_rsi, new_rcx);
+                        arch.inject_pf(gva, 0);
+                        if any_should_wake {
+                            self.hv.wake_vm_obj();
+                        }
+                        return true;
+                    };
+                    let Some(hpa) = self.hv.stage2.gpa_to_hpa(gpa, false) else {
+                        let new_rsi = update_addr_reg(regs.rsi, cur_rsi, addr_size);
+                        let new_rcx = if rep {
+                            update_addr_reg(regs.rcx, remaining, addr_size)
+                        } else {
+                            regs.rcx
+                        };
+                        let mut arch = self.slot.arch.lock(line!());
+                        arch.set_string_pio_progress(new_rsi, new_rcx);
+                        arch.inject_pf(gva, 0);
+                        if any_should_wake {
+                            self.hv.wake_vm_obj();
+                        }
+                        return true;
+                    };
+                    let va = ((hpa & !0xfff) + PAGING_DIRECT_MAP_OFFSET) as usize as *const u8;
+                    cached_page = Some((page_gva, va));
+                    va
+                }
+            };
+
+            let avail_in_page = if df { page_off + 1 } else { 4096 - page_off };
+            let chunk = (remaining.min(avail_in_page as u64).min(40)) as usize;
+            if !df {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(page_va.add(page_off), buf.as_mut_ptr(), chunk);
+                }
+                cur_rsi = cur_rsi.wrapping_add(chunk as u64) & mask;
+            } else {
+                for (i, slot) in buf.iter_mut().enumerate().take(chunk) {
+                    *slot = unsafe { *page_va.add(page_off - i) };
+                }
+                cur_rsi = cur_rsi.wrapping_sub(chunk as u64) & mask;
+            }
+            let Some(chunk_wake) = self.push_serial_tx_chunk(thread, &buf[..chunk]) else {
+                return false;
+            };
+            any_should_wake |= chunk_wake;
+            remaining -= chunk as u64;
+        }
+
+        let new_rsi = update_addr_reg(regs.rsi, cur_rsi, addr_size);
+        let new_rcx = if rep {
+            update_addr_reg(regs.rcx, 0, addr_size)
+        } else {
+            regs.rcx
+        };
+        self.slot
+            .arch
+            .lock(line!())
+            .finish_string_pio(new_rsi, new_rcx, insn_len);
+        if any_should_wake {
+            self.hv.wake_vm_obj();
+        }
+        true
+    }
+}
+
+#[inline]
+const fn addr_mask(addr_size: u8) -> u64 {
+    match addr_size {
+        2 => 0xffff,
+        4 => 0xffff_ffff,
+        _ => u64::MAX,
+    }
+}
+
+#[inline]
+const fn update_addr_reg(old: u64, new_val: u64, addr_size: u8) -> u64 {
+    match addr_size {
+        2 => (old & !0xffff) | (new_val & 0xffff),
+        4 => new_val & 0xffff_ffff,
+        _ => new_val,
+    }
+}
+
+fn read_guest_phys_u64(stage2: &Stage2Mmu, gpa: u64) -> Option<u64> {
+    let hpa = stage2.gpa_to_hpa(gpa, false)?;
+    let va = ((hpa & !0xfff) + PAGING_DIRECT_MAP_OFFSET) as usize as *const u8;
+    Some(unsafe { core::ptr::read_unaligned(va.add((hpa & 0xfff) as usize) as *const u64) })
+}
+
+fn read_guest_phys_u32(stage2: &Stage2Mmu, gpa: u64) -> Option<u32> {
+    let hpa = stage2.gpa_to_hpa(gpa, false)?;
+    let va = ((hpa & !0xfff) + PAGING_DIRECT_MAP_OFFSET) as usize as *const u8;
+    Some(unsafe { core::ptr::read_unaligned(va.add((hpa & 0xfff) as usize) as *const u32) })
+}
+
+fn gva_to_gpa(
+    stage2: &Stage2Mmu,
+    cr0: u64,
+    cr3: u64,
+    cr4: u64,
+    efer: u64,
+    gva: u64,
+) -> Option<u64> {
+    if (cr0 & (1 << 31)) == 0 {
+        return Some(gva);
+    }
+    const PHYS_MASK: u64 = 0x000f_ffff_ffff_f000;
+    if (efer & (1 << 10)) != 0 {
+        let pml4e = read_guest_phys_u64(stage2, (cr3 & PHYS_MASK) + ((gva >> 39) & 0x1ff) * 8)?;
+        if (pml4e & 1) == 0 {
+            return None;
+        }
+        let pdpte =
+            read_guest_phys_u64(stage2, (pml4e & PHYS_MASK) + ((gva >> 30) & 0x1ff) * 8)?;
+        if (pdpte & 1) == 0 {
+            return None;
+        }
+        if (pdpte & (1 << 7)) != 0 {
+            return Some((pdpte & 0x000f_ffff_c000_0000) | (gva & 0x3fff_ffff));
+        }
+        let pde = read_guest_phys_u64(stage2, (pdpte & PHYS_MASK) + ((gva >> 21) & 0x1ff) * 8)?;
+        if (pde & 1) == 0 {
+            return None;
+        }
+        if (pde & (1 << 7)) != 0 {
+            return Some((pde & 0x000f_ffff_ffe0_0000) | (gva & 0x1f_ffff));
+        }
+        let pte = read_guest_phys_u64(stage2, (pde & PHYS_MASK) + ((gva >> 12) & 0x1ff) * 8)?;
+        if (pte & 1) == 0 {
+            return None;
+        }
+        return Some((pte & PHYS_MASK) | (gva & 0xfff));
+    }
+    if (cr4 & (1 << 5)) != 0 {
+        let pdpte =
+            read_guest_phys_u64(stage2, (cr3 & 0xffff_ffe0) + ((gva >> 30) & 0x3) * 8)?;
+        if (pdpte & 1) == 0 {
+            return None;
+        }
+        let pde = read_guest_phys_u64(stage2, (pdpte & PHYS_MASK) + ((gva >> 21) & 0x1ff) * 8)?;
+        if (pde & 1) == 0 {
+            return None;
+        }
+        if (pde & (1 << 7)) != 0 {
+            return Some((pde & 0x000f_ffff_ffe0_0000) | (gva & 0x1f_ffff));
+        }
+        let pte = read_guest_phys_u64(stage2, (pde & PHYS_MASK) + ((gva >> 12) & 0x1ff) * 8)?;
+        if (pte & 1) == 0 {
+            return None;
+        }
+        return Some((pte & PHYS_MASK) | (gva & 0xfff));
+    }
+    let pde = read_guest_phys_u32(stage2, (cr3 & 0xffff_f000) + ((gva >> 22) & 0x3ff) * 4)?;
+    if (pde & 1) == 0 {
+        return None;
+    }
+    if (pde & (1 << 7)) != 0 && (cr4 & (1 << 4)) != 0 {
+        return Some(((pde as u64) & 0xffc0_0000) | (gva & 0x3f_ffff));
+    }
+    let pte = read_guest_phys_u32(
+        stage2,
+        ((pde as u64) & 0xffff_f000) + ((gva >> 12) & 0x3ff) * 4,
+    )?;
+    if (pte & 1) == 0 {
+        return None;
+    }
+    Some(((pte as u64) & 0xffff_f000) | (gva & 0xfff))
 }
