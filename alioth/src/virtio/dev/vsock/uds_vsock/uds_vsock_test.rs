@@ -29,6 +29,7 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::{Ram, RamBus};
 use crate::sync::notifier::Notifier;
+use crate::virtio::dev::vsock::uds_vsock::ConnIo;
 use crate::virtio::dev::vsock::uds_vsock::conn::{ConnSm, PeerCredit};
 use crate::virtio::dev::vsock::{
     ShutdownFlag, UdsVsockSpec, VSOCK_CID_HOST, VsockConfig, VsockFeature, VsockHeader, VsockOp,
@@ -390,6 +391,21 @@ fn vsock_conn_test() {
     assert_matches!(g2h_stream.read(&mut buf), Ok(0));
 
     t.shutdown();
+}
+
+#[test]
+fn vsock_conn_io_drop_test() {
+    let (mut host, dev) = UnixStream::pair().unwrap();
+    host.set_nonblocking(true).unwrap();
+    // A process forked while the connection is open holds such a copy of the
+    // descriptors until it calls `exec`.
+    let _inherited = dev.try_clone().unwrap();
+    let conn_io = ConnIo::new(BufReader::new(dev.try_clone().unwrap()), dev);
+
+    let mut buf = [0u8; 8];
+    assert_matches!(host.read(&mut buf), Err(e) if e.kind() == ErrorKind::WouldBlock);
+    drop(conn_io);
+    assert_matches!(host.read(&mut buf), Ok(0));
 }
 
 #[test]

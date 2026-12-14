@@ -18,6 +18,7 @@ mod muxer;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
 use std::io::{self, BufRead, BufReader, ErrorKind, IoSlice, IoSliceMut, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -67,6 +68,10 @@ impl DevSpec for UdsVsockSpec {
 }
 
 /// Host-side socket resources for a single connection tracked in [`MuxerSm`].
+///
+/// The socket is explicitly shut down on drop, so that the host peer sees the
+/// end of the stream at once. Closing the descriptors does not guarantee that:
+/// a process forked in the meantime holds copies of them until it calls `exec`.
 #[derive(Debug)]
 struct ConnIo {
     reader: BufReader<UnixStream>,
@@ -232,6 +237,12 @@ impl ConnIo {
         }
 
         (nread, would_block, eof)
+    }
+}
+
+impl Drop for ConnIo {
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(Shutdown::Both);
     }
 }
 
