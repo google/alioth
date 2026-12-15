@@ -83,6 +83,8 @@ pub enum Error {
     InvalidBuffer,
     #[snafu(display("Invalid MTU {mtu}, minimum is 68"))]
     InvalidMtu { mtu: u16 },
+    #[snafu(display("Invalid queue pairs {pairs}, maximum is {max}"))]
+    InvalidQueuePairs { pairs: u16, max: u16 },
     #[snafu(display("{name}: device did not complete reset within {timeout:?}"))]
     ResetTimeout { name: Arc<str>, timeout: Duration },
     #[cfg(target_os = "linux")]
