@@ -74,7 +74,7 @@ fn open_rw_backing(path: &Path) -> crate::blk::Result<Qcow2> {
 /// - cluster 1: refcount table
 /// - cluster 2: refcount block 0 (clusters 0..4 marked refcount=1)
 /// - cluster 3: L1 table (zeroed)
-fn create_empty_qcow2(
+pub(crate) fn create_empty_qcow2(
     path: &Path,
     version: u32,
     cluster_bits: u32,
