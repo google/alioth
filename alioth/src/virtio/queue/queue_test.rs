@@ -29,7 +29,7 @@ use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::{
     DescChain, Queue, QueueReg, RingAddrs, Status, VirtQueue, copy_from_reader, copy_to_writer,
 };
-use crate::virtio::tests::{DATA_ADDR, FakeIrqSender, fixture_queues, fixture_ram_bus};
+use crate::virtio::tests::{DATA_ADDR, TestIrqSender, fixture_queues, fixture_ram_bus};
 
 /// Guest memory plugged by tests, beyond the fixture memory.
 const EXTRA_GPA: u64 = 4 << 20;
@@ -69,6 +69,12 @@ where
     ids: Vec<bool>,
     chains: HashMap<u16, Vec<u16>>,
     next_id: u16,
+}
+
+impl GuestQueue<SplitQueue> {
+    pub fn split(reg: &QueueReg, ram: &Arc<Ram>) -> Self {
+        Self::new(SplitQueue::new(reg, ram, false).unwrap().unwrap(), reg)
+    }
 }
 
 impl<Q> GuestQueue<Q>
@@ -196,12 +202,11 @@ fn test_copy_from_reader() {
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+    let mut guest_q = GuestQueue::split(reg, &ram);
     assert_eq!(host_q.addrs(), &RingAddrs::load(reg).unwrap());
     assert!(ptr_eq(host_q.ram(), &*ram));
 
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     let str_0 = "Hello, World!";
     let str_1 = "Goodbye, World!";
@@ -354,9 +359,8 @@ fn test_copy_to_writer() {
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let mut guest_q = GuestQueue::split(reg, &ram);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     let str_0 = "Hello, World!";
     let str_1 = "Goodbye, World!";
@@ -485,8 +489,7 @@ fn check_handle_deferred<Q>(mut host_q: Queue<Q>, mut guest_q: GuestQueue<Q>, ra
 where
     Q: VirtQueueGuest,
 {
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     let str_0 = "Hello, World!";
     let str_1 = "Goodbye, World!";
@@ -595,9 +598,8 @@ fn test_handle_desc_chain_in_flight() {
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let mut guest_q = GuestQueue::split(reg, &ram);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     let id = guest_q.add_desc(&[], &[(DATA_ADDR, 16)]);
     host_q
@@ -638,9 +640,8 @@ fn test_leak_deferred(#[case] leak: bool) {
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
-    let (irq_tx, _irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let mut guest_q = GuestQueue::split(reg, &ram);
+    let (irq_sender, _irq_rx) = TestIrqSender::channel();
 
     // The chain stays in flight, e.g. as an io_uring request.
     guest_q.add_desc(&[], &[(DATA_ADDR, 16)]);
@@ -669,18 +670,14 @@ fn test_sync_ram() {
     let queues = fixture_queues(1);
     let reg = &queues[0];
     let fixture_ram = ram_bus.load();
-    let mut guest_q = GuestQueue::new(
-        SplitQueue::new(reg, &fixture_ram, false).unwrap().unwrap(),
-        reg,
-    );
+    let mut guest_q = GuestQueue::split(reg, &fixture_ram);
     let extra = ArcMemPages::from_anonymous(EXTRA_SIZE, None, None).unwrap();
     ram_bus.update(|ram| ram.add(EXTRA_GPA, extra)).unwrap();
     let ram = ram_bus.load();
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     // A chain in the extra memory stays in flight.
     let str_0 = "in flight across a layout change";
@@ -754,9 +751,8 @@ fn test_handle_desc_catches_up_with_ram_bus() {
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let mut guest_q = GuestQueue::split(reg, &ram);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     // The driver posts a buffer in memory plugged after the queue moved to
     // its snapshot, e.g. while the worker is handling an earlier event.
@@ -789,9 +785,8 @@ fn test_handle_desc_irq_before_invalid_chain() {
     let mut host_q = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let mut guest_q = GuestQueue::split(reg, &ram);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
 
     // A valid chain followed by one outside guest memory.
     let s = "valid";

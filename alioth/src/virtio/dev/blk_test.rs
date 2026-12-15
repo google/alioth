@@ -17,28 +17,27 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
-use flume::Receiver;
 use rstest::rstest;
 use tempfile::TempDir;
 use zerocopy::{FromZeros, IntoBytes};
 
 use crate::blk::qcow2::{QCOW2_MAGIC, Qcow2Compression, Qcow2Hdr};
 use crate::blk::{self, ImageFormat};
-use crate::mem::mapped::{Ram, RamBus};
+use crate::mem::mapped::Ram;
 use crate::utils::endian::Bu64;
-use crate::virtio::VirtioFeature;
+use crate::virtio::dev::DevSpec;
 use crate::virtio::dev::blk::{BlkFileSpec, Block, Request, RequestType, SECTOR_SIZE, Status};
-use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
-use crate::virtio::queue::QueueReg;
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
 #[cfg(target_os = "linux")]
 use crate::virtio::queue::{Queue, Status as QStatus};
-use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender};
+#[cfg(target_os = "linux")]
+use crate::virtio::tests::{self, TestIrqSender};
+use crate::virtio::tests::{DATA_ADDR, TestWorker};
 use crate::virtio::worker::WorkerApi;
 #[cfg(target_os = "linux")]
 use crate::virtio::worker::io_uring::{BufferAction, VirtioIoUring};
@@ -49,11 +48,7 @@ const STATUS_ADDR: u64 = DATA_ADDR + 0x100;
 const BUF_ADDR: u64 = DATA_ADDR + 0x1000;
 
 struct BlkWorker {
-    ram_bus: Arc<RamBus>,
-    regs: Arc<[QueueReg]>,
-    ctl: WorkerCtl<FakeIrqSender>,
-    irq_rx: Receiver<u16>,
-    handle: JoinHandle<()>,
+    worker: TestWorker,
 }
 
 impl BlkWorker {
@@ -73,44 +68,19 @@ impl BlkWorker {
 
     fn spawn_spec(spec: BlkFileSpec) -> Self {
         let dev = spec.build("blk").unwrap();
-        let ram_bus = Arc::new(tests::fixture_ram_bus());
-        let regs: Arc<[QueueReg]> = Arc::from(tests::fixture_queues(1));
-        let (event_tx, event_rx) = flume::unbounded();
-        let (report_tx, report_rx) = flume::unbounded();
-        let (handle, notifier) = dev
-            .spawn_worker(WorkerParam {
-                event_rx,
-                report_tx,
-                memory: ram_bus.clone(),
-                queue_regs: regs.clone(),
-            })
-            .unwrap();
-        let (irq_tx, irq_rx) = flume::unbounded();
-        let ctl = WorkerCtl::new("blk".into(), event_tx, notifier, report_rx);
-        let param = StartParam {
-            feature: VirtioFeature::VERSION_1.bits(),
-            irq_sender: Arc::new(FakeIrqSender { q_tx: irq_tx }),
-            notifiers: None,
-        };
-        assert!(ctl.wake(WakeEvent::Start { param }));
-        Self {
-            ram_bus,
-            regs,
-            ctl,
-            irq_rx,
-            handle,
-        }
+        let worker = TestWorker::spawn(dev);
+        worker.start_default();
+        Self { worker }
     }
 
     fn run<F>(&self, f: F)
     where
         F: FnOnce(&mut BlkSession<'_>),
     {
-        let ram = self.ram_bus.load();
-        let reg = &self.regs[0];
-        let guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+        let ram = self.worker.ram_bus.load();
+        let guest_q = GuestQueue::split(&self.worker.regs[0], &ram);
         let mut session = BlkSession {
-            worker: self,
+            worker: &self.worker,
             ram: &ram,
             guest_q,
         };
@@ -118,13 +88,12 @@ impl BlkWorker {
     }
 
     fn shutdown(self) {
-        assert!(self.ctl.wake(WakeEvent::Shutdown));
-        self.handle.join().unwrap();
+        self.worker.shutdown();
     }
 }
 
 struct BlkSession<'a> {
-    worker: &'a BlkWorker,
+    worker: &'a TestWorker,
     ram: &'a Ram,
     guest_q: GuestQueue<SplitQueue>,
 }
@@ -144,7 +113,7 @@ impl BlkSession<'_> {
             &[(REQ_ADDR, size_of::<Request>() as u32)],
             &[(BUF_ADDR, len as u32), (STATUS_ADDR, 1)],
         );
-        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        self.worker.notify(0);
         assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
         let used = self.guest_q.get_used().unwrap();
         assert_eq!(used.id, id);
@@ -173,7 +142,7 @@ impl BlkSession<'_> {
             ],
             &[(STATUS_ADDR, 1)],
         );
-        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        self.worker.notify(0);
         assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
         let used = self.guest_q.get_used().unwrap();
         assert_eq!(used.id, id);
@@ -196,7 +165,7 @@ impl BlkSession<'_> {
             &[(REQ_ADDR, size_of::<Request>() as u32)],
             &[(STATUS_ADDR, 1)],
         );
-        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        self.worker.notify(0);
         assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(0));
         let used = self.guest_q.get_used().unwrap();
         assert_eq!(used.id, id);
@@ -461,7 +430,7 @@ fn io_uring_request_changed_in_flight(
     let ram = ram_bus.load();
     let regs = tests::fixture_queues(1);
     let reg = &regs[0];
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+    let mut guest_q = GuestQueue::split(reg, &ram);
     let mut queue = Queue::<SplitQueue>::new(reg, ram_bus.clone(), false)
         .unwrap()
         .unwrap();
@@ -479,8 +448,7 @@ fn io_uring_request_changed_in_flight(
     );
 
     let mut ring = io_uring::IoUring::new(1).unwrap();
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
     queue
         .handle_desc(0, &irq_sender, |chain| {
             let action = VirtioIoUring::handle_desc(&mut block, 0, chain).unwrap();
@@ -737,7 +705,7 @@ fn worker_qcow2_io_uring_mixed_batch_barrier() {
             &[(slots[4].1, SECTOR_SIZE as u32), (slots[4].2, 1)],
         );
 
-        assert!(s.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        s.worker.notify(0);
 
         let mut completed = Vec::new();
         while completed.len() < 5 {

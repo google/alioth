@@ -17,24 +17,22 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use assert_matches::assert_matches;
-use flume::{Receiver, Sender, TryRecvError};
+use flume::TryRecvError;
 use tempfile::TempDir;
 
 use crate::ffi;
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::{ArcMemPages, RamBus};
-use crate::sync::notifier::Notifier;
 use crate::virtio::dev::entropy::{EntropyConfig, EntropySpec};
-use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerParam};
-use crate::virtio::queue::QueueReg;
+use crate::virtio::dev::{DevSpec, Virtio};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
-use crate::virtio::tests::{DATA_ADDR, FakeIrqSender, MEM_SIZE, fixture_queues, fixture_ram_bus};
-use crate::virtio::{DeviceId, FEATURE_BUILT_IN, VirtioFeature};
+use crate::virtio::tests::{DATA_ADDR, MEM_SIZE, TestWorker, fixture_ram_bus};
+use crate::virtio::{DeviceId, FEATURE_BUILT_IN};
 
 #[test]
 fn entry_config_test() {
@@ -49,12 +47,6 @@ fn entry_config_test() {
 fn entropy_test() {
     let ram_bus = Arc::new(fixture_ram_bus());
     let ram = ram_bus.load();
-    let regs: Arc<[QueueReg]> = Arc::from(fixture_queues(1));
-
-    let mut guest_q = GuestQueue::new(
-        SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap(),
-        &regs[0],
-    );
 
     let buf0_addr = DATA_ADDR;
     let buf1_addr = buf0_addr + (4 << 10);
@@ -77,24 +69,9 @@ fn entropy_test() {
     assert_matches!(*dev.config(), EntropyConfig);
     assert_eq!(dev.feature(), FEATURE_BUILT_IN);
 
-    let (tx, rx) = flume::unbounded();
-    let (handle, notifier) = dev
-        .spawn_worker(WorkerParam {
-            event_rx: rx,
-            report_tx: flume::unbounded().0,
-            memory: ram_bus.clone(),
-            queue_regs: regs,
-        })
-        .unwrap();
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = Arc::new(FakeIrqSender { q_tx: irq_tx });
-    let start_param = StartParam {
-        feature: VirtioFeature::VERSION_1.bits(),
-        irq_sender,
-        notifiers: Option::<Arc<[Notifier]>>::None,
-    };
-    tx.send(WakeEvent::Start { param: start_param }).unwrap();
-    notifier.notify().unwrap();
+    let worker = TestWorker::spawn_on(dev, ram_bus.clone());
+    worker.start_default();
+    let mut guest_q = GuestQueue::split(&worker.regs[0], &ram);
 
     let mut writer = OpenOptions::new()
         .write(true)
@@ -103,15 +80,16 @@ fn entropy_test() {
         .unwrap();
 
     let id0 = guest_q.add_desc(&[], &[(buf0_addr, 4 << 10)]);
-    tx.send(WakeEvent::Notify { q_index: 0 }).unwrap();
-    notifier.notify().unwrap();
-    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    worker.notify(0);
+    assert_eq!(worker.irq_rx.try_recv(), Err(TryRecvError::Empty));
 
     writer.write_all(s0.as_bytes()).unwrap();
     writer.flush().unwrap();
-    tx.send(WakeEvent::Notify { q_index: 0 }).unwrap();
-    notifier.notify().unwrap();
-    assert_eq!(irq_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
+    worker.notify(0);
+    assert_eq!(
+        worker.irq_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        0
+    );
     let used0 = guest_q.get_used().unwrap();
     assert_eq!(used0.id, id0);
     assert_eq!(used0.len, s0.len() as u32);
@@ -130,17 +108,17 @@ fn entropy_test() {
     writer.write_all(s1.as_bytes()).unwrap();
     writer.flush().unwrap();
     let id1 = guest_q.add_desc(&[], &[(buf1_addr, 4 << 10)]);
-    tx.send(WakeEvent::Notify { q_index: 0 }).unwrap();
-    notifier.notify().unwrap();
-    assert_eq!(irq_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
+    worker.notify(0);
+    assert_eq!(
+        worker.irq_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+        0
+    );
 
     let used1 = guest_q.get_used().unwrap();
     assert_eq!(used1.id, id1);
     assert_eq!(used1.len, s1.len() as u32);
 
-    tx.send(WakeEvent::Shutdown).unwrap();
-    notifier.notify().unwrap();
-    handle.join().unwrap();
+    worker.shutdown();
 
     for (s, addr) in [(s0, buf0_addr), (s1, buf1_addr)] {
         let mut buf = vec![0u8; s.len()];
@@ -153,23 +131,13 @@ fn entropy_test() {
 struct EntropyWorker {
     guest_q: GuestQueue<SplitQueue>,
     writer: File,
-    tx: Sender<WakeEvent<FakeIrqSender>>,
-    irq_rx: Receiver<u16>,
-    notifier: Arc<Notifier>,
-    handle: JoinHandle<()>,
+    worker: TestWorker,
     _temp_dir: TempDir,
 }
 
 impl EntropyWorker {
     /// Starts a worker whose queue is in the fixture memory of `ram_bus`.
     fn start(ram_bus: &Arc<RamBus>) -> Self {
-        let regs: Arc<[QueueReg]> = Arc::from(fixture_queues(1));
-        let ram = ram_bus.load();
-        let guest_q = GuestQueue::new(
-            SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap(),
-            &regs[0],
-        );
-
         let temp_dir = TempDir::new().unwrap();
         let pipe_path = temp_dir.path().join("urandom");
         let pipe_path_c = CString::new(pipe_path.as_os_str().as_encoded_bytes()).unwrap();
@@ -179,23 +147,10 @@ impl EntropyWorker {
         };
         let dev = param.build("entropy").unwrap();
 
-        let (tx, rx) = flume::unbounded();
-        let (handle, notifier) = dev
-            .spawn_worker(WorkerParam {
-                event_rx: rx,
-                report_tx: flume::unbounded().0,
-                memory: ram_bus.clone(),
-                queue_regs: regs,
-            })
-            .unwrap();
-        let (irq_tx, irq_rx) = flume::unbounded();
-        let start_param = StartParam {
-            feature: VirtioFeature::VERSION_1.bits(),
-            irq_sender: Arc::new(FakeIrqSender { q_tx: irq_tx }),
-            notifiers: None,
-        };
-        tx.send(WakeEvent::Start { param: start_param }).unwrap();
-        notifier.notify().unwrap();
+        let worker = TestWorker::spawn_on(dev, ram_bus.clone());
+        worker.start_default();
+        let ram = ram_bus.load();
+        let guest_q = GuestQueue::split(&worker.regs[0], &ram);
         let writer = OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
@@ -204,10 +159,7 @@ impl EntropyWorker {
         EntropyWorker {
             guest_q,
             writer,
-            tx,
-            irq_rx,
-            notifier,
-            handle,
+            worker,
             _temp_dir: temp_dir,
         }
     }
@@ -217,9 +169,8 @@ impl EntropyWorker {
         self.writer.write_all(s.as_bytes()).unwrap();
         self.writer.flush().unwrap();
         let id = self.guest_q.add_desc(&[], &[(gpa, 4 << 10)]);
-        self.tx.send(WakeEvent::Notify { q_index: 0 }).unwrap();
-        self.notifier.notify().unwrap();
-        let irq = self.irq_rx.recv_timeout(Duration::from_secs(1));
+        self.worker.notify(0);
+        let irq = self.worker.irq_rx.recv_timeout(Duration::from_secs(1));
         assert_eq!(irq, Ok(0), "no response for a buffer at {gpa:#x}");
         let used = self.guest_q.get_used().unwrap();
         assert_eq!(used.id, id);
@@ -227,9 +178,7 @@ impl EntropyWorker {
     }
 
     fn shutdown(self) {
-        self.tx.send(WakeEvent::Shutdown).unwrap();
-        self.notifier.notify().unwrap();
-        self.handle.join().unwrap();
+        self.worker.shutdown();
     }
 }
 

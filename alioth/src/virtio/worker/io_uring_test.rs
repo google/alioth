@@ -29,15 +29,15 @@ use crate::ffi;
 use crate::mem::mapped::ArcMemPages;
 use crate::sync::notifier::Notifier;
 use crate::virtio::dev::entropy::{EntropyConfig, EntropyFeature};
-use crate::virtio::dev::{ActiveBackend, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
+use crate::virtio::dev::{ActiveBackend, Virtio, WorkerParam};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
-use crate::virtio::queue::{self, DescChain, Queue, QueueReg, VirtQueue};
-use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender, fixture_queues, fixture_ram_bus};
+use crate::virtio::queue::{self, DescChain, Queue, VirtQueue};
+use crate::virtio::tests::{DATA_ADDR, TestIrqSender, TestWorker, fixture_queues, fixture_ram_bus};
 use crate::virtio::worker::io_uring::{
     ActiveIoUring, BufferAction, IoUring, RING_SIZE, VirtioIoUring,
 };
-use crate::virtio::{DeviceId, FEATURE_BUILT_IN, IrqSender, Result, VirtioFeature};
+use crate::virtio::{DeviceId, FEATURE_BUILT_IN, IrqSender, Result};
 
 /// A device that reads guest buffers from a pipe with io_uring.
 #[derive(Debug)]
@@ -122,9 +122,6 @@ fn pipe() -> (OwnedFd, File) {
 
 #[test]
 fn io_uring_drain_test() {
-    let ram_bus = Arc::new(fixture_ram_bus());
-    let regs: Arc<[QueueReg]> = Arc::from(fixture_queues(1));
-
     let (reader, mut writer) = pipe();
     let observer = unsafe { File::from_raw_fd(libc::dup(reader.as_raw_fd())) };
     let (submitted_tx, submitted_rx) = flume::unbounded();
@@ -138,42 +135,23 @@ fn io_uring_drain_test() {
         resets: resets.clone(),
     };
 
-    let (tx, rx) = flume::unbounded();
-    let (handle, notifier) = dev
-        .spawn_worker(WorkerParam {
-            event_rx: rx,
-            report_tx: flume::unbounded().0,
-            memory: ram_bus.clone(),
-            queue_regs: regs.clone(),
-        })
-        .unwrap();
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let start_param = StartParam {
-        feature: VirtioFeature::VERSION_1.bits(),
-        irq_sender: Arc::new(FakeIrqSender { q_tx: irq_tx }),
-        notifiers: Option::<Arc<[Notifier]>>::None,
-    };
-    tx.send(WakeEvent::Start { param: start_param }).unwrap();
-    notifier.notify().unwrap();
+    let worker = TestWorker::spawn(dev);
+    let ram_bus = worker.ram_bus.clone();
+    worker.start_default();
 
     // The pipe is empty, so the read stays in flight.
     {
         let ram = ram_bus.load();
-        let mut guest_q = GuestQueue::new(
-            SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap(),
-            &regs[0],
-        );
+        let mut guest_q = GuestQueue::split(&worker.regs[0], &ram);
         let id = guest_q.add_desc(&[], &[(DATA_ADDR, 4 << 10)]);
-        tx.send(WakeEvent::Notify { q_index: 0 }).unwrap();
-        notifier.notify().unwrap();
+        worker.notify(0);
         assert_eq!(submitted_rx.recv_timeout(Duration::from_secs(1)), Ok(id));
     }
 
     // Shutting down cancels and reaps the read, instead of hanging or
     // leaving it to the kernel after the worker releases guest memory.
-    tx.send(WakeEvent::Shutdown).unwrap();
-    notifier.notify().unwrap();
-    handle.join().unwrap();
+    let irq_rx = worker.irq_rx.clone();
+    worker.shutdown();
     assert_eq!(completed.load(Ordering::Relaxed), 0);
     assert_eq!(resets.load(Ordering::Acquire), 1);
     assert!(irq_rx.try_recv().is_err());
@@ -199,10 +177,7 @@ fn io_uring_drain_cancels_pending_reads() {
     let ram_bus = Arc::new(fixture_ram_bus());
     let ram = ram_bus.load();
     let regs = fixture_queues(1);
-    let mut guest_q = GuestQueue::new(
-        SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap(),
-        &regs[0],
-    );
+    let mut guest_q = GuestQueue::split(&regs[0], &ram);
     guest_q.add_desc(&[], &[(DATA_ADDR, 4 << 10)]);
 
     let (reader, mut writer) = pipe();
@@ -217,8 +192,7 @@ fn io_uring_drain_cancels_pending_reads() {
         resets: Arc::default(),
     };
 
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
     let mut queues = [Queue::<SplitQueue>::new(&regs[0], ram_bus.clone(), false).unwrap()];
     let mut active = ActiveIoUring {
         ring: io_uring::IoUring::new(RING_SIZE as u32).unwrap(),
@@ -256,12 +230,7 @@ fn io_uring_request_in_flight_across_layout_change() {
 
     let ram_bus = Arc::new(fixture_ram_bus());
     let regs = fixture_queues(1);
-    let mut guest_q = GuestQueue::new(
-        SplitQueue::new(&regs[0], &ram_bus.load(), false)
-            .unwrap()
-            .unwrap(),
-        &regs[0],
-    );
+    let mut guest_q = GuestQueue::split(&regs[0], &ram_bus.load());
     let pages = ArcMemPages::from_anonymous(1 << 20, None, None).unwrap();
     ram_bus.update(|ram| ram.add(EXTRA_GPA, pages)).unwrap();
     let ram = ram_bus.load();
@@ -276,8 +245,7 @@ fn io_uring_request_in_flight_across_layout_change() {
         completed: Arc::default(),
         resets: Arc::default(),
     };
-    let (irq_tx, irq_rx) = flume::unbounded();
-    let irq_sender = FakeIrqSender { q_tx: irq_tx };
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
     let mut queues = [Queue::<SplitQueue>::new(&regs[0], ram_bus.clone(), false).unwrap()];
     let mut active = ActiveIoUring {
         ring: io_uring::IoUring::new(RING_SIZE as u32).unwrap(),
@@ -317,9 +285,6 @@ fn io_uring_request_in_flight_across_layout_change() {
 
 #[test]
 fn io_uring_reset_test() {
-    let ram_bus = Arc::new(tests::fixture_ram_bus());
-    let regs: Arc<[QueueReg]> = Arc::from(tests::fixture_queues(1));
-
     let (reader, _writer) = pipe();
     let (submitted_tx, submitted_rx) = flume::unbounded();
     let completed = Arc::new(AtomicUsize::new(0));
@@ -332,55 +297,31 @@ fn io_uring_reset_test() {
         resets: resets.clone(),
     };
 
-    let (event_tx, event_rx) = flume::unbounded();
-    let (report_tx, report_rx) = flume::unbounded();
-    let (handle, notifier) = dev
-        .spawn_worker(WorkerParam {
-            event_rx,
-            report_tx,
-            memory: ram_bus.clone(),
-            queue_regs: regs.clone(),
-        })
-        .unwrap();
-    let ctl = WorkerCtl::new("pipe-reader".into(), event_tx, notifier, report_rx);
+    let worker = TestWorker::spawn(dev);
 
     // Resetting before start does not invoke VirtioIoUring::reset.
-    let seq = ctl.request_reset();
-    ctl.wait_reset(seq, Duration::from_secs(5)).unwrap();
+    worker.reset(Duration::from_secs(5));
     assert_eq!(resets.load(Ordering::Acquire), 0);
 
-    let (irq_tx, _irq_rx) = flume::unbounded();
-    let irq_sender = Arc::new(FakeIrqSender { q_tx: irq_tx });
-    let start = || StartParam {
-        feature: VirtioFeature::VERSION_1.bits(),
-        irq_sender: irq_sender.clone(),
-        notifiers: None,
-    };
-    assert!(ctl.wake(WakeEvent::Start { param: start() }));
+    worker.start_default();
 
     // Submit an in-flight read and then reset the device.
     {
-        let ram = ram_bus.load();
-        let mut guest_q = GuestQueue::new(
-            SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap(),
-            &regs[0],
-        );
+        let ram = worker.ram_bus.load();
+        let mut guest_q = GuestQueue::split(&worker.regs[0], &ram);
         let id = guest_q.add_desc(&[], &[(DATA_ADDR, 4 << 10)]);
-        assert!(ctl.wake(WakeEvent::Notify { q_index: 0 }));
+        worker.notify(0);
         assert_eq!(submitted_rx.recv_timeout(Duration::from_secs(1)), Ok(id));
     }
 
-    let seq = ctl.request_reset();
-    ctl.wait_reset(seq, Duration::from_secs(5)).unwrap();
+    worker.reset(Duration::from_secs(5));
     assert_eq!(completed.load(Ordering::Relaxed), 0);
     assert_eq!(resets.load(Ordering::Acquire), 1);
 
     // Re-activate and reset a second time.
-    assert!(ctl.wake(WakeEvent::Start { param: start() }));
-    let seq = ctl.request_reset();
-    ctl.wait_reset(seq, Duration::from_secs(5)).unwrap();
+    worker.start_default();
+    worker.reset(Duration::from_secs(5));
     assert_eq!(resets.load(Ordering::Acquire), 2);
 
-    assert!(ctl.wake(WakeEvent::Shutdown));
-    handle.join().unwrap();
+    worker.shutdown();
 }

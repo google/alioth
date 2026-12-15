@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,32 +23,10 @@ use crate::virtio::dev::vsock::VsockConfig;
 use crate::virtio::dev::vsock::vhost_vsock::VhostVsock;
 use crate::virtio::queue::Queue;
 use crate::virtio::queue::split::SplitQueue;
+use crate::virtio::tests::TestIrqSender;
 use crate::virtio::vhost::{Error as VhostError, VhostDev};
 use crate::virtio::worker::mio::{ActiveMio, VirtioMio};
-use crate::virtio::{Error, IrqSender, Result, VirtioFeature};
-
-#[derive(Debug)]
-struct DummyIrqSender;
-
-impl IrqSender for DummyIrqSender {
-    fn queue_irq(&self, _idx: u16) {}
-
-    fn config_irq(&self) {}
-
-    fn queue_irqfd<F, T>(&self, _idx: u16, _f: F) -> Result<T>
-    where
-        F: FnOnce(BorrowedFd) -> Result<T>,
-    {
-        unimplemented!()
-    }
-
-    fn config_irqfd<F, T>(&self, _f: F) -> Result<T>
-    where
-        F: FnOnce(BorrowedFd) -> Result<T>,
-    {
-        unimplemented!()
-    }
-}
+use crate::virtio::{Error, VirtioFeature};
 
 #[test]
 fn test_vhost_vsock_handle_event_and_queue() {
@@ -75,7 +52,7 @@ fn test_vhost_vsock_handle_event_and_queue() {
 
     let notifiers = [kick_0];
     let mut queues: [Option<Queue<SplitQueue>>; 0] = [];
-    let irq_sender = DummyIrqSender;
+    let irq_sender = TestIrqSender::default();
     let mut active_mio = ActiveMio {
         queues: &mut queues,
         irq_sender: &irq_sender,

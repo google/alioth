@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
@@ -32,7 +31,7 @@ use crate::virtio::dev::{
 };
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::{Queue, VirtQueue};
-use crate::virtio::tests::{MEM_SIZE, fixture_queues, fixture_ram_bus};
+use crate::virtio::tests::{MEM_SIZE, TestIrqSender, TestWorker, fixture_ram_bus};
 use crate::virtio::worker::mio::{ActiveMio, Mio, VirtioMio};
 use crate::virtio::{DeviceId, Error, IrqSender, Result, VirtioFeature, error};
 
@@ -153,45 +152,14 @@ impl VirtioMio for FakeDev {
     }
 }
 
-/// Counts configuration interrupts.
-#[derive(Debug, Default)]
-struct TestIrqSender {
-    config_irqs: AtomicU32,
-}
-
-impl IrqSender for TestIrqSender {
-    fn queue_irq(&self, _idx: u16) {}
-
-    fn config_irq(&self) {
-        self.config_irqs.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn queue_irqfd<F, T>(&self, _idx: u16, _f: F) -> Result<T>
-    where
-        F: FnOnce(BorrowedFd) -> Result<T>,
-    {
-        unimplemented!()
-    }
-
-    fn config_irqfd<F, T>(&self, _f: F) -> Result<T>
-    where
-        F: FnOnce(BorrowedFd) -> Result<T>,
-    {
-        unimplemented!()
-    }
-}
-
-struct TestWorker {
-    ctl: Arc<WorkerCtl<TestIrqSender>>,
-    handle: JoinHandle<()>,
-    irq_sender: Arc<TestIrqSender>,
-    ram_bus: Arc<RamBus>,
+struct FakeWorker {
+    worker: TestWorker,
     fail_activate: Arc<AtomicBool>,
     activations: Arc<AtomicU32>,
     resets: Arc<AtomicU32>,
 }
 
-impl TestWorker {
+impl FakeWorker {
     fn spawn() -> Self {
         Self::spawn_on(Arc::new(fixture_ram_bus()))
     }
@@ -205,20 +173,9 @@ impl TestWorker {
         let fail_activate = dev.fail_activate.clone();
         let activations = dev.activations.clone();
         let resets = dev.resets.clone();
-        let (event_tx, event_rx) = flume::unbounded();
-        let (report_tx, report_rx) = flume::unbounded();
-        let param = WorkerParam {
-            event_rx,
-            report_tx,
-            memory: ram_bus.clone(),
-            queue_regs: Arc::from(fixture_queues(1)),
-        };
-        let (handle, notifier) = dev.spawn_worker(param).unwrap();
-        TestWorker {
-            ctl: Arc::new(WorkerCtl::new("fake".into(), event_tx, notifier, report_rx)),
-            handle,
-            irq_sender: Arc::default(),
-            ram_bus,
+        let worker = TestWorker::spawn_on(dev, ram_bus);
+        FakeWorker {
+            worker,
             fail_activate,
             activations,
             resets,
@@ -231,18 +188,14 @@ impl TestWorker {
 
     /// Starts the device with the queue notifiers of a transport.
     fn start_with(&self, notifiers: Option<Arc<[Notifier]>>) {
-        let param = StartParam {
-            feature: VirtioFeature::VERSION_1.bits(),
-            irq_sender: self.irq_sender.clone(),
-            notifiers,
-        };
-        assert!(self.ctl.wake(WakeEvent::Start { param }));
+        self.worker
+            .start(VirtioFeature::VERSION_1.bits(), notifiers);
     }
 
     fn reset(&self) {
-        let seq = self.ctl.request_reset();
-        assert_matches!(self.ctl.wait_reset(seq, TIMEOUT), Ok(()));
-        assert!(self.ctl.poll_reset(seq));
+        let seq = self.worker.ctl.request_reset();
+        assert_matches!(self.worker.ctl.wait_reset(seq, TIMEOUT), Ok(()));
+        assert!(self.worker.ctl.poll_reset(seq));
     }
 
     fn resets(&self) -> u32 {
@@ -250,7 +203,7 @@ impl TestWorker {
     }
 
     fn config_irqs(&self) -> u32 {
-        self.irq_sender.config_irqs.load(Ordering::Acquire)
+        self.worker.irq_sender.config_irqs.load(Ordering::Acquire)
     }
 
     /// Waits until the device has been activated `count` times.
@@ -265,21 +218,20 @@ impl TestWorker {
     /// Waits until the worker reports a failure.
     fn wait_failed(&self) {
         let deadline = Instant::now() + TIMEOUT;
-        while !self.ctl.failed() {
+        while !self.worker.ctl.failed() {
             assert!(Instant::now() < deadline, "no failure reported");
             thread::sleep(Duration::from_millis(1));
         }
     }
 
     fn shutdown(self) {
-        assert!(self.ctl.wake(WakeEvent::Shutdown));
-        self.handle.join().unwrap();
+        self.worker.shutdown();
     }
 }
 
 #[test]
 fn test_worker_reset_before_start() {
-    let worker = TestWorker::spawn();
+    let worker = FakeWorker::spawn();
     worker.reset();
     // The device has not started, so there was nothing to clean up.
     assert_eq!(worker.resets(), 0);
@@ -288,7 +240,7 @@ fn test_worker_reset_before_start() {
 
 #[test]
 fn test_worker_reset_after_start() {
-    let worker = TestWorker::spawn();
+    let worker = FakeWorker::spawn();
     worker.start();
     worker.reset();
     // The worker acknowledges a reset only after cleaning up.
@@ -297,7 +249,7 @@ fn test_worker_reset_after_start() {
     worker.start();
     worker.reset();
     assert_eq!(worker.resets(), 2);
-    assert!(!worker.ctl.failed());
+    assert!(!worker.worker.ctl.failed());
     assert_eq!(worker.config_irqs(), 0);
     worker.shutdown();
 }
@@ -333,7 +285,7 @@ fn test_worker_notifies_offloaded_queues_on_start() {
         offloaded: Some(1),
         ..Default::default()
     };
-    let worker = TestWorker::spawn_dev(dev, Arc::new(fixture_ram_bus()));
+    let worker = FakeWorker::spawn_dev(dev, Arc::new(fixture_ram_bus()));
     let mut observer = Poll::new().unwrap();
     let mut notifiers = [Notifier::new().unwrap(), Notifier::new().unwrap()];
     let registry = observer.registry();
@@ -353,7 +305,7 @@ fn test_worker_notifies_offloaded_queues_on_start() {
 
 #[test]
 fn test_worker_survives_activation_failure() {
-    let worker = TestWorker::spawn();
+    let worker = FakeWorker::spawn();
     worker.fail_activate.store(true, Ordering::Release);
     worker.start();
     // The worker cleans up the partially activated device before reporting
@@ -364,7 +316,7 @@ fn test_worker_survives_activation_failure() {
     // The worker stays alive to complete the reset, which brings the device
     // back into service.
     worker.reset();
-    assert!(!worker.ctl.failed());
+    assert!(!worker.worker.ctl.failed());
     // The worker has notified the driver of the failure.
     assert_eq!(worker.config_irqs(), 1);
 
@@ -372,35 +324,39 @@ fn test_worker_survives_activation_failure() {
     worker.start();
     worker.reset();
     assert_eq!(worker.resets(), 2);
-    assert!(!worker.ctl.failed());
+    assert!(!worker.worker.ctl.failed());
     worker.shutdown();
 }
 
 #[test]
 fn test_worker_fails_without_rings() {
-    let worker = TestWorker::spawn();
+    let worker = FakeWorker::spawn();
     worker.start();
     worker.wait_activations(1);
 
     // The driver takes away the memory of the rings while the device runs.
     // Before the next event, the worker tries to move the queue to the new
     // layout, and fails.
-    let pages = worker.ram_bus.update(|ram| ram.remove(0)).unwrap();
-    assert!(worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
+    let pages = worker.worker.ram_bus.update(|ram| ram.remove(0)).unwrap();
+    assert!(worker.worker.ctl.wake(WakeEvent::Notify { q_index: 0 }));
     worker.wait_failed();
     assert_eq!(worker.resets(), 1);
 
     // A reset brings the device back into service.
     worker.reset();
-    assert!(!worker.ctl.failed());
+    assert!(!worker.worker.ctl.failed());
     assert_eq!(worker.config_irqs(), 1);
 
-    worker.ram_bus.update(|ram| ram.add(0, pages)).unwrap();
+    worker
+        .worker
+        .ram_bus
+        .update(|ram| ram.add(0, pages))
+        .unwrap();
     worker.start();
     worker.wait_activations(2);
     worker.reset();
     assert_eq!(worker.resets(), 2);
-    assert!(!worker.ctl.failed());
+    assert!(!worker.worker.ctl.failed());
     worker.shutdown();
 }
 
@@ -413,9 +369,9 @@ fn test_worker_kicked_after_mem_update() {
         memory.add_region(gpa, Arc::new(region)).unwrap();
     };
     add_ram(0, MEM_SIZE);
-    let worker = TestWorker::spawn_on(memory.ram_bus());
+    let worker = FakeWorker::spawn_on(memory.ram_bus());
     let kick = KickWorker {
-        ctl: Arc::downgrade(&worker.ctl),
+        ctl: Arc::downgrade(&worker.worker.ctl),
     };
     memory.register_update_callback(Box::new(kick)).unwrap();
     worker.start();
@@ -516,9 +472,9 @@ fn test_handle_event_syncs_ram_once_per_layout() {
 
 #[test]
 fn test_worker_exit_completes_reset() {
-    let worker = TestWorker::spawn();
+    let worker = FakeWorker::spawn();
     worker.start();
-    let TestWorker { ctl, handle, .. } = worker;
+    let TestWorker { ctl, handle, .. } = worker.worker;
     assert!(ctl.wake(WakeEvent::Shutdown));
     handle.join().unwrap();
 
