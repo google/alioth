@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Oskolkov <posk@google.com>
+Date: Mon, 14 Dec 2026 13:06:06 -0800
+Subject: [PATCH] iommu/virtio: avoid spinning on broken virtqueue during
+ shutdown
+
+With CONFIG_IOMMU_DEFAULT_DMA_LAZY enabled (default on x86_64),
+viommu_unmap_pages() queues VIRTIO_IOMMU_T_UNMAP requests onto
+viommu->requests without kicking the request virtqueue and relies on
+dma-iommu fq_timer to call viommu_flush_iotlb_all() later.
+
+During system poweroff, virtio_dev_shutdown() invokes
+virtio_device_shutdown() on virtio-iommu, which calls
+virtio_break_device() and resets the device while deferred unmap
+requests remain queued. When fq_flush_timeout() subsequently runs
+(or races with shutdown), __viommu_sync_req() ignores
+virtqueue_kick() returning false and spins forever with IRQs disabled
+because virtqueue_get_buf() unconditionally returns NULL on a broken
+virtqueue.
+
+Check virtqueue_is_broken() and virtqueue_kick() in
+__viommu_sync_req(), returning -EIO and marking any synchronous
+waiter status as VIRTIO_IOMMU_S_IOERR (keeping descriptors allocated
+in case reset has not completed), propagate the error in
+__viommu_add_req(), and add viommu_shutdown() to break the queues and
+serialize with request_lock before resetting the device.
+
+diff --git a/drivers/iommu/virtio-iommu.c b/drivers/iommu/virtio-iommu.c
+index 7fde3ddf231a..27d2cf545aeb 100644
+--- a/drivers/iommu/virtio-iommu.c
++++ b/drivers/iommu/virtio-iommu.c
+@@ -161,13 +161,18 @@ static int __viommu_sync_req(struct viommu_dev *viommu)
+ 
+ 	assert_spin_locked(&viommu->request_lock);
+ 
+-	virtqueue_kick(vq);
++	if (unlikely(virtqueue_is_broken(vq) || !virtqueue_kick(vq)))
++		goto err_io;
+ 
+ 	while (!list_empty(&viommu->requests)) {
+ 		len = 0;
+ 		req = virtqueue_get_buf(vq, &len);
+-		if (!req)
++		if (!req) {
++			if (unlikely(virtqueue_is_broken(vq)))
++				goto err_io;
++			cpu_relax();
+ 			continue;
++		}
+ 
+ 		if (!len)
+ 			viommu_set_req_status(req->buf, req->len,
+@@ -183,6 +188,22 @@ static int __viommu_sync_req(struct viommu_dev *viommu)
+ 	}
+ 
+ 	return 0;
++
++err_io:
++	/*
++	 * Keep queued requests allocated in case device reset has not finished
++	 * yet; only fail synchronous waiters and drop writeback pointers.
++	 */
++	list_for_each_entry(req, &viommu->requests, list) {
++		if (!req->writeback)
++			continue;
++		write_len = req->len - req->write_offset;
++		viommu_set_req_status(req->writeback, write_len,
++				      VIRTIO_IOMMU_S_IOERR);
++		req->writeback = NULL;
++	}
++
++	return -EIO;
+ }
+ 
+ static int viommu_sync_req(struct viommu_dev *viommu)
+@@ -248,7 +269,8 @@ static int __viommu_add_req(struct viommu_dev *viommu, void *buf, size_t len,
+ 	ret = virtqueue_add_sgs(vq, sg, 1, 1, req, GFP_ATOMIC);
+ 	if (ret == -ENOSPC) {
+ 		/* If the queue is full, sync and retry */
+-		if (!__viommu_sync_req(viommu))
++		ret = __viommu_sync_req(viommu);
++		if (!ret)
+ 			ret = virtqueue_add_sgs(vq, sg, 1, 1, req, GFP_ATOMIC);
+ 	}
+ 	if (ret)
+@@ -1265,6 +1287,21 @@ static void viommu_remove(struct virtio_device *vdev)
+ 	dev_info(&vdev->dev, "device removed\n");
+ }
+ 
++static void viommu_shutdown(struct virtio_device *vdev)
++{
++	struct viommu_dev *viommu = vdev->priv;
++	unsigned long flags;
++
++	/*
++	 * Break the queues and wait for any in-flight request_lock holder
++	 * (such as a deferred IOTLB flush timer) to exit before resetting.
++	 */
++	virtio_break_device(vdev);
++	spin_lock_irqsave(&viommu->request_lock, flags);
++	spin_unlock_irqrestore(&viommu->request_lock, flags);
++	virtio_device_shutdown(vdev);
++}
++
+ static void viommu_config_changed(struct virtio_device *vdev)
+ {
+ 	dev_warn(&vdev->dev, "config changed\n");
+@@ -1292,6 +1329,7 @@ static struct virtio_driver virtio_iommu_drv = {
+ 	.feature_table_size	= ARRAY_SIZE(features),
+ 	.probe			= viommu_probe,
+ 	.remove			= viommu_remove,
++	.shutdown		= viommu_shutdown,
+ 	.config_changed		= viommu_config_changed,
+ };
+ 
