@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::{IoSlice, IoSliceMut, Read};
+use std::io::{IoSliceMut, Read};
 use std::mem::size_of;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread;
@@ -30,16 +30,15 @@ use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqInfo, VfioIrqInfoFlag, VfioRegionInfo,
     VfioRegionInfoCap, VfioRegionInfoCapSparseMmap, VfioRegionInfoFlag, VfioRegionSparseMmapArea,
 };
-use crate::utils::uds::{recv_msg_with_fds, send_msg_with_fds};
+use crate::utils::uds::recv_msg_with_fds;
 use crate::vfio::Error;
 use crate::vfio::device::Device;
 use crate::vfio::user::bindings::{
     VfioRegionInfoCapSparseMmapFds, VfioRegionSparseMmapFdArea, VfioUserCmd, VfioUserDeviceInfo,
-    VfioUserDmaUnmap, VfioUserHeader, VfioUserHeaderFlag, VfioUserIoFdType, VfioUserIoeventFdFlag,
-    VfioUserMessageType, VfioUserRegionAccess, VfioUserRegionInfoCap, VfioUserRegionIoFds,
-    VfioUserSubRegionIoeventFd, VfioUserVersion,
+    VfioUserDmaUnmap, VfioUserHeader, VfioUserIoFdType, VfioUserIoeventFdFlag,
+    VfioUserRegionAccess, VfioUserRegionInfoCap, VfioUserSubRegionIoeventFd, VfioUserVersion,
 };
-use crate::vfio::user::conn::VfioUserSession;
+use crate::vfio::user::conn::{VfioUserSession, tests as conn_tests};
 use crate::vfio::user::device::{UpdateVfioUserMapping, VfioUserDevice};
 
 fn handle_vfio_user_server(mut stream: &UnixStream) {
@@ -80,21 +79,12 @@ fn handle_vfio_user_server(mut stream: &UnixStream) {
             VfioUserCmd::VERSION => {
                 let reply_version = VfioUserVersion { major: 0, minor: 2 };
                 let cap_str = b"{\"capabilities\":{\"max_msg_fds\":32}}\0";
-                let reply_size =
-                    size_of::<VfioUserHeader>() + size_of::<VfioUserVersion>() + cap_str.len();
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::VERSION,
-                    msg_size: reply_size as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(reply_version.as_bytes()),
-                    IoSlice::new(cap_str),
-                ];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_reply(
+                    stream,
+                    &req_header,
+                    &[reply_version.as_bytes(), cap_str],
+                    &[],
+                );
             }
             VfioUserCmd::DEVICE_GET_INFO => {
                 let dev_info = VfioUserDeviceInfo {
@@ -103,19 +93,7 @@ fn handle_vfio_user_server(mut stream: &UnixStream) {
                     num_regions: 2,
                     num_irqs: 2,
                 };
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DEVICE_GET_INFO,
-                    msg_size: (size_of::<VfioUserHeader>() + size_of::<VfioUserDeviceInfo>())
-                        as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(dev_info.as_bytes()),
-                ];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_reply(stream, &req_header, &[dev_info.as_bytes()], &[]);
             }
             VfioUserCmd::DEVICE_GET_REGION_INFO => {
                 let (reg_req, _) = VfioRegionInfo::read_from_prefix(&payload_buf).unwrap();
@@ -146,22 +124,8 @@ fn handle_vfio_user_server(mut stream: &UnixStream) {
                         None,
                     )
                 };
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DEVICE_GET_REGION_INFO,
-                    msg_size: (size_of::<VfioUserHeader>() + size_of::<VfioRegionInfo>()) as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(reg_info.as_bytes()),
-                ];
-                if let Some(fd) = fd_to_send {
-                    send_msg_with_fds(stream, &slices, &[fd]).unwrap();
-                } else {
-                    send_msg_with_fds(stream, &slices, &[]).unwrap();
-                }
+                let fds = fd_to_send.as_slice();
+                conn_tests::send_reply(stream, &req_header, &[reg_info.as_bytes()], fds);
             }
             VfioUserCmd::DEVICE_GET_IRQ_INFO => {
                 let (irq_req, _) = VfioIrqInfo::read_from_prefix(&payload_buf).unwrap();
@@ -171,40 +135,10 @@ fn handle_vfio_user_server(mut stream: &UnixStream) {
                     index: irq_req.index,
                     count: 4,
                 };
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DEVICE_GET_IRQ_INFO,
-                    msg_size: (size_of::<VfioUserHeader>() + size_of::<VfioIrqInfo>()) as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(irq_info.as_bytes()),
-                ];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_reply(stream, &req_header, &[irq_info.as_bytes()], &[]);
             }
-            VfioUserCmd::DEVICE_RESET => {
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DEVICE_RESET,
-                    msg_size: size_of::<VfioUserHeader>() as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [IoSlice::new(reply_hdr.as_bytes())];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
-            }
-            VfioUserCmd::DEVICE_SET_IRQS => {
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DEVICE_SET_IRQS,
-                    msg_size: size_of::<VfioUserHeader>() as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [IoSlice::new(reply_hdr.as_bytes())];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+            VfioUserCmd::DEVICE_RESET | VfioUserCmd::DEVICE_SET_IRQS | VfioUserCmd::DMA_MAP => {
+                conn_tests::send_reply(stream, &req_header, &[], &[]);
             }
             VfioUserCmd::REGION_READ => {
                 let (access_req, _) = VfioUserRegionAccess::read_from_prefix(&payload_buf).unwrap();
@@ -214,21 +148,7 @@ fn handle_vfio_user_server(mut stream: &UnixStream) {
                     count: access_req.count,
                 };
                 let data = vec![0xaa; access_req.count as usize];
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::REGION_READ,
-                    msg_size: (size_of::<VfioUserHeader>()
-                        + size_of::<VfioUserRegionAccess>()
-                        + data.len()) as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(access_resp.as_bytes()),
-                    IoSlice::new(&data),
-                ];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_reply(stream, &req_header, &[access_resp.as_bytes(), &data], &[]);
             }
             VfioUserCmd::REGION_WRITE => {
                 let (access_req, _) = VfioUserRegionAccess::read_from_prefix(&payload_buf).unwrap();
@@ -237,56 +157,14 @@ fn handle_vfio_user_server(mut stream: &UnixStream) {
                     region: access_req.region,
                     count: access_req.count,
                 };
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::REGION_WRITE,
-                    msg_size: (size_of::<VfioUserHeader>() + size_of::<VfioUserRegionAccess>())
-                        as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(access_resp.as_bytes()),
-                ];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
-            }
-            VfioUserCmd::DMA_MAP => {
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DMA_MAP,
-                    msg_size: size_of::<VfioUserHeader>() as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [IoSlice::new(reply_hdr.as_bytes())];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_reply(stream, &req_header, &[access_resp.as_bytes()], &[]);
             }
             VfioUserCmd::DMA_UNMAP => {
                 let (unmap_req, _) = VfioUserDmaUnmap::read_from_prefix(&payload_buf).unwrap();
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: VfioUserCmd::DMA_UNMAP,
-                    msg_size: (size_of::<VfioUserHeader>() + size_of::<VfioUserDmaUnmap>()) as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-                    error_no: 0,
-                };
-                let slices = [
-                    IoSlice::new(reply_hdr.as_bytes()),
-                    IoSlice::new(unmap_req.as_bytes()),
-                ];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_reply(stream, &req_header, &[unmap_req.as_bytes()], &[]);
             }
             _ => {
-                let reply_hdr = VfioUserHeader {
-                    msg_id: req_header.msg_id,
-                    cmd: req_header.cmd,
-                    msg_size: size_of::<VfioUserHeader>() as u32,
-                    flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, true),
-                    error_no: libc::ENOSYS as u32,
-                };
-                let slices = [IoSlice::new(reply_hdr.as_bytes())];
-                send_msg_with_fds(stream, &slices, &[]).unwrap();
+                conn_tests::send_error_reply(stream, &req_header, libc::ENOSYS as u32);
             }
         }
     }
@@ -374,14 +252,6 @@ fn test_vfio_user_device_region_notifiers() {
     let eventfd_b = Notifier::new().unwrap();
 
     let server_handle = thread::spawn(move || {
-        let mut req_header = VfioUserHeader::default();
-        let mut req = VfioUserRegionIoFds::default();
-        let mut req_slice = [
-            IoSliceMut::new(req_header.as_mut_bytes()),
-            IoSliceMut::new(req.as_mut_bytes()),
-        ];
-        recv_msg_with_fds(&server, &mut req_slice, &mut []).unwrap();
-
         let plain = VfioUserSubRegionIoeventFd {
             size: 4,
             type_: VfioUserIoFdType::IOEVENTFD,
@@ -432,26 +302,7 @@ fn test_vfio_user_device_region_notifiers() {
                 ..plain
             },
         ];
-        let reply = VfioUserRegionIoFds {
-            argsz: (size_of::<VfioUserRegionIoFds>() + size_of_val(&entries)) as u32,
-            flags: 0,
-            index: req.index,
-            count: entries.len() as u32,
-        };
-        let reply_hdr = VfioUserHeader {
-            msg_id: req_header.msg_id,
-            cmd: req_header.cmd,
-            msg_size: (size_of::<VfioUserHeader>() + reply.argsz as usize) as u32,
-            flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-            error_no: 0,
-        };
-        let slices = [
-            IoSlice::new(reply_hdr.as_bytes()),
-            IoSlice::new(reply.as_bytes()),
-            IoSlice::new(entries.as_bytes()),
-        ];
-        let fds = [eventfd_a.as_fd(), eventfd_b.as_fd()];
-        send_msg_with_fds(&server, &slices, &fds).unwrap();
+        conn_tests::serve_region_io_fds(&server, &entries, &[eventfd_a.as_fd(), eventfd_b.as_fd()]);
     });
 
     let session = Arc::new(VfioUserSession::new(client));
@@ -470,38 +321,6 @@ fn test_vfio_user_device_region_notifiers() {
     // Sub-regions sharing a file descriptor share one notifier.
     assert!(Arc::ptr_eq(&notifiers[0].notifier, &notifiers[1].notifier));
     assert!(!Arc::ptr_eq(&notifiers[0].notifier, &notifiers[2].notifier));
-}
-
-fn serve_one_region_info(
-    server: &UnixStream,
-    mut info: VfioRegionInfo,
-    cap_payload: &[u8],
-    fds: &[BorrowedFd<'_>],
-) {
-    let mut req_header = VfioUserHeader::default();
-    let mut req = VfioRegionInfo::default();
-    let mut req_slice = [
-        IoSliceMut::new(req_header.as_mut_bytes()),
-        IoSliceMut::new(req.as_mut_bytes()),
-    ];
-    recv_msg_with_fds(server, &mut req_slice, &mut []).unwrap();
-    assert_eq!(req_header.cmd, VfioUserCmd::DEVICE_GET_REGION_INFO);
-
-    info.index = req.index;
-    info.argsz = (size_of::<VfioRegionInfo>() + cap_payload.len()) as u32;
-    let reply_hdr = VfioUserHeader {
-        msg_id: req_header.msg_id,
-        cmd: req_header.cmd,
-        msg_size: (size_of::<VfioUserHeader>() + info.argsz as usize) as u32,
-        flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
-        error_no: 0,
-    };
-    let slices = [
-        IoSlice::new(reply_hdr.as_bytes()),
-        IoSlice::new(info.as_bytes()),
-        IoSlice::new(cap_payload),
-    ];
-    send_msg_with_fds(server, &slices, fds).unwrap();
 }
 
 #[test]
@@ -566,7 +385,7 @@ fn test_vfio_user_device_sparse_mmap_fds() {
             offset: page * 100, // Must NOT be added to area.fd_offset.
             ..Default::default()
         };
-        serve_one_region_info(&server, info, &cap_payload, &[fd0.as_fd(), fd1.as_fd()]);
+        conn_tests::serve_region_info(&server, info, &cap_payload, &[fd0.as_fd(), fd1.as_fd()]);
     });
 
     let session = Arc::new(VfioUserSession::new(client));
@@ -628,7 +447,7 @@ fn test_vfio_user_device_sparse_mmap_single_fd() {
             offset: page * 10,
             ..Default::default()
         };
-        serve_one_region_info(&server, info, &cap_payload, &[fd.as_fd()]);
+        conn_tests::serve_region_info(&server, info, &cap_payload, &[fd.as_fd()]);
     });
 
     let session = Arc::new(VfioUserSession::new(client));
@@ -689,7 +508,7 @@ fn test_vfio_user_device_sparse_mmap_fds_errors() {
             let mut payload = Vec::new();
             payload.extend_from_slice(cap1.as_bytes());
             payload.extend_from_slice(cap2.as_bytes());
-            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+            conn_tests::serve_region_info(&server, info, &payload, &[fd.as_fd()]);
         });
         let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
         assert_matches!(
@@ -727,7 +546,7 @@ fn test_vfio_user_device_sparse_mmap_fds_errors() {
             let mut payload = Vec::new();
             payload.extend_from_slice(cap.as_bytes());
             payload.extend_from_slice(area.as_bytes());
-            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+            conn_tests::serve_region_info(&server, info, &payload, &[fd.as_fd()]);
         });
         let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
         assert_matches!(
@@ -765,7 +584,7 @@ fn test_vfio_user_device_sparse_mmap_fds_errors() {
             let mut payload = Vec::new();
             payload.extend_from_slice(cap.as_bytes());
             payload.extend_from_slice(area.as_bytes());
-            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+            conn_tests::serve_region_info(&server, info, &payload, &[fd.as_fd()]);
         });
         let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
         assert_matches!(
@@ -804,7 +623,7 @@ fn test_vfio_user_device_sparse_mmap_fds_errors() {
             let mut payload = Vec::new();
             payload.extend_from_slice(cap.as_bytes());
             payload.extend_from_slice(area.as_bytes());
-            serve_one_region_info(&server, info, &payload, &[f1.as_fd(), f2.as_fd()]);
+            conn_tests::serve_region_info(&server, info, &payload, &[f1.as_fd(), f2.as_fd()]);
         });
         let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
         assert_matches!(
@@ -842,7 +661,7 @@ fn test_vfio_user_device_sparse_mmap_fds_errors() {
             let mut payload = Vec::new();
             payload.extend_from_slice(cap.as_bytes());
             payload.extend_from_slice(area.as_bytes());
-            serve_one_region_info(&server, info, &payload, &[fd.as_fd()]);
+            conn_tests::serve_region_info(&server, info, &payload, &[fd.as_fd()]);
         });
         let dev = VfioUserDevice::new(Arc::new(VfioUserSession::new(client))).unwrap();
         assert_matches!(
