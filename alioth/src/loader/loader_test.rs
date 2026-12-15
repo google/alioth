@@ -12,10 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+
 use assert_matches::assert_matches;
 
 use crate::loader::{self, Error};
-use crate::mem::{MemRegionEntry, MemRegionType};
+use crate::mem::mapped::ArcMemPages;
+use crate::mem::{MemRegion, MemRegionEntry, MemRegionType, Memory};
+
+pub(super) fn fixture_memory(regions: &[(u64, usize)]) -> Memory {
+    let memory = Memory::new();
+    for &(gpa, size) in regions {
+        let pages = ArcMemPages::from_anonymous(size, None, None).unwrap();
+        memory
+            .add_region(
+                gpa,
+                Arc::new(MemRegion::with_ram(pages, MemRegionType::Ram)),
+            )
+            .unwrap();
+    }
+    memory
+}
 
 #[test]
 fn test_search_initramfs_address_selects_highest_fitting_ram() {
