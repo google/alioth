@@ -18,8 +18,9 @@ use std::sync::Arc;
 use assert_matches::assert_matches;
 use rstest::rstest;
 
+use crate::mem::emulated::tests::DummyMmio;
 use crate::mem::emulated::{Action, Mmio};
-use crate::mem::{self, IoRegion, MemRegion, MemRegionEntry, MemRegionType, Memory};
+use crate::mem::{IoRegion, MemRegion, MemRegionEntry, MemRegionType, Memory};
 use crate::pci::cap::{MsixCap, MsixCapMmio, NullCap, PciCap, PciCapHdr, PciCapId, PciCapList};
 use crate::pci::config::{
     BAR_IO, BAR_MEM32, BAR_MEM64, BarCallback, Command, CommonHeader, ConfigHeader, DeviceHeader,
@@ -28,23 +29,15 @@ use crate::pci::config::{
 };
 use crate::pci::{Bdf, PciBar};
 
-#[derive(Debug)]
-struct TestRange {
-    size: u64,
+pub(in crate::pci) fn mem_bar(size: u64) -> PciBar {
+    PciBar::Mem(Arc::new(MemRegion::with_emulated(
+        Arc::new(DummyMmio::new(size)),
+        MemRegionType::Hidden,
+    )))
 }
 
-impl Mmio for TestRange {
-    fn read(&self, _: u64, _: u8) -> mem::Result<u64> {
-        Ok(0)
-    }
-
-    fn write(&self, _: u64, _: u8, _: u64) -> mem::Result<Action> {
-        Ok(Action::None)
-    }
-
-    fn size(&self) -> u64 {
-        self.size
-    }
+pub(in crate::pci) fn io_bar(size: u64) -> PciBar {
+    PciBar::Io(Arc::new(IoRegion::new(Arc::new(DummyMmio::new(size)))))
 }
 
 fn fixture_emulated_header() -> EmulatedHeader {
@@ -60,18 +53,12 @@ fn fixture_emulated_header() -> EmulatedHeader {
         ..Default::default()
     });
     let bars = [
-        PciBar::Mem(Arc::new(MemRegion::with_emulated(
-            Arc::new(TestRange { size: 1 << 10 }),
-            MemRegionType::Hidden,
-        ))),
+        mem_bar(1 << 10),
         PciBar::Empty,
-        PciBar::Mem(Arc::new(MemRegion::with_emulated(
-            Arc::new(TestRange { size: 1 << 30 }),
-            MemRegionType::Hidden,
-        ))),
+        mem_bar(1 << 30),
         PciBar::Empty,
         PciBar::Empty,
-        PciBar::Io(Arc::new(IoRegion::new(Arc::new(TestRange { size: 2 })))),
+        io_bar(2),
     ];
 
     EmulatedHeader::new(header, bars)

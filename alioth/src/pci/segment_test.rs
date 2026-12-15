@@ -19,11 +19,10 @@ use rstest::rstest;
 
 use crate::device::{self, Pause};
 use crate::mem::emulated::{Action, Mmio};
-use crate::mem::{self, IoRegion, MemRegion, MemRegionType};
 use crate::pci::cap::PciCapList;
 use crate::pci::config::{
     BAR_IO, BAR_MEM_MASK, BAR_MEM32, BAR_MEM64, BAR_PREFETCHABLE, CommonHeader, DeviceHeader,
-    EmulatedConfig, PciConfig, offset_bar,
+    EmulatedConfig, PciConfig, offset_bar, tests as config_tests,
 };
 use crate::pci::pvpanic::{PVPANIC_DEVICE_ID, PVPANIC_VENDOR_ID, PvPanic};
 use crate::pci::segment::PciSegment;
@@ -99,25 +98,6 @@ fn test_pci_segment_next_bdf_wrapping() {
 }
 
 #[derive(Debug)]
-struct TestRange {
-    size: u64,
-}
-
-impl Mmio for TestRange {
-    fn read(&self, _: u64, _: u8) -> mem::Result<u64> {
-        Ok(0)
-    }
-
-    fn write(&self, _: u64, _: u8, _: u64) -> mem::Result<Action> {
-        Ok(Action::None)
-    }
-
-    fn size(&self) -> u64 {
-        self.size
-    }
-}
-
-#[derive(Debug)]
 struct TestPciDev {
     config: EmulatedConfig,
 }
@@ -158,17 +138,6 @@ impl Pci for TestPciDev {
     }
 }
 
-fn mem_bar(size: u64) -> PciBar {
-    PciBar::Mem(Arc::new(MemRegion::with_emulated(
-        Arc::new(TestRange { size }),
-        MemRegionType::Hidden,
-    )))
-}
-
-fn io_bar(size: u64) -> PciBar {
-    PciBar::Io(Arc::new(IoRegion::new(Arc::new(TestRange { size }))))
-}
-
 #[test]
 fn test_assign_resources_all_bar_types() {
     let segment = PciSegment::new();
@@ -185,11 +154,11 @@ fn test_assign_resources_all_bar_types() {
             0,
         ],
         [
-            mem_bar(0x1_0000),
+            config_tests::mem_bar(0x1_0000),
             PciBar::Empty,
-            mem_bar(0x4000),
+            config_tests::mem_bar(0x4000),
             PciBar::Empty,
-            mem_bar(0x20_0000),
+            config_tests::mem_bar(0x20_0000),
             PciBar::Empty,
         ],
     ));
@@ -200,8 +169,8 @@ fn test_assign_resources_all_bar_types() {
     let dev2 = Arc::new(TestPciDev::new(
         [0x1004 | BAR_IO, BAR_MEM32, 0, 0, 0, 0],
         [
-            io_bar(0x4),
-            mem_bar(0x2000),
+            config_tests::io_bar(0x4),
+            config_tests::mem_bar(0x2000),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -264,9 +233,9 @@ fn test_mem64_non_prefetchable_huge_bar() {
     let dev = Arc::new(TestPciDev::new(
         [BAR_MEM64, 0, BAR_MEM64 | BAR_PREFETCHABLE, 0, 0, 0],
         [
-            mem_bar(16 << 30),
+            config_tests::mem_bar(16 << 30),
             PciBar::Empty,
-            mem_bar(64 << 30),
+            config_tests::mem_bar(64 << 30),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -308,7 +277,7 @@ fn test_assign_resources_clears_stale_upper_bar_below_4g() {
     let dev = Arc::new(TestPciDev::new(
         [0x2000_0000 | BAR_MEM64, 0x0000_0004, 0, 0, 0, 0],
         [
-            mem_bar(0x1_0000),
+            config_tests::mem_bar(0x1_0000),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -342,9 +311,9 @@ fn test_assign_resources_out_of_space() {
     let dev = Arc::new(TestPciDev::new(
         [BAR_MEM64, 0, BAR_MEM64, 0, 0, 0],
         [
-            mem_bar(0x20_0000),
+            config_tests::mem_bar(0x20_0000),
             PciBar::Empty,
-            mem_bar(0x1000),
+            config_tests::mem_bar(0x1000),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -384,7 +353,7 @@ fn test_assign_resources_fills_alignment_gaps() {
             let dev = Arc::new(TestPciDev::new(
                 [BAR_MEM64 | BAR_PREFETCHABLE, 0, 0, 0, 0, 0],
                 [
-                    mem_bar(8 << 40),
+                    config_tests::mem_bar(8 << 40),
                     PciBar::Empty,
                     PciBar::Empty,
                     PciBar::Empty,
@@ -399,7 +368,7 @@ fn test_assign_resources_fills_alignment_gaps() {
     let mid_dev = Arc::new(TestPciDev::new(
         [BAR_MEM64 | BAR_PREFETCHABLE, 0, 0, 0, 0, 0],
         [
-            mem_bar(2 << 40),
+            config_tests::mem_bar(2 << 40),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -413,7 +382,7 @@ fn test_assign_resources_fills_alignment_gaps() {
         [
             PciBar::Empty,
             PciBar::Empty,
-            mem_bar(16 << 20),
+            config_tests::mem_bar(16 << 20),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -459,9 +428,9 @@ fn test_assign_resources_empty_window_and_overflow() {
     let dev = Arc::new(TestPciDev::new(
         [BAR_MEM64, 0, BAR_MEM64 | BAR_PREFETCHABLE, 0, 0, 0],
         [
-            mem_bar(0x2000),
+            config_tests::mem_bar(0x2000),
             PciBar::Empty,
-            mem_bar(0x2000),
+            config_tests::mem_bar(0x2000),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,
@@ -496,7 +465,7 @@ fn test_assign_resources_compute_error() {
     let dev = Arc::new(TestPciDev::new(
         [0x1234_0000 | BAR_MEM64, 0x5, 0, 0, 0, 0],
         [
-            mem_bar(0x1_0000),
+            config_tests::mem_bar(0x1_0000),
             PciBar::Empty,
             PciBar::Empty,
             PciBar::Empty,

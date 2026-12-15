@@ -26,8 +26,9 @@ use rstest::rstest;
 
 use crate::hv::IrqFd;
 use crate::hv::tests::{RegisteredAddr, TestIrqFd, TestMsiSender, TestNotifierRegistry};
+use crate::mem::emulated::tests::DummyMmio;
 use crate::mem::emulated::{Action, Mmio};
-use crate::mem::{self, MemRange, MemRegion, MemRegionEntry, MemRegionType};
+use crate::mem::{MemRange, MemRegion, MemRegionEntry, MemRegionType};
 use crate::pci::cap::{
     MsixTableEntry, MsixTableMmio, MsixTableMmioEntry, MsixVectorCtrl, PciCap, PciCapId,
 };
@@ -1538,25 +1539,6 @@ fn test_mmio_size(#[case] num_queues: usize, #[case] expected_size: u64) {
     assert_eq!(mmio.size(), expected_size);
 }
 
-#[derive(Debug, Clone)]
-struct TestDevConfig {
-    size: u64,
-}
-
-impl Mmio for TestDevConfig {
-    fn size(&self) -> u64 {
-        self.size
-    }
-
-    fn read(&self, _offset: u64, _size: u8) -> mem::Result<u64> {
-        Ok(0x42)
-    }
-
-    fn write(&self, _offset: u64, _size: u8, _val: u64) -> mem::Result<Action> {
-        Ok(Action::None)
-    }
-}
-
 fn create_test_virtio_device<S>(
     id: DeviceId,
     config_size: u64,
@@ -1579,7 +1561,7 @@ where
     let dev = VirtioDevice {
         name: "test-dev".into(),
         id,
-        device_config: Arc::new(TestDevConfig { size: config_size }),
+        device_config: Arc::new(DummyMmio::with_val(config_size, 0x42)),
         device_feature: (VirtioFeature::VERSION_1 | VirtioFeature::RING_PACKED).bits(),
         queue_regs,
         shared_mem_regions: shared_mem,
@@ -1898,7 +1880,7 @@ fn test_virtio_pci_device_with_config_and_shared_memory_prefetchable() {
 #[test]
 fn test_virtio_pci_device_shared_memory_non_prefetchable() {
     let shared_mem = Arc::new(MemRegion {
-        ranges: vec![MemRange::Emulated(Arc::new(TestDevConfig { size: 0x1000 }))],
+        ranges: vec![MemRange::Emulated(Arc::new(DummyMmio::new(0x1000)))],
         entries: vec![MemRegionEntry {
             size: 0x1000,
             type_: MemRegionType::Hidden,
