@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::fs;
-use std::sync::Arc;
 
 use assert_matches::assert_matches;
 use tempfile::TempDir;
@@ -22,21 +21,10 @@ use zerocopy::{FromZeros, IntoBytes};
 use crate::arch::layout::{DEVICE_TREE_START, KERNEL_IMAGE_START};
 use crate::arch::reg::{Pstate, Reg};
 use crate::loader::linux::aarch64::{IMAGE_MAGIC, ImageHeader};
-use crate::loader::{Error, linux};
-use crate::mem::mapped::ArcMemPages;
-use crate::mem::{MemRegion, MemRegionEntry, MemRegionType, Memory};
+use crate::loader::{Error, linux, tests as loader_tests};
+use crate::mem::{MemRegionEntry, MemRegionType};
 
-fn fixture_memory() -> Memory {
-    let memory = Memory::new();
-    let pages = ArcMemPages::from_anonymous(0x20_0000, None, None).unwrap();
-    memory
-        .add_region(
-            KERNEL_IMAGE_START,
-            Arc::new(MemRegion::with_ram(pages, MemRegionType::Ram)),
-        )
-        .unwrap();
-    memory
-}
+const MEMORY_REGIONS: &[(u64, usize)] = &[(KERNEL_IMAGE_START, 0x20_0000)];
 
 #[test]
 fn test_load_arm64_image_and_initramfs() {
@@ -56,7 +44,7 @@ fn test_load_arm64_image_and_initramfs() {
     let initrd = b"arm64-initramfs-content".to_vec();
     fs::write(&initrd_path, &initrd).unwrap();
 
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
     let mem_regions = [(
         KERNEL_IMAGE_START,
@@ -116,7 +104,7 @@ fn test_load_arm64_legacy_zero_image_size() {
     image.extend_from_slice(b"legacy-kernel-body");
     fs::write(&kernel_path, &image).unwrap();
 
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
     let init = linux::load(&ram_bus, &[], &kernel_path, None, None).unwrap();
 
@@ -131,7 +119,7 @@ fn test_load_arm64_legacy_zero_image_size() {
 #[test]
 fn test_load_arm64_errors() {
     let dir = TempDir::new().unwrap();
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
 
     let missing = dir.path().join("missing");

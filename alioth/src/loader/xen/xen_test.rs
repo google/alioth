@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::fs;
-use std::sync::Arc;
 
 use assert_matches::assert_matches;
 use tempfile::TempDir;
@@ -25,7 +24,6 @@ use crate::arch::layout::{
 };
 use crate::arch::msr::{ApicBase, Msr};
 use crate::arch::reg::{Cr0, DtReg, Reg, Rflags, SReg, SegReg};
-use crate::loader::Error;
 use crate::loader::elf::{
     ELF_HEADER_MAGIC, ELF_IDENT_CLASS_64, ELF_IDENT_LITTLE_ENDIAN, Elf64Header, Elf64Note,
     Elf64ProgramHeader, Elf64SectionHeader, PT_LOAD, PT_NOTE, SHT_NOTE,
@@ -36,27 +34,10 @@ use crate::loader::xen::start_info::{
     XEN_HVM_START_INFO_V1, XEN_HVM_START_MAGIC_VALUE,
 };
 use crate::loader::xen::{self, XEN_ELFNOTE_PHYS32_ENTRY};
-use crate::mem::mapped::ArcMemPages;
-use crate::mem::{MemRegion, MemRegionEntry, MemRegionType, Memory};
+use crate::loader::{Error, tests as loader_tests};
+use crate::mem::{MemRegionEntry, MemRegionType};
 
-fn fixture_memory() -> Memory {
-    let memory = Memory::new();
-    let low_pages = ArcMemPages::from_anonymous(0x1_0000, None, None).unwrap();
-    memory
-        .add_region(
-            0,
-            Arc::new(MemRegion::with_ram(low_pages, MemRegionType::Ram)),
-        )
-        .unwrap();
-    let kernel_pages = ArcMemPages::from_anonymous(0x10_0000, None, None).unwrap();
-    memory
-        .add_region(
-            0x10_0000,
-            Arc::new(MemRegion::with_ram(kernel_pages, MemRegionType::Ram)),
-        )
-        .unwrap();
-    memory
-}
+const MEMORY_REGIONS: &[(u64, usize)] = &[(0, 0x1_0000), (0x10_0000, 0x10_0000)];
 
 fn append_note(buf: &mut Vec<u8>, name: &[u8], desc: &[u8], type_: u32, align: usize) {
     let hdr = Elf64Note {
@@ -172,7 +153,7 @@ fn test_load_pvh_pt_note_cmdline_initramfs_and_memmap() {
     let initrd_bytes = b"pvh-initramfs-payload".to_vec();
     fs::write(&initrd_path, &initrd_bytes).unwrap();
 
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
     let mem_regions = [
         (
@@ -332,7 +313,7 @@ fn test_load_pvh_sht_note_fallback_64bit_entry_and_bss_segment() {
     let elf = build_elf(&phdrs, &shdrs, &[(0x1000, &note_bytes)]);
     fs::write(&kernel_path, elf).unwrap();
 
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
     let init = xen::load(&ram_bus, &[], &kernel_path, None, None).unwrap();
 
@@ -346,7 +327,7 @@ fn test_load_pvh_sht_note_fallback_64bit_entry_and_bss_segment() {
 #[test]
 fn test_load_pvh_errors() {
     let dir = TempDir::new().unwrap();
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
 
     // Missing file.

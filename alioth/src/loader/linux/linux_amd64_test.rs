@@ -14,7 +14,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
 use assert_matches::assert_matches;
 use tempfile::TempDir;
@@ -31,9 +30,8 @@ use crate::loader::linux::bootparams::{
     BootParams, E820_ACPI, E820_PMEM, E820_RAM, E820_RESERVED, MAGIC_AA55, MAGIC_HDRS,
     SETUP_HEADER_OFFSET, SetupHeader, XLoadFlags,
 };
-use crate::loader::{Error, linux};
-use crate::mem::mapped::ArcMemPages;
-use crate::mem::{MemRegion, MemRegionEntry, MemRegionType, Memory};
+use crate::loader::{Error, linux, tests as loader_tests};
+use crate::mem::{MemRegionEntry, MemRegionType};
 
 fn valid_setup_header() -> SetupHeader {
     let mut hdr = SetupHeader::new_zeroed();
@@ -64,24 +62,7 @@ fn write_bzimage(path: &Path, hdr: &SetupHeader, payload: &[u8]) {
     fs::write(path, image).unwrap();
 }
 
-fn fixture_memory() -> Memory {
-    let memory = Memory::new();
-    let low_pages = ArcMemPages::from_anonymous(0x1_0000, None, None).unwrap();
-    memory
-        .add_region(
-            0,
-            Arc::new(MemRegion::with_ram(low_pages, MemRegionType::Ram)),
-        )
-        .unwrap();
-    let kernel_pages = ArcMemPages::from_anonymous(0x20_0000, None, None).unwrap();
-    memory
-        .add_region(
-            KERNEL_IMAGE_START,
-            Arc::new(MemRegion::with_ram(kernel_pages, MemRegionType::Ram)),
-        )
-        .unwrap();
-    memory
-}
+const MEMORY_REGIONS: &[(u64, usize)] = &[(0, 0x1_0000), (KERNEL_IMAGE_START, 0x20_0000)];
 
 #[test]
 fn test_load_bzimage_full_with_e820_cmdline_and_initramfs() {
@@ -96,7 +77,7 @@ fn test_load_bzimage_full_with_e820_cmdline_and_initramfs() {
     let initramfs_bytes = b"070701-synthetic-initramfs-payload".to_vec();
     fs::write(&initramfs_path, &initramfs_bytes).unwrap();
 
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
     let mem_regions = [
         (
@@ -264,7 +245,7 @@ fn test_load_bzimage_legacy_setup_sects_and_multi_gib_paging() {
     let payload = b"legacy-setup-sects-payload".to_vec();
     write_bzimage(&kernel_path, &hdr, &payload);
 
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
     let init = linux::load(&ram_bus, &[], &kernel_path, None, None).unwrap();
 
@@ -291,7 +272,7 @@ fn test_load_bzimage_legacy_setup_sects_and_multi_gib_paging() {
 fn test_load_bzimage_header_errors() {
     let dir = TempDir::new().unwrap();
     let kernel_path = dir.path().join("bad.bzImage");
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
 
     let mut hdr = valid_setup_header();
@@ -343,7 +324,7 @@ fn test_load_bzimage_header_errors() {
 #[test]
 fn test_load_bzimage_file_cmdline_and_initramfs_errors() {
     let dir = TempDir::new().unwrap();
-    let memory = fixture_memory();
+    let memory = loader_tests::fixture_memory(MEMORY_REGIONS);
     let ram_bus = memory.ram_bus();
 
     // Missing kernel file.
