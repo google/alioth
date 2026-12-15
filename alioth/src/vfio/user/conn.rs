@@ -440,4 +440,4 @@ impl VfioUserSession {
 
 #[cfg(test)]
 #[path = "conn_test.rs"]
-mod tests;
+pub(super) mod tests;
