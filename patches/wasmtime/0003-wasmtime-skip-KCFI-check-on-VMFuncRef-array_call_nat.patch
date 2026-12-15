@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Oskolkov <posk@google.com>
+Date: Mon, 14 Dec 2026 15:10:10 -0800
+Subject: [PATCH] wasmtime: skip KCFI check on VMFuncRef::array_call_native
+
+
+diff --git a/crates/wasmtime/build.rs b/crates/wasmtime/build.rs
+index d2b5966cda..b53f58783e 100644
+--- a/crates/wasmtime/build.rs
++++ b/crates/wasmtime/build.rs
+@@ -5,6 +5,12 @@ fn main() {
+ 
+     // NB: duplicating a workaround in the wasmtime-fiber build script.
+     custom_cfg("asan", cfg_is("sanitize", "address"));
++    custom_cfg(
++        "kcfi",
++        std::env::var("CARGO_CFG_SANITIZE")
++            .ok()
++            .is_some_and(|v| v.split(',').any(|s| s == "kcfi")),
++    );
+ 
+     let unix = cfg("unix");
+     let windows = cfg("windows");
+diff --git a/crates/wasmtime/src/lib.rs b/crates/wasmtime/src/lib.rs
+index 2b92ca88ec..a1ab3c7445 100644
+--- a/crates/wasmtime/src/lib.rs
++++ b/crates/wasmtime/src/lib.rs
+@@ -374,8 +374,11 @@
+ #![doc(test(attr(deny(warnings))))]
+ #![doc(test(attr(allow(dead_code, unused_variables, unused_mut))))]
+ #![cfg_attr(docsrs, feature(doc_cfg))]
+-#![cfg_attr(all(asan, feature = "stack-switching"), allow(unstable_features))]
+-#![cfg_attr(all(asan, feature = "stack-switching"), feature(sanitize))]
++#![cfg_attr(
++    any(kcfi, all(asan, feature = "stack-switching")),
++    allow(unstable_features)
++)]
++#![cfg_attr(any(kcfi, all(asan, feature = "stack-switching")), feature(sanitize))]
+ // NB: this list is currently being burned down to remove all features listed
+ // here to get warnings in all configurations of Wasmtime.
+ #![cfg_attr(
+diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+index d119a0bbf8..57ba043e6b 100644
+--- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
++++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
+@@ -854,7 +854,12 @@ impl VMFuncRef {
+         }
+     }
+ 
+-    #[inline]
++    // Precompiled `.cwasm` entries do not carry KCFI type-hash preambles; skip
++    // only the KCFI check at this JIT/AOT boundary while preserving KCFI on all
++    // Rust/C calls (and keeping `array_call_native`'s own entry preamble).
++    #[cfg_attr(kcfi, sanitize(kcfi = "off"))]
++    #[cfg_attr(kcfi, inline(never))]
++    #[cfg_attr(not(kcfi), inline)]
+     unsafe fn array_call_native(
+         me: NonNull<VMFuncRef>,
+         caller: NonNull<VMContext>,
