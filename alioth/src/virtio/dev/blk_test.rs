@@ -14,7 +14,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 #[cfg(target_os = "linux")]
@@ -24,12 +23,11 @@ use std::time::Duration;
 use assert_matches::assert_matches;
 use rstest::rstest;
 use tempfile::TempDir;
-use zerocopy::{FromZeros, IntoBytes};
+use zerocopy::IntoBytes;
 
-use crate::blk::qcow2::{QCOW2_MAGIC, Qcow2Compression, Qcow2Hdr};
+use crate::blk::qcow2::tests as qcow2_tests;
 use crate::blk::{self, ImageFormat};
 use crate::mem::mapped::Ram;
-use crate::utils::endian::Bu64;
 use crate::virtio::dev::blk::{
     BlkFileSpec, Block, BlockFeature, Request, RequestType, SECTOR_SIZE, Status,
 };
@@ -531,41 +529,6 @@ fn io_uring_request_changed_in_flight(
     ram.read(STATUS_ADDR, &mut status).unwrap();
     assert_eq!(Status::from(status[0]), expected);
 }
-fn create_empty_qcow2(path: &Path, cluster_bits: u32, virtual_size: u64) {
-    let cluster_size = 1u64 << cluster_bits;
-    let l2_entries = cluster_size / 8;
-    let l1_size = virtual_size.div_ceil(cluster_size).div_ceil(l2_entries) as u32;
-    let l1_offset = if l1_size > 0 { 3 * cluster_size } else { 0 };
-
-    let mut hdr = Qcow2Hdr::new_zeroed();
-    hdr.magic = QCOW2_MAGIC;
-    hdr.version = 3.into();
-    hdr.cluster_bits = cluster_bits.into();
-    hdr.size = virtual_size.into();
-    hdr.l1_size = l1_size.into();
-    hdr.l1_table_offset = l1_offset.into();
-    hdr.refcount_table_offset = cluster_size.into();
-    hdr.refcount_table_clusters = 1.into();
-    hdr.refcount_order = 4.into();
-    hdr.header_length = (size_of::<Qcow2Hdr>() as u32).into();
-    hdr.compression_type = Qcow2Compression::DEFLATE;
-
-    let f = File::create(path).unwrap();
-    f.write_all_at(hdr.as_bytes(), 0).unwrap();
-    f.write_all_at(Bu64::from(2 * cluster_size).as_bytes(), cluster_size)
-        .unwrap();
-    let mut rb0 = vec![0u8; cluster_size as usize];
-    let used_clusters = if l1_size > 0 { 4 } else { 3 };
-    for c in 0..used_clusters {
-        rb0[c * 2..c * 2 + 2].copy_from_slice(&1u16.to_be_bytes());
-    }
-    f.write_all_at(&rb0, 2 * cluster_size).unwrap();
-    if l1_size > 0 {
-        f.write_all_at(&vec![0u8; l1_size as usize * 8], l1_offset)
-            .unwrap();
-    }
-}
-
 #[rstest]
 #[case::mio(WorkerApi::Mio)]
 #[cfg_attr(target_os = "linux", case::io_uring(WorkerApi::IoUring))]
@@ -573,7 +536,7 @@ fn worker_qcow2_read_write_flush(#[case] api: WorkerApi) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("disk.qcow2");
     // 4 KiB clusters, 32 KiB virtual disk (64 sectors).
-    create_empty_qcow2(&path, 12, 32 * 1024);
+    qcow2_tests::create_empty_qcow2(&path, 3, 12, 4, 32 * 1024, None);
 
     let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, api);
     worker.run(|s| {
@@ -648,7 +611,7 @@ fn worker_qcow2_read_write_flush(#[case] api: WorkerApi) {
 fn worker_qcow2_unaligned_tail(#[case] api: WorkerApi) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("short.qcow2");
-    create_empty_qcow2(&path, 12, 461);
+    qcow2_tests::create_empty_qcow2(&path, 3, 12, 4, 461, None);
 
     let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, api);
     worker.run(|s| {
@@ -670,7 +633,7 @@ fn worker_qcow2_unaligned_tail(#[case] api: WorkerApi) {
 fn worker_qcow2_io_uring_mixed_batch_barrier() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("batch.qcow2");
-    create_empty_qcow2(&path, 12, 16 * 1024);
+    qcow2_tests::create_empty_qcow2(&path, 3, 12, 4, 16 * 1024, None);
 
     let worker = BlkWorker::spawn_with_format(&path, ImageFormat::Qcow2, false, WorkerApi::IoUring);
     worker.run(|s| {

@@ -1002,4 +1002,4 @@ fn open_backing(
 
 #[cfg(test)]
 #[path = "qcow2_test.rs"]
-mod tests;
+pub(crate) mod tests;
