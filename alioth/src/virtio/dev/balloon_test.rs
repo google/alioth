@@ -14,25 +14,21 @@
 
 use std::io::IoSliceMut;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use assert_matches::assert_matches;
-use flume::Receiver;
 use mio::Poll;
 use parking_lot::RwLock;
 
 use crate::mem::emulated::{Action, Mmio};
-use crate::mem::mapped::{ArcMemPages, RamBus};
+use crate::mem::mapped::ArcMemPages;
 use crate::sys;
 use crate::virtio::dev::balloon::{
     Balloon, BalloonConfig, BalloonConfigMmio, BalloonFeature, BalloonQueue, BalloonSpec,
 };
-use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
-use crate::virtio::queue::QueueReg;
-use crate::virtio::queue::split::SplitQueue;
+use crate::virtio::dev::{DevSpec, Virtio};
 use crate::virtio::queue::tests::GuestQueue;
-use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender};
+use crate::virtio::tests::{DATA_ADDR, TestWorker};
 use crate::virtio::worker::mio::VirtioMio;
 use crate::virtio::{DeviceId, FEATURE_BUILT_IN, VirtioFeature};
 
@@ -40,76 +36,39 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct BalloonWorker {
     config: Arc<BalloonConfigMmio>,
-    ram_bus: Arc<RamBus>,
-    regs: Arc<[QueueReg]>,
-    ctl: Arc<WorkerCtl<FakeIrqSender>>,
-    irq_rx: Receiver<u16>,
-    handle: JoinHandle<()>,
+    worker: TestWorker,
 }
 
 impl BalloonWorker {
     fn spawn(spec: BalloonSpec) -> Self {
         let dev = Balloon::new_inner(spec, "balloon".into());
         let config = dev.config();
-        let ram_bus = Arc::new(tests::fixture_ram_bus());
-        let regs: Arc<[QueueReg]> = Arc::from(tests::fixture_queues(5));
-        let (event_tx, event_rx) = flume::unbounded();
-        let (report_tx, report_rx) = flume::unbounded();
-        let (handle, notifier) = dev
-            .spawn_worker(WorkerParam {
-                event_rx,
-                report_tx,
-                memory: ram_bus.clone(),
-                queue_regs: regs.clone(),
-            })
-            .unwrap();
-        let (_irq_tx, irq_rx) = flume::unbounded();
-        Self {
-            config,
-            ram_bus,
-            regs,
-            ctl: Arc::new(WorkerCtl::new(
-                "balloon".into(),
-                event_tx,
-                notifier,
-                report_rx,
-            )),
-            irq_rx,
-            handle,
-        }
+        let worker = TestWorker::spawn(dev);
+        Self { config, worker }
     }
 
-    fn start(&mut self, feature: BalloonFeature) {
-        let (irq_tx, irq_rx) = flume::unbounded();
-        self.irq_rx = irq_rx;
-        let param = StartParam {
-            feature: VirtioFeature::VERSION_1.bits() | feature.bits(),
-            irq_sender: Arc::new(FakeIrqSender { q_tx: irq_tx }),
-            notifiers: None,
-        };
-        assert!(self.ctl.wake(WakeEvent::Start { param }));
+    fn start(&self, feature: BalloonFeature) {
+        self.worker
+            .start(VirtioFeature::VERSION_1.bits() | feature.bits(), None);
     }
 
     fn report_page(&self, q_index: u16, gpa: u64, len: u32) {
-        let ram = self.ram_bus.load();
-        let reg = &self.regs[q_index as usize];
-        let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+        let ram = self.worker.ram_bus.load();
+        let mut guest_q = GuestQueue::split(&self.worker.regs[q_index as usize], &ram);
         let id = guest_q.add_desc(&[], &[(gpa, len)]);
-        assert!(self.ctl.wake(WakeEvent::Notify { q_index }));
-        assert_eq!(self.irq_rx.recv_timeout(TIMEOUT), Ok(q_index));
+        self.worker.notify(q_index);
+        assert_eq!(self.worker.irq_rx.recv_timeout(TIMEOUT), Ok(q_index));
         let used = guest_q.get_used().unwrap();
         assert_eq!(used.id, id);
         assert_eq!(used.len, 0);
     }
 
     fn reset(&self) {
-        let seq = self.ctl.request_reset();
-        assert_matches!(self.ctl.wait_reset(seq, TIMEOUT), Ok(()));
+        self.worker.reset(TIMEOUT);
     }
 
     fn shutdown(self) {
-        assert!(self.ctl.wake(WakeEvent::Shutdown));
-        self.handle.join().unwrap();
+        self.worker.shutdown();
     }
 }
 
@@ -216,7 +175,7 @@ fn test_balloon_free_reporting_with_page_poison_nonzero() {
     assert!(pages.as_slice().iter().all(|&b| b == 0xaa));
 
     // End-to-end check through worker and reporting virtqueue.
-    let mut worker = BalloonWorker::spawn(BalloonSpec {
+    let worker = BalloonWorker::spawn(BalloonSpec {
         free_page_reporting: true,
     });
     worker
@@ -226,11 +185,11 @@ fn test_balloon_free_reporting_with_page_poison_nonzero() {
     worker.start(BalloonFeature::PAGE_REPORTING | BalloonFeature::PAGE_POISON);
 
     let init = vec![0xaau8; page_size];
-    worker.ram_bus.write(DATA_ADDR, &init).unwrap();
+    worker.worker.ram_bus.write(DATA_ADDR, &init).unwrap();
     worker.report_page(2, DATA_ADDR, page_size as u32);
 
     let mut after = vec![0u8; page_size];
-    worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
+    worker.worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
     assert_eq!(after, init);
 
     worker.shutdown();
@@ -258,7 +217,7 @@ fn test_balloon_free_reporting_with_page_poison_zero() {
     #[cfg(target_os = "linux")]
     assert!(pages.as_slice().iter().all(|&b| b == 0));
 
-    let mut worker = BalloonWorker::spawn(BalloonSpec {
+    let worker = BalloonWorker::spawn(BalloonSpec {
         free_page_reporting: true,
     });
     worker
@@ -268,6 +227,7 @@ fn test_balloon_free_reporting_with_page_poison_zero() {
     worker.start(BalloonFeature::PAGE_REPORTING | BalloonFeature::PAGE_POISON);
 
     worker
+        .worker
         .ram_bus
         .write(DATA_ADDR, &vec![0x55u8; page_size])
         .unwrap();
@@ -276,7 +236,7 @@ fn test_balloon_free_reporting_with_page_poison_zero() {
     #[cfg(target_os = "linux")]
     {
         let mut after = vec![0xffu8; page_size];
-        worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
+        worker.worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
         assert!(after.iter().all(|&b| b == 0));
     }
 
@@ -306,7 +266,7 @@ fn test_balloon_free_reporting_without_page_poison() {
     #[cfg(target_os = "linux")]
     assert!(pages.as_slice().iter().all(|&b| b == 0));
 
-    let mut worker = BalloonWorker::spawn(BalloonSpec {
+    let worker = BalloonWorker::spawn(BalloonSpec {
         free_page_reporting: true,
     });
     worker
@@ -316,6 +276,7 @@ fn test_balloon_free_reporting_without_page_poison() {
     worker.start(BalloonFeature::PAGE_REPORTING);
 
     worker
+        .worker
         .ram_bus
         .write(DATA_ADDR, &vec![0xaau8; page_size])
         .unwrap();
@@ -324,7 +285,7 @@ fn test_balloon_free_reporting_without_page_poison() {
     #[cfg(target_os = "linux")]
     {
         let mut after = vec![0xffu8; page_size];
-        worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
+        worker.worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
         assert!(after.iter().all(|&b| b == 0));
     }
 
@@ -379,7 +340,7 @@ fn test_balloon_reset_clears_state() {
     );
 
     // End-to-end worker reset and re-activation.
-    let mut worker = BalloonWorker::spawn(BalloonSpec {
+    let worker = BalloonWorker::spawn(BalloonSpec {
         free_page_reporting: true,
     });
     worker
@@ -399,10 +360,10 @@ fn test_balloon_reset_clears_state() {
 
     // With STATS_VQ and FREE_PAGE_HINT negotiated, Reporting is queue index 4.
     let init = vec![0xaau8; page_size];
-    worker.ram_bus.write(DATA_ADDR, &init).unwrap();
+    worker.worker.ram_bus.write(DATA_ADDR, &init).unwrap();
     worker.report_page(4, DATA_ADDR, page_size as u32);
     let mut after = vec![0u8; page_size];
-    worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
+    worker.worker.ram_bus.read(DATA_ADDR, &mut after).unwrap();
     assert_eq!(after, init);
 
     worker.reset();
@@ -424,6 +385,7 @@ fn test_balloon_reset_clears_state() {
     // Re-activate with only PAGE_REPORTING: Reporting moves to queue index 2 and reclaims pages.
     worker.start(BalloonFeature::PAGE_REPORTING);
     worker
+        .worker
         .ram_bus
         .write(DATA_ADDR, &vec![0x55u8; page_size])
         .unwrap();
@@ -431,7 +393,11 @@ fn test_balloon_reset_clears_state() {
     #[cfg(target_os = "linux")]
     {
         let mut reclaimed = vec![0xffu8; page_size];
-        worker.ram_bus.read(DATA_ADDR, &mut reclaimed).unwrap();
+        worker
+            .worker
+            .ram_bus
+            .read(DATA_ADDR, &mut reclaimed)
+            .unwrap();
         assert!(reclaimed.iter().all(|&b| b == 0));
     }
 

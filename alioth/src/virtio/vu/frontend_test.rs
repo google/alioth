@@ -14,7 +14,6 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -31,46 +30,13 @@ use crate::virtio::dev::Virtio;
 use crate::virtio::queue::packed::PackedQueue;
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::{Queue, VirtQueue};
-use crate::virtio::tests::{fixture_queues, fixture_ram_bus};
+use crate::virtio::tests::{TestIrqSender, fixture_queues, fixture_ram_bus};
 use crate::virtio::vu::Error as VuError;
 use crate::virtio::vu::bindings::{VirtqAddr, VirtqState, VuFeature, VuFrontMsg};
 use crate::virtio::vu::conn::VuSession;
 use crate::virtio::vu::frontend::VuFrontend;
 use crate::virtio::worker::mio::{ActiveMio, VirtioMio};
-use crate::virtio::{DeviceId, Error, IrqSender, Result, VirtioFeature};
-
-#[derive(Debug)]
-struct TestIrqSender {
-    irqfd: Notifier,
-}
-
-impl Default for TestIrqSender {
-    fn default() -> Self {
-        Self {
-            irqfd: Notifier::new().unwrap(),
-        }
-    }
-}
-
-impl IrqSender for TestIrqSender {
-    fn queue_irq(&self, _idx: u16) {}
-
-    fn config_irq(&self) {}
-
-    fn queue_irqfd<F, T>(&self, _idx: u16, f: F) -> Result<T>
-    where
-        F: FnOnce(BorrowedFd) -> Result<T>,
-    {
-        f(self.irqfd.as_fd())
-    }
-
-    fn config_irqfd<F, T>(&self, f: F) -> Result<T>
-    where
-        F: FnOnce(BorrowedFd) -> Result<T>,
-    {
-        f(self.irqfd.as_fd())
-    }
-}
+use crate::virtio::{DeviceId, Error, Result, VirtioFeature};
 
 #[test]
 fn test_vu_frontend_reset_stops_rings() {
@@ -144,7 +110,7 @@ where
         .map(|reg| Queue::<Q>::new(reg, ram_bus.clone(), false))
         .collect::<Result<_>>()
         .unwrap();
-    let irq_sender = TestIrqSender::default();
+    let irq_sender = TestIrqSender::with_notifiers(2);
     let notifiers = [Notifier::new().unwrap(), Notifier::new().unwrap()];
     let mut poll = Poll::new().unwrap();
     let mut active_mio = ActiveMio {
@@ -329,7 +295,7 @@ fn test_vu_frontend_queue_err() {
         .map(|reg| Queue::<SplitQueue>::new(reg, ram_bus.clone(), false))
         .collect::<Result<_>>()
         .unwrap();
-    let irq_sender = TestIrqSender::default();
+    let irq_sender = TestIrqSender::with_notifiers(2);
     let notifiers = [Notifier::new().unwrap(), Notifier::new().unwrap()];
     let mut poll = Poll::new().unwrap();
     let mut active_mio = ActiveMio {
@@ -396,7 +362,7 @@ fn test_vu_frontend_handle_queue() {
         .unwrap();
     let notifiers = [kick];
     let mut queues: [Option<Queue<SplitQueue>>; 0] = [];
-    let irq_sender = TestIrqSender::default();
+    let irq_sender = TestIrqSender::with_notifiers(2);
     let mut active_mio = ActiveMio {
         queues: &mut queues,
         irq_sender: &irq_sender,

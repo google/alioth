@@ -79,10 +79,7 @@ impl ChainBuilder {
         let ram_bus = tests::fixture_ram_bus();
         let regs = tests::fixture_queues(1);
         let ram = ram_bus.load();
-        let guest_q = GuestQueue::new(
-            SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap(),
-            &regs[0],
-        );
+        let guest_q = GuestQueue::split(&regs[0], &ram);
         let dev_q = SplitQueue::new(&regs[0], &ram, false).unwrap().unwrap();
         Self {
             ram,

@@ -14,12 +14,9 @@
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use assert_matches::assert_matches;
-use flume::Receiver;
 use libc::PROT_NONE;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -35,16 +32,15 @@ use crate::fuse::bindings::{
 };
 use crate::fuse::passthrough::Passthrough;
 use crate::fuse::{DaxRegion, Error, Fuse};
-use crate::mem::mapped::{ArcMemPages, Ram, RamBus};
+use crate::mem::mapped::{ArcMemPages, Ram};
 use crate::sys;
+use crate::virtio::DeviceId;
 use crate::virtio::dev::fs::shared_dir::SharedDirSpec;
 use crate::virtio::dev::fs::{Fs, FsConfig};
-use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerCtl, WorkerParam};
-use crate::virtio::queue::QueueReg;
+use crate::virtio::dev::{DevSpec, Virtio, WakeEvent};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
-use crate::virtio::tests::{self, DATA_ADDR, FakeIrqSender};
-use crate::virtio::{DeviceId, VirtioFeature};
+use crate::virtio::tests::{DATA_ADDR, TestWorker};
 
 #[rstest]
 #[case::first_page(0, 1, true)]
@@ -146,56 +142,29 @@ fn dax_write_and_unaligned_error() {
 }
 
 struct FsWorker {
-    ram_bus: Arc<RamBus>,
-    regs: Arc<[QueueReg]>,
-    ctl: WorkerCtl<FakeIrqSender>,
-    irq_rx: Receiver<u16>,
-    handle: JoinHandle<()>,
+    worker: TestWorker,
 }
 
 impl FsWorker {
     fn spawn(dev: Fs<Passthrough>) -> Self {
-        let ram_bus = Arc::new(tests::fixture_ram_bus());
-        let regs: Arc<[QueueReg]> = Arc::from(tests::fixture_queues(dev.num_queues()));
-        let (event_tx, event_rx) = flume::unbounded();
-        let (report_tx, report_rx) = flume::unbounded();
-        let (handle, notifier) = dev
-            .spawn_worker(WorkerParam {
-                event_rx,
-                report_tx,
-                memory: ram_bus.clone(),
-                queue_regs: regs.clone(),
-            })
-            .unwrap();
-        let (irq_tx, irq_rx) = flume::unbounded();
-        let ctl = WorkerCtl::new("fs".into(), event_tx, notifier, report_rx);
-        let param = StartParam {
-            feature: VirtioFeature::VERSION_1.bits(),
-            irq_sender: Arc::new(FakeIrqSender { q_tx: irq_tx }),
-            notifiers: None,
-        };
-        assert!(ctl.wake(WakeEvent::Start { param }));
-        Self {
-            ram_bus,
-            regs,
-            ctl,
-            irq_rx,
-            handle,
-        }
+        let worker = TestWorker::spawn(dev);
+        worker.start_default();
+        Self { worker }
     }
 
     fn run<F>(&self, f: F)
     where
         F: FnOnce(&mut FsSession<'_>),
     {
-        let ram = self.ram_bus.load();
+        let ram = self.worker.ram_bus.load();
         let guest_qs = self
+            .worker
             .regs
             .iter()
-            .map(|reg| GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg))
+            .map(|reg| GuestQueue::split(reg, &ram))
             .collect();
         let mut session = FsSession {
-            worker: self,
+            worker: &self.worker,
             ram: &ram,
             guest_qs,
         };
@@ -203,13 +172,12 @@ impl FsWorker {
     }
 
     fn shutdown(self) {
-        self.ctl.wake(WakeEvent::Shutdown);
-        self.handle.join().unwrap();
+        self.worker.shutdown();
     }
 }
 
 struct FsSession<'a> {
-    worker: &'a FsWorker,
+    worker: &'a TestWorker,
     ram: &'a Ram,
     guest_qs: Vec<GuestQueue<SplitQueue>>,
 }
@@ -236,7 +204,7 @@ impl FsSession<'_> {
         }
         let guest_q = &mut self.guest_qs[q_idx as usize];
         let id = guest_q.add_desc(&r_descs, &w_descs);
-        assert!(self.worker.ctl.wake(WakeEvent::Notify { q_index: q_idx }));
+        self.worker.notify(q_idx);
         assert_eq!(
             self.worker
                 .irq_rx
@@ -764,7 +732,7 @@ fn test_virtio_fs_worker_end_to_end() {
     });
 
     // Out-of-range queue notification logs error and leaves worker healthy for reset/shutdown.
-    assert!(worker.ctl.wake(WakeEvent::Notify { q_index: 99 }));
-    assert!(worker.ctl.wake(WakeEvent::Reset { seq: 1 }));
+    worker.worker.notify(99);
+    assert!(worker.worker.ctl.wake(WakeEvent::Reset { seq: 1 }));
     worker.shutdown();
 }

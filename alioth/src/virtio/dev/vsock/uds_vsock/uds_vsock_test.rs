@@ -18,29 +18,27 @@ use std::num::Wrapping;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::Duration;
 
 use assert_matches::assert_matches;
-use flume::{Receiver, Sender, TryRecvError};
+use flume::TryRecvError;
 use tempfile::TempDir;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use crate::mem::emulated::{Action, Mmio};
 use crate::mem::mapped::{Ram, RamBus};
-use crate::sync::notifier::Notifier;
 use crate::virtio::dev::vsock::uds_vsock::ConnIo;
 use crate::virtio::dev::vsock::uds_vsock::conn::{ConnSm, PeerCredit};
 use crate::virtio::dev::vsock::{
     ShutdownFlag, UdsVsockSpec, VSOCK_CID_HOST, VsockConfig, VsockFeature, VsockHeader, VsockOp,
     VsockType, VsockVirtq,
 };
-use crate::virtio::dev::{DevSpec, StartParam, Virtio, WakeEvent, WorkerParam};
-use crate::virtio::queue::QueueReg;
+use crate::virtio::dev::{DevSpec, Virtio};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::{GuestQueue, UsedDesc};
-use crate::virtio::tests::{DATA_ADDR, FakeIrqSender, fixture_queues, fixture_ram_bus};
-use crate::virtio::{DeviceId, FEATURE_BUILT_IN, VirtioFeature};
+use crate::virtio::tests::{DATA_ADDR, TestWorker, fixture_ram_bus};
+use crate::virtio::{DeviceId, FEATURE_BUILT_IN};
 
 const GUEST_CID: u32 = 3;
 const HDR_SIZE: usize = size_of::<VsockHeader>();
@@ -101,28 +99,13 @@ struct VsockTest<'m> {
     sock_path: PathBuf,
     rx_q: GuestQueue<SplitQueue>,
     tx_q: GuestQueue<SplitQueue>,
-    tx: Sender<WakeEvent<FakeIrqSender>>,
-    irq_rx: Receiver<u16>,
-    notifier: Arc<Notifier>,
-    handle: JoinHandle<()>,
+    worker: TestWorker,
     _temp_dir: TempDir,
 }
 
 impl<'m> VsockTest<'m> {
     /// Starts a device worker listening on a socket in a temporary directory.
     fn new(ram_bus: &Arc<RamBus>, ram: &'m Arc<Ram>) -> Self {
-        let regs: Arc<[QueueReg]> = Arc::from(fixture_queues(3));
-        let reg_rx = &regs[VsockVirtq::RX.raw() as usize];
-        let reg_tx = &regs[VsockVirtq::TX.raw() as usize];
-        let rx_q = GuestQueue::new(
-            SplitQueue::new(reg_rx, ram, false).unwrap().unwrap(),
-            reg_rx,
-        );
-        let tx_q = GuestQueue::new(
-            SplitQueue::new(reg_tx, ram, false).unwrap().unwrap(),
-            reg_tx,
-        );
-
         let temp_dir = TempDir::new().unwrap();
         let sock_path = temp_dir.path().join("vsock.sock");
         let param = UdsVsockSpec {
@@ -131,32 +114,17 @@ impl<'m> VsockTest<'m> {
         };
         let dev = param.build("vsock").unwrap();
 
-        let (tx, rx) = flume::unbounded();
-        let (handle, notifier) = dev
-            .spawn_worker(WorkerParam {
-                event_rx: rx,
-                report_tx: flume::unbounded().0,
-                memory: ram_bus.clone(),
-                queue_regs: regs,
-            })
-            .unwrap();
-        let (irq_tx, irq_rx) = flume::unbounded();
-        let start_param = StartParam {
-            feature: VirtioFeature::VERSION_1.bits(),
-            irq_sender: Arc::new(FakeIrqSender { q_tx: irq_tx }),
-            notifiers: Option::<Arc<[Notifier]>>::None,
-        };
-        tx.send(WakeEvent::Start { param: start_param }).unwrap();
+        let worker = TestWorker::spawn_on(dev, ram_bus.clone());
+        let rx_q = GuestQueue::split(&worker.regs[VsockVirtq::RX.raw() as usize], ram);
+        let tx_q = GuestQueue::split(&worker.regs[VsockVirtq::TX.raw() as usize], ram);
+        worker.start_default();
 
         VsockTest {
             ram,
             sock_path,
             rx_q,
             tx_q,
-            tx,
-            irq_rx,
-            notifier,
-            handle,
+            worker,
             _temp_dir: temp_dir,
         }
     }
@@ -178,22 +146,17 @@ impl<'m> VsockTest<'m> {
 
     /// Tells the device that RX descriptors became available.
     fn notify_rx(&self) {
-        self.tx
-            .send(WakeEvent::Notify {
-                q_index: VsockVirtq::RX.raw(),
-            })
-            .unwrap();
-        self.notifier.notify().unwrap();
+        self.worker.notify(VsockVirtq::RX.raw());
     }
 
     fn assert_no_irq(&self) {
-        assert_eq!(self.irq_rx.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(self.worker.irq_rx.try_recv(), Err(TryRecvError::Empty));
     }
 
     /// Waits for the device to signal the RX queue.
     fn wait_rx_irq(&self) {
         assert_eq!(
-            self.irq_rx.recv_timeout(TIMEOUT).unwrap(),
+            self.worker.irq_rx.recv_timeout(TIMEOUT).unwrap(),
             VsockVirtq::RX.raw()
         );
     }
@@ -238,16 +201,11 @@ impl<'m> VsockTest<'m> {
             &[(TX_ADDR, HDR_SIZE as u32), (data_addr, data.len() as u32)],
             &[],
         );
-        self.tx
-            .send(WakeEvent::Notify {
-                q_index: VsockVirtq::TX.raw(),
-            })
-            .unwrap();
-        self.notifier.notify().unwrap();
+        self.worker.notify(VsockVirtq::TX.raw());
         let mut got_rx = false;
         let mut got_tx = false;
         while !got_tx || (expect_rx && !got_rx) {
-            let irq = self.irq_rx.recv_timeout(TIMEOUT).unwrap();
+            let irq = self.worker.irq_rx.recv_timeout(TIMEOUT).unwrap();
             if irq == VsockVirtq::RX.raw() {
                 got_rx = true;
             } else if irq == VsockVirtq::TX.raw() {
@@ -296,9 +254,7 @@ impl<'m> VsockTest<'m> {
 
     /// Stops the worker and waits for it to exit.
     fn shutdown(self) {
-        self.tx.send(WakeEvent::Shutdown).unwrap();
-        self.notifier.notify().unwrap();
-        self.handle.join().unwrap();
+        self.worker.shutdown();
     }
 }
 
@@ -855,22 +811,18 @@ fn vsock_unidirectional_tx_credit_update_test() {
             &[(TX_ADDR, HDR_SIZE as u32), (data_addr, chunk_len as u32)],
             &[],
         );
-        t.tx.send(WakeEvent::Notify {
-            q_index: VsockVirtq::TX.raw(),
-        })
-        .unwrap();
-        t.notifier.notify().unwrap();
+        t.worker.notify(VsockVirtq::TX.raw());
 
         let used = loop {
             if let Some(used) = t.tx_q.get_used() {
                 break used;
             }
-            t.irq_rx.recv_timeout(TIMEOUT).unwrap();
+            t.worker.irq_rx.recv_timeout(TIMEOUT).unwrap();
         };
         assert_eq!(used.id, tx_id);
         assert_eq!(used.len, 0);
         // Drain any additional queued IRQ notification from the same batch.
-        while t.irq_rx.try_recv().is_ok() {}
+        while t.worker.irq_rx.try_recv().is_ok() {}
 
         host_stream
             .read_exact(&mut received[sent..sent + chunk_len])
@@ -981,20 +933,16 @@ fn vsock_tx_slow_host_backpressure_test() {
             &[(TX_ADDR, HDR_SIZE as u32), (data_addr, chunk_len as u32)],
             &[],
         );
-        t.tx.send(WakeEvent::Notify {
-            q_index: VsockVirtq::TX.raw(),
-        })
-        .unwrap();
-        t.notifier.notify().unwrap();
+        t.worker.notify(VsockVirtq::TX.raw());
         let used = loop {
             if let Some(used) = t.tx_q.get_used() {
                 break used;
             }
-            t.irq_rx.recv_timeout(TIMEOUT).unwrap();
+            t.worker.irq_rx.recv_timeout(TIMEOUT).unwrap();
         };
         assert_eq!(used.id, tx_id);
         assert_eq!(used.len, 0);
-        while t.irq_rx.try_recv().is_ok() {}
+        while t.worker.irq_rx.try_recv().is_ok() {}
         sent += chunk_len;
 
         let mut replenished = false;
@@ -1180,13 +1128,9 @@ fn vsock_malformed_tx_desc_does_not_crash_test() {
 
     // 1. Send a truncated TX header (< HDR_SIZE): must be ignored without crash.
     let short_tx_id = t.tx_q.add_desc(&[(TX_ADDR, 8)], &[]);
-    t.tx.send(WakeEvent::Notify {
-        q_index: VsockVirtq::TX.raw(),
-    })
-    .unwrap();
-    t.notifier.notify().unwrap();
+    t.worker.notify(VsockVirtq::TX.raw());
     assert_eq!(
-        t.irq_rx.recv_timeout(TIMEOUT).unwrap(),
+        t.worker.irq_rx.recv_timeout(TIMEOUT).unwrap(),
         VsockVirtq::TX.raw()
     );
     assert_eq!(t.tx_q.get_used().unwrap().id, short_tx_id);
@@ -1270,19 +1214,15 @@ fn vsock_tx_pending_cap_resets_flooding_guest_test() {
             &[(TX_ADDR, HDR_SIZE as u32), (data_addr, chunk.len() as u32)],
             &[],
         );
-        t.tx.send(WakeEvent::Notify {
-            q_index: VsockVirtq::TX.raw(),
-        })
-        .unwrap();
-        t.notifier.notify().unwrap();
+        t.worker.notify(VsockVirtq::TX.raw());
         let used = loop {
             if let Some(used) = t.tx_q.get_used() {
                 break used;
             }
-            t.irq_rx.recv_timeout(TIMEOUT).unwrap();
+            t.worker.irq_rx.recv_timeout(TIMEOUT).unwrap();
         };
         assert_eq!(used.id, tx_id);
-        while t.irq_rx.try_recv().is_ok() {}
+        while t.worker.irq_rx.try_recv().is_ok() {}
         sent += chunk.len();
 
         while let Some(used) = t.rx_q.get_used() {

@@ -191,7 +191,7 @@ fn enabled_queue() {
     let ram = ram_bus.load();
     let reg = &queues[0];
     let q = SplitQueue::new(reg, &ram, false).unwrap().unwrap();
-    let mut guest_q = GuestQueue::new(SplitQueue::new(reg, &ram, false).unwrap().unwrap(), reg);
+    let mut guest_q = GuestQueue::split(reg, &ram);
 
     let str_0 = "Hello, World!";
     let str_1 = "Goodbye, World!";
