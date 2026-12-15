@@ -17,40 +17,58 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use assert_matches::assert_matches;
+use flume::TryRecvError;
+use mio::event::Event;
 use mio::unix::SourceFd;
-use mio::{Interest, Poll, Token};
+use mio::{Events, Interest, Poll, Token};
 use rstest::rstest;
+use zerocopy::IntoBytes;
 
 use crate::device::net::MacAddr;
-use crate::mem::mapped::Ram;
+use crate::mem::mapped::{Ram, RamBus};
 use crate::virtio::Error;
 use crate::virtio::dev::DevSpec;
-use crate::virtio::dev::net::tap::{MIN_MTU, Net, TapNetSpec};
-use crate::virtio::dev::net::{NetConfig, NetFeature};
+use crate::virtio::dev::net::tap::{MAX_QUEUE_PAIRS, MIN_MTU, Net, TapNetSpec};
+use crate::virtio::dev::net::{
+    CtrlAck, CtrlClass, CtrlHdr, CtrlMq, CtrlMqParisSet, NetConfig, NetFeature,
+};
 use crate::virtio::queue::split::SplitQueue;
 use crate::virtio::queue::tests::GuestQueue;
-use crate::virtio::queue::{DescChain, QueueReg, VirtQueue};
-use crate::virtio::tests::{self, DATA_ADDR};
+use crate::virtio::queue::{DescChain, Queue, QueueReg, Status, VirtQueue};
+use crate::virtio::tests::{self, DATA_ADDR, TestIrqSender};
 use crate::virtio::worker::WorkerApi;
 use crate::virtio::worker::io_uring::{BufferAction, VirtioIoUring};
-use crate::virtio::worker::mio::VirtioMio;
+use crate::virtio::worker::mio::{ActiveMio, VirtioMio};
 
 const WRITABLE_ADDR: u64 = DATA_ADDR + 4096;
 
 fn fixture_net(max_queue_pairs: u16, num_sockets: usize, api: WorkerApi) -> Net {
-    let tap_sockets = (0..num_sockets)
-        .map(|_| {
-            let (sock, _peer) = UnixDatagram::pair().unwrap();
-            File::from(OwnedFd::from(sock))
-        })
-        .collect();
+    fixture_net_with_peers(max_queue_pairs, num_sockets, api, false).0
+}
+
+fn fixture_net_with_peers(
+    max_queue_pairs: u16,
+    num_sockets: usize,
+    api: WorkerApi,
+    nonblocking: bool,
+) -> (Net, Vec<UnixDatagram>) {
+    let mut tap_sockets = Vec::with_capacity(num_sockets);
+    let mut peers = Vec::with_capacity(num_sockets);
+    for _ in 0..num_sockets {
+        let (sock, peer) = UnixDatagram::pair().unwrap();
+        sock.set_nonblocking(nonblocking).unwrap();
+        peer.set_nonblocking(nonblocking).unwrap();
+        tap_sockets.push(File::from(OwnedFd::from(sock)));
+        peers.push(peer);
+    }
     let mut feature = NetFeature::MAC | NetFeature::MTU | NetFeature::CTRL_VQ;
     if max_queue_pairs > 1 {
         feature |= NetFeature::MQ;
     }
-    Net {
+    let net = Net {
         name: "test-net".into(),
         config: Arc::new(NetConfig {
             max_queue_pairs,
@@ -63,7 +81,8 @@ fn fixture_net(max_queue_pairs: u16, num_sockets: usize, api: WorkerApi) -> Net 
         dev_tap: None,
         if_name: None,
         api,
-    }
+    };
+    (net, peers)
 }
 
 struct ChainBuilder {
@@ -151,7 +170,7 @@ fn test_io_uring_reset() {
         let (mut rx2_chain, _) = builder.build(&[], &[64]);
         assert_matches!(
             VirtioIoUring::handle_desc(&mut net, 2, &mut rx2_chain),
-            Ok(BufferAction::Written(0))
+            Ok(BufferAction::Break)
         );
     }
     {
@@ -243,4 +262,457 @@ fn test_invalid_mtu(#[case] mtu: u16) {
         spec.build("tap-net"),
         Err(Error::InvalidMtu { mtu: actual, .. }) if actual == mtu
     );
+}
+
+#[rstest]
+#[case(MAX_QUEUE_PAIRS + 1)]
+#[case(u16::MAX)]
+fn test_invalid_queue_pairs(#[case] queue_pairs: u16) {
+    let spec = TapNetSpec {
+        queue_pairs,
+        tap: Some(Path::new("/nonexistent/tap").into()),
+        ..Default::default()
+    };
+    assert_matches!(
+        spec.build_config(),
+        Err(Error::InvalidQueuePairs { pairs, max, .. }) if pairs == queue_pairs && max == MAX_QUEUE_PAIRS
+    );
+}
+
+struct TestQueues {
+    ram_bus: Arc<RamBus>,
+    guest_queues: Vec<GuestQueue<SplitQueue>>,
+    dev_queues: Vec<Option<Queue<SplitQueue>>>,
+}
+
+impl TestQueues {
+    fn new(count: u16) -> Self {
+        let ram_bus = Arc::new(tests::fixture_ram_bus());
+        let ram = ram_bus.load();
+        let regs: Box<[QueueReg]> = tests::fixture_queues(count);
+        let guest_queues = regs
+            .iter()
+            .map(|reg| GuestQueue::split(reg, &ram))
+            .collect();
+        let dev_queues = regs
+            .iter()
+            .map(|reg| Queue::new(reg, ram_bus.clone(), false).unwrap())
+            .collect();
+        Self {
+            ram_bus,
+            guest_queues,
+            dev_queues,
+        }
+    }
+
+    fn handle_mio_queue(
+        &mut self,
+        net: &mut Net,
+        irq_sender: &TestIrqSender,
+        poll: &mut Poll,
+        index: u16,
+    ) {
+        let mut active_mio = ActiveMio {
+            queues: &mut self.dev_queues,
+            irq_sender,
+            notifiers: &[],
+            poll,
+        };
+        net.handle_queue(index, &mut active_mio).unwrap();
+    }
+
+    fn handle_mio_event(
+        &mut self,
+        net: &mut Net,
+        irq_sender: &TestIrqSender,
+        poll: &mut Poll,
+        event: &Event,
+    ) {
+        let mut active_mio = ActiveMio {
+            queues: &mut self.dev_queues,
+            irq_sender,
+            notifiers: &[],
+            poll,
+        };
+        net.handle_event(event, &mut active_mio).unwrap();
+    }
+
+    fn add_ctrl_cmd(
+        &mut self,
+        q_index: usize,
+        base_gpa: u64,
+        class: CtrlClass,
+        command: u8,
+        payload: Option<&[u8]>,
+    ) -> (u16, u64) {
+        let hdr = CtrlHdr { class, command };
+        self.ram_bus.write(base_gpa, hdr.as_bytes()).unwrap();
+        let mut readable = vec![(base_gpa, size_of::<CtrlHdr>() as u32)];
+        let mut offset = size_of::<CtrlHdr>() as u64;
+        if let Some(data) = payload {
+            let data_gpa = base_gpa + offset;
+            self.ram_bus.write(data_gpa, data).unwrap();
+            readable.push((data_gpa, data.len() as u32));
+            offset += data.len() as u64;
+        }
+        let ack_gpa = base_gpa + offset;
+        self.ram_bus.write(ack_gpa, &[0xff]).unwrap();
+        let id = self.guest_queues[q_index].add_desc(&readable, &[(ack_gpa, 1)]);
+        (id, ack_gpa)
+    }
+
+    fn read_ack(&self, ack_gpa: u64) -> u8 {
+        let mut ack = [0u8; 1];
+        self.ram_bus.read(ack_gpa, &mut ack).unwrap();
+        ack[0]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IoUringAction {
+    Sqe,
+    Written(u32),
+    Break,
+}
+
+fn run_io_uring_desc(
+    net: &mut Net,
+    tq: &mut TestQueues,
+    irq_sender: &TestIrqSender,
+    q_index: u16,
+) -> Option<IoUringAction> {
+    let mut recorded = None;
+    let queue = tq.dev_queues[q_index as usize].as_mut().unwrap();
+    queue
+        .handle_desc(
+            q_index,
+            irq_sender,
+            |chain| match VirtioIoUring::handle_desc(net, q_index, chain)? {
+                BufferAction::Sqe(_) => {
+                    recorded = Some(IoUringAction::Sqe);
+                    Ok(Status::Done { len: 0 })
+                }
+                BufferAction::Written(len) => {
+                    recorded = Some(IoUringAction::Written(len));
+                    Ok(Status::Done { len })
+                }
+                BufferAction::Break => {
+                    recorded = Some(IoUringAction::Break);
+                    Ok(Status::Break)
+                }
+            },
+        )
+        .unwrap();
+    recorded
+}
+
+#[rstest]
+#[case(1, NetFeature::empty(), None, 2)]
+#[case(1, NetFeature::CTRL_VQ, Some(2), 2)]
+#[case(1, NetFeature::CTRL_VQ | NetFeature::MQ, Some(2), 2)]
+#[case(1, NetFeature::CTRL_VQ | NetFeature::RSS, Some(2), 2)]
+#[case(1, NetFeature::MQ, None, 2)]
+#[case(4, NetFeature::empty(), None, 2)]
+#[case(4, NetFeature::CTRL_VQ, Some(2), 2)]
+#[case(4, NetFeature::CTRL_VQ | NetFeature::MQ, Some(8), 8)]
+#[case(4, NetFeature::CTRL_VQ | NetFeature::RSS, Some(8), 8)]
+#[case(4, NetFeature::CTRL_VQ | NetFeature::MQ | NetFeature::RSS, Some(8), 8)]
+#[case(4, NetFeature::MQ, None, 8)]
+#[case(4, NetFeature::RSS, None, 8)]
+fn test_ctrl_queue_index(
+    #[case] max_queue_pairs: u16,
+    #[case] driver_feature: NetFeature,
+    #[case] expected_ctrlq: Option<u16>,
+    #[case] expected_max_data_queues: u16,
+) {
+    let mut net = fixture_net(max_queue_pairs, 1, WorkerApi::Mio);
+    net.driver_feature = driver_feature;
+    assert_eq!(net.ctrl_queue_index(), expected_ctrlq);
+    assert_eq!(net.max_data_queues(), expected_max_data_queues);
+}
+
+#[test]
+fn test_mio_ctrl_queue_without_mq() {
+    let (mut net, peers) = fixture_net_with_peers(4, 2, WorkerApi::Mio, true);
+    net.driver_feature = NetFeature::CTRL_VQ;
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+    let mut poll = Poll::new().unwrap();
+
+    // Without MQ/RSS negotiated, N = 1, so queue 2 is controlq.
+    // Unknown control class returns CtrlAck::ERR.
+    let (id, ack_gpa) = tq.add_ctrl_cmd(2, DATA_ADDR, CtrlClass(0xff), 0, None);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 2);
+    let used = tq.guest_queues[2].get_used().unwrap();
+    assert_eq!((used.id, used.len), (id, 1));
+    assert_eq!(irq_rx.try_recv(), Ok(2));
+    assert_eq!(tq.read_ack(ack_gpa), CtrlAck::ERR.raw());
+
+    // CtrlClass::MQ on queue 2 is rejected with CtrlAck::ERR when MQ is not negotiated.
+    let mq_set = CtrlMqParisSet { virtq_pairs: 1 };
+    let (id, ack_gpa) = tq.add_ctrl_cmd(
+        2,
+        DATA_ADDR + 0x100,
+        CtrlClass::MQ,
+        CtrlMq::VQ_PARIS_SET.raw(),
+        Some(mq_set.as_bytes()),
+    );
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 2);
+    let used = tq.guest_queues[2].get_used().unwrap();
+    assert_eq!((used.id, used.len), (id, 1));
+    assert_eq!(irq_rx.try_recv(), Ok(2));
+    assert_eq!(tq.read_ack(ack_gpa), CtrlAck::ERR.raw());
+    assert_eq!(net.tap_sockets.len(), 2);
+
+    // Queue 8 (max_queue_pairs * 2) is NOT treated as controlq.
+    let (_id8, ack8_gpa) = tq.add_ctrl_cmd(8, DATA_ADDR + 0x200, CtrlClass(0xff), 0, None);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 8);
+    assert!(tq.guest_queues[8].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tq.read_ack(ack8_gpa), 0xff);
+
+    // Queue 3 (transmitq2) is rejected even though tap_sockets[1] exists.
+    let tx_gpa = DATA_ADDR + 0x300;
+    tq.ram_bus.write(tx_gpa, b"unnegotiated-tx").unwrap();
+    tq.guest_queues[3].add_desc(&[(tx_gpa, 15)], &[]);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 3);
+    assert!(tq.guest_queues[3].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    let mut peer1_buf = [0u8; 32];
+    assert!(peers[1].recv(&mut peer1_buf).is_err());
+
+    // Queue 0 (receiveq1) operates normally.
+    peers[0].send(b"rx-q0").unwrap();
+    let rx0_gpa = DATA_ADDR + 0x400;
+    let rx0_id = tq.guest_queues[0].add_desc(&[], &[(rx0_gpa, 64)]);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 0);
+    let used0 = tq.guest_queues[0].get_used().unwrap();
+    assert_eq!((used0.id, used0.len), (rx0_id, 5));
+    assert_eq!(irq_rx.try_recv(), Ok(0));
+    let mut rx0_buf = [0u8; 5];
+    tq.ram_bus.read(rx0_gpa, &mut rx0_buf).unwrap();
+    assert_eq!(&rx0_buf, b"rx-q0");
+}
+
+#[test]
+fn test_mio_ctrl_queue_with_mq() {
+    let (mut net, peers) = fixture_net_with_peers(4, 2, WorkerApi::Mio, true);
+    net.driver_feature = NetFeature::CTRL_VQ | NetFeature::MQ;
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+    let mut poll = Poll::new().unwrap();
+    poll.registry()
+        .register(
+            &mut SourceFd(&net.tap_sockets[1].as_raw_fd()),
+            Token(1),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .unwrap();
+
+    // With MQ negotiated, queue 2 is RX data queue receiveq2 (not controlq).
+    let pkt = b"packet-from-tap1";
+    peers[1].send(pkt).unwrap();
+    let rx2_gpa = DATA_ADDR;
+    let rx2_id = tq.guest_queues[2].add_desc(&[], &[(rx2_gpa, 64)]);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 2);
+    let used2 = tq.guest_queues[2].get_used().unwrap();
+    assert_eq!((used2.id, used2.len), (rx2_id, pkt.len() as u32));
+    assert_eq!(irq_rx.try_recv(), Ok(2));
+    let mut rx2_buf = [0u8; 16];
+    tq.ram_bus.read(rx2_gpa, &mut rx2_buf).unwrap();
+    assert_eq!(&rx2_buf, pkt);
+
+    // Invalid virtq_pairs (> max_queue_pairs) on queue 8 returns CtrlAck::ERR.
+    let bad_set = CtrlMqParisSet { virtq_pairs: 5 };
+    let (bad_id, bad_ack_gpa) = tq.add_ctrl_cmd(
+        8,
+        DATA_ADDR + 0x100,
+        CtrlClass::MQ,
+        CtrlMq::VQ_PARIS_SET.raw(),
+        Some(bad_set.as_bytes()),
+    );
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 8);
+    let bad_used = tq.guest_queues[8].get_used().unwrap();
+    assert_eq!((bad_used.id, bad_used.len), (bad_id, 1));
+    assert_eq!(irq_rx.try_recv(), Ok(8));
+    assert_eq!(tq.read_ack(bad_ack_gpa), CtrlAck::ERR.raw());
+    assert_eq!(net.tap_sockets.len(), 2);
+
+    // Valid VQ_PARIS_SET (virtq_pairs = 1) on queue 8 succeeds and deregisters socket 1.
+    let ok_set = CtrlMqParisSet { virtq_pairs: 1 };
+    let (ok_id, ok_ack_gpa) = tq.add_ctrl_cmd(
+        8,
+        DATA_ADDR + 0x200,
+        CtrlClass::MQ,
+        CtrlMq::VQ_PARIS_SET.raw(),
+        Some(ok_set.as_bytes()),
+    );
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 8);
+    let ok_used = tq.guest_queues[8].get_used().unwrap();
+    assert_eq!((ok_used.id, ok_used.len), (ok_id, 1));
+    assert_eq!(irq_rx.try_recv(), Ok(8));
+    assert_eq!(tq.read_ack(ok_ack_gpa), CtrlAck::OK.raw());
+    assert_eq!(net.tap_sockets.len(), 1);
+}
+
+#[test]
+fn test_mio_no_ctrl_vq() {
+    let (mut net, peers) = fixture_net_with_peers(4, 2, WorkerApi::Mio, true);
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+    let mut poll = Poll::new().unwrap();
+
+    // Even with a packet pending on tap_sockets[1], neither queue 2 nor queue 8
+    // is treated as controlq or as a valid data queue.
+    peers[1].send(b"unexpected").unwrap();
+    let (_id2, ack2_gpa) = tq.add_ctrl_cmd(2, DATA_ADDR, CtrlClass(0xff), 0, None);
+    let (_id8, ack8_gpa) = tq.add_ctrl_cmd(8, DATA_ADDR + 0x100, CtrlClass(0xff), 0, None);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 2);
+    tq.handle_mio_queue(&mut net, &irq_sender, &mut poll, 8);
+    assert!(tq.guest_queues[2].get_used().is_none());
+    assert!(tq.guest_queues[8].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tq.read_ack(ack2_gpa), 0xff);
+    assert_eq!(tq.read_ack(ack8_gpa), 0xff);
+}
+
+#[test]
+fn test_mio_handle_event_ignores_unnegotiated_queue() {
+    let (mut net, peers) = fixture_net_with_peers(4, 2, WorkerApi::Mio, true);
+    net.driver_feature = NetFeature::CTRL_VQ;
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+    let mut poll = Poll::new().unwrap();
+
+    poll.registry()
+        .register(
+            &mut SourceFd(&net.tap_sockets[1].as_raw_fd()),
+            Token(1),
+            Interest::READABLE | Interest::WRITABLE,
+        )
+        .unwrap();
+    peers[1].send(b"spurious").unwrap();
+
+    let (_id, ack_gpa) = tq.add_ctrl_cmd(2, DATA_ADDR, CtrlClass(0xff), 0, None);
+
+    let mut events = Events::with_capacity(8);
+    poll.poll(&mut events, Some(Duration::from_secs(1)))
+        .unwrap();
+    assert!(!events.is_empty());
+    for event in events.iter() {
+        tq.handle_mio_event(&mut net, &irq_sender, &mut poll, event);
+    }
+
+    // Token(1) maps to queue 2/3, which must not corrupt controlq at index 2.
+    assert!(tq.guest_queues[2].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tq.read_ack(ack_gpa), 0xff);
+}
+
+#[test]
+fn test_io_uring_ctrl_queue_without_mq() {
+    let (mut net, _peers) = fixture_net_with_peers(4, 2, WorkerApi::IoUring, false);
+    net.driver_feature = NetFeature::CTRL_VQ;
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+
+    // Queue 2 is controlq: unknown class -> CtrlAck::ERR.
+    let (_id, ack_gpa) = tq.add_ctrl_cmd(2, DATA_ADDR, CtrlClass(0xff), 0, None);
+    let action = run_io_uring_desc(&mut net, &mut tq, &irq_sender, 2);
+    assert_eq!(action, Some(IoUringAction::Written(1)));
+    assert_eq!(irq_rx.try_recv(), Ok(2));
+    assert_eq!(tq.read_ack(ack_gpa), CtrlAck::ERR.raw());
+
+    // CtrlClass::MQ on queue 2 -> CtrlAck::ERR when MQ is not negotiated.
+    let mq_set = CtrlMqParisSet { virtq_pairs: 1 };
+    let (_id, ack_gpa) = tq.add_ctrl_cmd(
+        2,
+        DATA_ADDR + 0x100,
+        CtrlClass::MQ,
+        CtrlMq::VQ_PARIS_SET.raw(),
+        Some(mq_set.as_bytes()),
+    );
+    let action = run_io_uring_desc(&mut net, &mut tq, &irq_sender, 2);
+    assert_eq!(action, Some(IoUringAction::Written(1)));
+    assert_eq!(irq_rx.try_recv(), Ok(2));
+    assert_eq!(tq.read_ack(ack_gpa), CtrlAck::ERR.raw());
+    assert_eq!(net.tap_sockets.len(), 2);
+
+    // Queue 8 is NOT treated as controlq: breaks without completing descriptors or firing IRQs.
+    let (_id8, ack8_gpa) = tq.add_ctrl_cmd(8, DATA_ADDR + 0x200, CtrlClass(0xff), 0, None);
+    let action8 = run_io_uring_desc(&mut net, &mut tq, &irq_sender, 8);
+    assert_eq!(action8, Some(IoUringAction::Break));
+    assert!(tq.guest_queues[8].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tq.read_ack(ack8_gpa), 0xff);
+
+    // Queue 3 (transmitq2) is rejected even though tap_sockets[1] exists.
+    tq.guest_queues[3].add_desc(&[(DATA_ADDR + 0x300, 16)], &[]);
+    let action3 = run_io_uring_desc(&mut net, &mut tq, &irq_sender, 3);
+    assert_eq!(action3, Some(IoUringAction::Break));
+    assert!(tq.guest_queues[3].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+
+    // Queue 0 (receiveq1) and queue 1 (transmitq1) produce SQEs.
+    tq.guest_queues[0].add_desc(&[], &[(DATA_ADDR + 0x400, 64)]);
+    assert_eq!(
+        run_io_uring_desc(&mut net, &mut tq, &irq_sender, 0),
+        Some(IoUringAction::Sqe)
+    );
+    tq.guest_queues[1].add_desc(&[(DATA_ADDR + 0x500, 64)], &[]);
+    assert_eq!(
+        run_io_uring_desc(&mut net, &mut tq, &irq_sender, 1),
+        Some(IoUringAction::Sqe)
+    );
+}
+
+#[test]
+fn test_io_uring_ctrl_queue_with_mq() {
+    let (mut net, _peers) = fixture_net_with_peers(4, 2, WorkerApi::IoUring, false);
+    net.driver_feature = NetFeature::CTRL_VQ | NetFeature::MQ;
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, _irq_rx) = TestIrqSender::channel();
+
+    // With MQ negotiated, queue 2 is RX data queue receiveq2 -> Sqe.
+    tq.guest_queues[2].add_desc(&[], &[(DATA_ADDR, 64)]);
+    let action2 = run_io_uring_desc(&mut net, &mut tq, &irq_sender, 2);
+    assert_eq!(action2, Some(IoUringAction::Sqe));
+
+    // Queue 8 is controlq: VQ_PARIS_SET with virtq_pairs = 1 -> Written(1) & CtrlAck::OK.
+    let ok_set = CtrlMqParisSet { virtq_pairs: 1 };
+    let (_id8, ack8_gpa) = tq.add_ctrl_cmd(
+        8,
+        DATA_ADDR + 0x100,
+        CtrlClass::MQ,
+        CtrlMq::VQ_PARIS_SET.raw(),
+        Some(ok_set.as_bytes()),
+    );
+    let action8 = run_io_uring_desc(&mut net, &mut tq, &irq_sender, 8);
+    assert_eq!(action8, Some(IoUringAction::Written(1)));
+    assert_eq!(tq.read_ack(ack8_gpa), CtrlAck::OK.raw());
+    assert_eq!(net.tap_sockets.len(), 1);
+}
+
+#[test]
+fn test_io_uring_no_ctrl_vq() {
+    let (mut net, _peers) = fixture_net_with_peers(4, 2, WorkerApi::IoUring, false);
+    let mut tq = TestQueues::new(9);
+    let (irq_sender, irq_rx) = TestIrqSender::channel();
+
+    let (_id2, ack2_gpa) = tq.add_ctrl_cmd(2, DATA_ADDR, CtrlClass(0xff), 0, None);
+    let (_id8, ack8_gpa) = tq.add_ctrl_cmd(8, DATA_ADDR + 0x100, CtrlClass(0xff), 0, None);
+
+    assert_eq!(
+        run_io_uring_desc(&mut net, &mut tq, &irq_sender, 2),
+        Some(IoUringAction::Break)
+    );
+    assert_eq!(
+        run_io_uring_desc(&mut net, &mut tq, &irq_sender, 8),
+        Some(IoUringAction::Break)
+    );
+    assert!(tq.guest_queues[2].get_used().is_none());
+    assert!(tq.guest_queues[8].get_used().is_none());
+    assert_eq!(irq_rx.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(tq.read_ack(ack2_gpa), 0xff);
+    assert_eq!(tq.read_ack(ack8_gpa), 0xff);
 }
