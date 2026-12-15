@@ -1,13 +1,13 @@
 #!/bin/sh
-# Sets up the `puff-tap` host interface (192.168.8.1/24) used by `run-linux.sh`.
-# For Motor OS's `moto-tap` interface (192.168.4.1/24), run:
-#   ../.deps/motor-os/vm_images/release/create-tap.sh
-# (see https://github.com/moturus/motor-os/blob/main/docs/build.md).
+# Sets up the `vmm-io-tap` host interface used by VM scripts and integration tests
+# (192.168.8.1/24 for Linux/Alpine guests, 192.168.4.1/24 for Motor OS guests).
 
-sudo ip tuntap add mode tap puff-tap
-sudo ip addr add 192.168.8.1/24 dev puff-tap
-sudo ip addr add 2001:de8::1/64 dev puff-tap
-sudo ip link set puff-tap up
+sudo ip tuntap add mode tap vmm-io-tap
+sudo ip addr add 192.168.8.1/24 dev vmm-io-tap
+sudo ip addr add 192.168.4.1/24 dev vmm-io-tap
+sudo ip addr add 2001:de8::1/64 dev vmm-io-tap
+sudo ip addr add 2001:db8::1/64 dev vmm-io-tap
+sudo ip link set vmm-io-tap up
 
 # Enable IPv4 forwarding on the host
 sudo sysctl -w net.ipv4.ip_forward=1
@@ -18,5 +18,6 @@ sudo nft add table ip nat
 # 2. Create a postrouting chain for source NAT (masquerading)
 sudo nft add chain ip nat postrouting '{ type nat hook postrouting priority 100; policy accept; }'
 
-# 3. Add a rule to masquerade traffic coming from the VM's subnet
+# 3. Add rules to masquerade traffic coming from the VM subnets
 sudo nft add rule ip nat postrouting ip saddr 192.168.8.0/24 masquerade
+sudo nft add rule ip nat postrouting ip saddr 192.168.4.0/24 masquerade

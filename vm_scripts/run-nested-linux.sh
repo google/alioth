@@ -44,7 +44,7 @@ Usage: $0 [--vmm wasm|chv] [--cwasm | --wasm] [--initrd] [--l1-cpus N] [--l1-mem
   --l1-memory SIZE   L1 Motor OS RAM with M or G suffix (default: 1536M for Alpine, 1024M for --initrd)
   --l2-cpus N        L2 nested Linux vCPU count (default: 2)
   --l2-memory SIZE   L2 nested Linux RAM with M or G suffix (default: 256M)
-  --no-network       Omit L0 moto-tap device (L1<->L2 IpDevice 192.168.8.0/24 still works!)
+  --no-network       Omit L0 vmm-io-tap device (L1<->L2 IpDevice 192.168.8.0/24 still works!)
 EOF
 }
 
@@ -254,7 +254,7 @@ if [ "$NO_NETWORK" = 0 ] && [ "$INITRD_ONLY" = 0 ]; then
 [net.dev0]
 mac = "a4:a1:c2:00:00:01"
 mtu = 1500
-if_name = "moto-tap"
+if_name = "vmm-io-tap"
 EOF
 fi
 
@@ -301,7 +301,7 @@ if [ "$L0_VMM" = "chv" ]; then
         --rng "src=/dev/urandom,iommu=virtio,pci_device_id=4" \
         --disk "path=$L1_RAW,image_type=raw,iommu=virtio,pci_device_id=2"
     if [ "$NO_NETWORK" = 0 ] && [ "$INITRD_ONLY" = 0 ]; then
-        set -- "$@" --net "tap=moto-tap,mac=a4:a1:c2:00:00:01,iommu=virtio,pci_device_id=3"
+        set -- "$@" --net "tap=vmm-io-tap,mac=a4:a1:c2:00:00:01,iommu=virtio,pci_device_id=3"
     fi
     exec "$CHV_BIN" "$@"
 else

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Connects to the nested L2 Alpine Linux guest running on `airlock.ko`
 # (`run-airlock-linux-alpine.sh`):
-#   - In `--passthrough-all` / `--passthrough-net` modes, L0's `puff-tap` is passed
+#   - In `--passthrough-all` / `--passthrough-net` modes, L0's `vmm-io-tap` is passed
 #     straight through to L2, so this connects directly to `root@192.168.8.2:22`.
 #   - In default bridged mode, L1 owns `192.168.8.2` and this jumps via L1's OpenSSH
 #     server to `root@192.168.5.2:22`.

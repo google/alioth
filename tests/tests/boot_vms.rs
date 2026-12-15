@@ -15,7 +15,8 @@
 use std::time::Duration;
 
 use vmm_tests::{
-    L0Engine, TempTestDir, VmmMode, acquire_linux_lock, acquire_motor_os_lock,
+    HostLock, L0Engine, TempTestDir, VmmMode, acquire_linux_lock, acquire_motor_os_lock,
+    acquire_tap_lock,
     boot_airlock_and_kvm_concurrent_with_l0, boot_airlock_linux_alpine,
     boot_airlock_linux_alpine_with_l0,
     boot_airlock_linux_concurrent_passthrough_and_initrd_with_l0, boot_airlock_linux_initrd,
@@ -35,6 +36,12 @@ use vmm_tests::{
     convert_qcow2_to_raw, copy_sparse_raw, ensure_test_guest_artifacts, linux_blobs_dir,
     motor_os_release_dir, run_airlock_linux_hardening_test, use_network_tap,
 };
+
+fn acquire_net_tap_lock() -> Option<HostLock> {
+    std::env::var_os("VMM_TEST_NO_NET")
+        .is_none()
+        .then(acquire_tap_lock)
+}
 
 fn run_linux_initrd(mode: VmmMode) {
     let blobs = linux_blobs_dir();
@@ -69,6 +76,7 @@ fn run_linux_initrd(mode: VmmMode) {
 }
 
 fn run_full_linux(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
     let blobs = linux_blobs_dir();
     let kernel = blobs.join("bzImage");
@@ -84,11 +92,11 @@ fn run_full_linux(mode: VmmMode) {
     let scratch_disk = tmp.path().join("alpine.raw");
     copy_sparse_raw(&src_disk, &scratch_disk);
 
-    let net_section = if use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    let net_section = if use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         "\n[net.dev0]\n\
          mac = \"a4:a1:c2:00:00:01\"\n\
          mtu = 1500\n\
-         if_name = \"puff-tap\"\n"
+         if_name = \"vmm-io-tap\"\n"
     } else {
         ""
     };
@@ -117,6 +125,7 @@ fn run_full_linux(mode: VmmMode) {
 /// Boots full Motor OS from `.deps/motor-os/vm_images/release` (see
 /// <https://github.com/moturus/motor-os/blob/main/docs/build.md>) and immediately shuts down.
 fn run_full_motor_os(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_motor_os_lock();
     let moto_dir = motor_os_release_dir();
     let kloader = moto_dir.join("kloader");
@@ -142,14 +151,11 @@ fn run_full_motor_os(mode: VmmMode) {
     let scratch_raw = tmp.path().join("motor-os.raw");
     convert_qcow2_to_raw(&qcow2, &scratch_raw);
 
-    let net_section = if use_network_tap(
-        "moto-tap",
-        "run .deps/motor-os/vm_images/release/create-tap.sh",
-    ) {
+    let net_section = if use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         "\n[net.dev0]\n\
          mac = \"a4:a1:c2:00:00:01\"\n\
          mtu = 1500\n\
-         if_name = \"moto-tap\"\n"
+         if_name = \"vmm-io-tap\"\n"
     } else {
         ""
     };
@@ -336,21 +342,17 @@ fn boot_nested_test_guest_chv() {
 }
 
 fn run_nested_motor_os(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_motor_os_lock();
-    let has_tap = use_network_tap(
-        "moto-tap",
-        "run .deps/motor-os/vm_images/release/create-tap.sh",
-    );
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("nested-motor-os-{}", mode.as_str()));
     boot_nested_full_motor_os(mode, &tmp, has_tap);
 }
 
 fn run_nested_motor_os_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_motor_os_lock();
-    let has_tap = use_network_tap(
-        "moto-tap",
-        "run .deps/motor-os/vm_images/release/create-tap.sh",
-    );
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("nested-motor-os-chv-{}", mode.as_str()));
     boot_nested_full_motor_os_with_l0(L0Engine::Chv, mode, &tmp, has_tap);
 }
@@ -406,21 +408,17 @@ fn boot_nested_linux_initrd_chv_wasm() {
 }
 
 fn run_nested_alpine(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_motor_os_lock();
-    let has_tap = use_network_tap(
-        "moto-tap",
-        "run .deps/motor-os/vm_images/release/create-tap.sh",
-    );
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("nested-alpine-{}", mode.as_str()));
     boot_nested_full_alpine(mode, &tmp, has_tap);
 }
 
 fn run_nested_alpine_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_motor_os_lock();
-    let has_tap = use_network_tap(
-        "moto-tap",
-        "run .deps/motor-os/vm_images/release/create-tap.sh",
-    );
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("nested-alpine-chv-{}", mode.as_str()));
     boot_nested_full_alpine_with_l0(L0Engine::Chv, mode, &tmp, has_tap);
 }
@@ -446,8 +444,9 @@ fn boot_nested_alpine_chv_wasm() {
 }
 
 fn run_passthrough_net_alpine(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!("skipping boot_passthrough_net_alpine because VMM_TEST_NO_NET is set");
         return;
     }
@@ -456,8 +455,9 @@ fn run_passthrough_net_alpine(mode: VmmMode) {
 }
 
 fn run_passthrough_net_alpine_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!("skipping boot_passthrough_net_alpine_chv because VMM_TEST_NO_NET is set");
         return;
     }
@@ -486,8 +486,9 @@ fn boot_passthrough_net_alpine_chv_wasm() {
 }
 
 fn run_passthrough_blk_alpine(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!("skipping boot_passthrough_blk_alpine because VMM_TEST_NO_NET is set");
         return;
     }
@@ -496,8 +497,9 @@ fn run_passthrough_blk_alpine(mode: VmmMode) {
 }
 
 fn run_passthrough_blk_alpine_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!("skipping boot_passthrough_blk_alpine_chv because VMM_TEST_NO_NET is set");
         return;
     }
@@ -550,15 +552,17 @@ fn boot_airlock_and_kvm_concurrent_chv() {
 }
 
 fn run_airlock_linux_motor_os(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    let has_tap = use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh");
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("airlock-linux-motor-os-{}", mode.as_str()));
     boot_airlock_linux_motor_os(mode, &tmp, has_tap);
 }
 
 fn run_airlock_linux_motor_os_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    let has_tap = use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh");
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("airlock-linux-motor-os-chv-{}", mode.as_str()));
     boot_airlock_linux_motor_os_with_l0(L0Engine::Chv, mode, &tmp, has_tap);
 }
@@ -614,15 +618,17 @@ fn boot_airlock_linux_initrd_chv_wasm() {
 }
 
 fn run_airlock_linux_alpine(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    let has_tap = use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh");
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("airlock-linux-alpine-{}", mode.as_str()));
     boot_airlock_linux_alpine(mode, &tmp, has_tap);
 }
 
 fn run_airlock_linux_alpine_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    let has_tap = use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh");
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("airlock-linux-alpine-chv-{}", mode.as_str()));
     boot_airlock_linux_alpine_with_l0(L0Engine::Chv, mode, &tmp, has_tap);
 }
@@ -648,8 +654,9 @@ fn boot_airlock_linux_alpine_chv_wasm() {
 }
 
 fn run_airlock_linux_passthrough_net(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!(
             "skipping boot_airlock_linux_passthrough_net because VMM_TEST_NO_NET is set"
         );
@@ -660,8 +667,9 @@ fn run_airlock_linux_passthrough_net(mode: VmmMode) {
 }
 
 fn run_airlock_linux_passthrough_net_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!(
             "skipping boot_airlock_linux_passthrough_net_chv because VMM_TEST_NO_NET is set"
         );
@@ -692,8 +700,9 @@ fn boot_airlock_linux_passthrough_net_chv_wasm() {
 }
 
 fn run_airlock_linux_passthrough_all_alpine(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!(
             "skipping boot_airlock_linux_passthrough_all_alpine because VMM_TEST_NO_NET is set"
         );
@@ -704,8 +713,9 @@ fn run_airlock_linux_passthrough_all_alpine(mode: VmmMode) {
 }
 
 fn run_airlock_linux_passthrough_all_alpine_chv(mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!(
             "skipping boot_airlock_linux_passthrough_all_alpine_chv because VMM_TEST_NO_NET is set"
         );
@@ -736,24 +746,15 @@ fn boot_airlock_linux_passthrough_all_alpine_chv_wasm() {
 }
 
 fn run_airlock_linux_passthrough_all_motor_os_impl(l0: Option<L0Engine>, mode: VmmMode) {
+    let _tap_lock = acquire_net_tap_lock();
     let _motor_lock = acquire_motor_os_lock();
-    if std::env::var_os("VMM_TEST_NO_NET").is_some() {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!(
             "skipping boot_airlock_linux_passthrough_all_motor_os because VMM_TEST_NO_NET is set"
         );
         return;
     }
-    let (_linux_lock, tap_name) = if std::path::Path::new("/sys/class/net/moto-tap").exists() {
-        (None, "moto-tap")
-    } else if std::path::Path::new("/sys/class/net/puff-tap").exists() {
-        (Some(acquire_linux_lock()), "puff-tap")
-    } else {
-        let _ = use_network_tap(
-            "moto-tap",
-            "run .deps/motor-os/vm_images/release/create-tap.sh",
-        );
-        unreachable!();
-    };
+    let tap_name = "vmm-io-tap";
     let tag = match l0 {
         Some(L0Engine::Chv) => format!("airlock-pt-all-motor-os-chv-{}", mode.as_str()),
         _ => format!("airlock-pt-all-motor-os-{}", mode.as_str()),
@@ -820,10 +821,11 @@ fn boot_airlock_linux_two_concurrent_initrd_chv() {
 }
 
 fn run_airlock_linux_two_concurrent_alpine(l0: L0Engine) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = std::env::var_os("VMM_TEST_NO_NET")
         .is_none()
         .then(acquire_linux_lock);
-    let has_tap = use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh");
+    let has_tap = use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh");
     let tmp = TempTestDir::new(&format!("airlock-two-alpine-{}", l0.as_str()));
     boot_airlock_linux_two_concurrent_alpine_with_l0(l0, &tmp, has_tap);
 }
@@ -839,8 +841,9 @@ fn boot_airlock_linux_two_concurrent_alpine_chv() {
 }
 
 fn run_airlock_linux_concurrent_passthrough_and_initrd(l0: L0Engine) {
+    let _tap_lock = acquire_net_tap_lock();
     let _lock = acquire_linux_lock();
-    if !use_network_tap("puff-tap", "run ./vm_scripts/create-tap.sh") {
+    if !use_network_tap("vmm-io-tap", "run ./vm_scripts/create-tap.sh") {
         eprintln!(
             "skipping boot_airlock_linux_concurrent_passthrough_and_initrd because VMM_TEST_NO_NET is set"
         );

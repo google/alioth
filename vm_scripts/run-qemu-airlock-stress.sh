@@ -7,8 +7,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/.deps/linux-7.4}"
 LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/.deps/guest-images}"
 QEMU_BIN="${QEMU_BIN:-$(command -v qemu-system-x86_64 2>/dev/null || echo /usr/bin/qemu-system-x86_64)}"
-HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
-RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/qemu-airlock-stress"
+VMM_PROFILE="${VMM_PROFILE:-release}"
+HOST_TARGET_DIR="${HOST_TARGET_DIR:-$REPO_ROOT/target/x86_64-unknown-linux-musl/$VMM_PROFILE}"
+RUNTIME_DIR="${RUNTIME_DIR:-$REPO_ROOT/target/vm-runtime/qemu-airlock-stress}"
 
 NET_VMS=6
 CHURN_VMS=2
@@ -223,11 +224,15 @@ fi
 REPORT_JSON="${REPORT_JSON:-$RUNTIME_DIR/report.json}"
 mkdir -p "$RUNTIME_DIR"
 
-echo "[1/4] Checking host VMM binaries (x86_64-unknown-linux-musl release)..."
+echo "[1/4] Checking host VMM binaries (x86_64-unknown-linux-musl $VMM_PROFILE)..."
 if [ ! -x "$HOST_TARGET_DIR/vmm-io-host-cwasm" ] \
     || [ ! -f "$HOST_TARGET_DIR/vmm-io.cwasm" ] \
     || [ ! -f "$HOST_TARGET_DIR/vmm-core-motor.cwasm" ]; then
-    cargo build --release --target=x86_64-unknown-linux-musl \
+    CARGO_PROFILE_ARGS=()
+    if [ "$VMM_PROFILE" = "release" ]; then
+        CARGO_PROFILE_ARGS=(--release)
+    fi
+    cargo build "${CARGO_PROFILE_ARGS[@]}" --target=x86_64-unknown-linux-musl \
         --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-core-host -p vmm-io-host
 fi
 

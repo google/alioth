@@ -15,7 +15,7 @@
 use std::env;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use wasmtime::{Config, Engine};
@@ -91,12 +91,33 @@ fn rewrite_wasm_memory_copy(wasm_bytes: &mut [u8]) {
     }
 }
 
+const HOST_TAP_NAME: &str = "vmm-io-tap";
+
+fn check_host_tap() {
+    println!("cargo:rerun-if-env-changed=VMM_TEST_NO_NET");
+    if env::var_os("VMM_TEST_NO_NET").is_some() {
+        return;
+    }
+    let sysfs = Path::new("/sys/class/net").join(HOST_TAP_NAME);
+    if !sysfs.exists() {
+        println!(
+            "cargo::error=host TAP device '{HOST_TAP_NAME}' is missing ({} not found). \
+             Create it from the repository root with `./vm_scripts/create-tap.sh` (requires sudo), \
+             or set VMM_TEST_NO_NET=1 to skip host TAP networking.",
+            sysfs.display()
+        );
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let target = env::var("TARGET").unwrap();
     println!("cargo:rustc-env=VMM_HOST_TARGET={target}");
     if env::var_os("VMM_IO_HOST_INNER_BUILD").is_some() {
         return;
     }
+
+    check_host_tap();
 
     println!("cargo:rerun-if-changed=../vmm-io/src");
     println!("cargo:rerun-if-changed=../vmm-io/Cargo.toml");

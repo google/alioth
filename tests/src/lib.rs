@@ -104,6 +104,14 @@ pub fn vmm_prebuilt() -> bool {
     )
 }
 
+pub fn vmm_profile() -> &'static str {
+    match std::env::var("VMM_PROFILE").ok().as_deref().map(str::trim) {
+        None | Some("") | Some("release") => "release",
+        Some("debug") => "debug",
+        Some(other) => panic!("invalid VMM_PROFILE='{other}' (expected release|debug)"),
+    }
+}
+
 fn require_prebuilt_file(path: &Path, label: &str) {
     assert!(
         path.is_file(),
@@ -457,6 +465,12 @@ pub fn build_linux_airlock() -> LinuxAirlockArtifacts {
         let build_script = root.join("vmm-core-kmod/build.sh");
         let mut cmd = Command::new(&build_script);
         clear_host_rustup_env(&mut cmd);
+        if std::env::var_os("AIRLOCK_RUST_DEBUG_CHECKS").is_none() {
+            cmd.env(
+                "AIRLOCK_RUST_DEBUG_CHECKS",
+                if vmm_profile() == "debug" { "1" } else { "0" },
+            );
+        }
         let status = cmd
             .status()
             .unwrap_or_else(|e| panic!("failed to execute '{}': {e}", build_script.display()));
@@ -620,6 +634,7 @@ pub fn ensure_motor_io_host_artifacts() -> &'static Path {
         clear_host_rustup_env(&mut build_cmd);
         let status = build_cmd
             .env("MOTO_VMM_OUT", &motor_out)
+            .env("VMM_PROFILE", vmm_profile())
             .status()
             .expect("failed to execute tests/motor-io-host/build.sh");
         assert!(status.success(), "tests/motor-io-host/build.sh failed");
@@ -1182,24 +1197,28 @@ pub fn ensure_vmm_artifacts() -> &'static Path {
     static ARTIFACT_DIR: OnceLock<PathBuf> = OnceLock::new();
     ARTIFACT_DIR.get_or_init(|| {
         let root = repo_root();
-        let target_dir = root.join("target/x86_64-unknown-linux-musl/release");
+        let profile = vmm_profile();
+        let target_dir = root.join("target/x86_64-unknown-linux-musl").join(profile);
         if !vmm_prebuilt() {
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(&cargo)
-                .arg("build")
+            let mut cmd = Command::new(&cargo);
+            cmd.arg("build")
                 .arg("--manifest-path")
                 .arg(root.join("Cargo.toml"))
                 .arg("-p")
                 .arg("vmm-core-host")
                 .arg("-p")
                 .arg("vmm-io-host")
-                .arg("--release")
-                .arg("--target=x86_64-unknown-linux-musl")
+                .arg("--target=x86_64-unknown-linux-musl");
+            if profile == "release" {
+                cmd.arg("--release");
+            }
+            let status = cmd
                 .status()
                 .expect("failed to invoke cargo build for wasm-vmm host/guest artifacts");
             assert!(
                 status.success(),
-                "cargo build for x86_64-unknown-linux-musl release artifacts failed"
+                "cargo build for x86_64-unknown-linux-musl {profile} artifacts failed"
             );
         }
 
@@ -1287,6 +1306,13 @@ impl Drop for HostLock {
             let _ = libc::flock(self.lock_file.as_raw_fd(), libc::LOCK_UN);
         }
     }
+}
+
+pub fn acquire_tap_lock() -> HostLock {
+    static TAP_MUTEX: Mutex<()> = Mutex::new(());
+    let uid = unsafe { libc::getuid() };
+    let path = PathBuf::from(format!("/tmp/vmm-io-tap.{uid}.lock"));
+    HostLock::acquire(&TAP_MUTEX, &path)
 }
 
 pub fn acquire_linux_lock() -> HostLock {
@@ -2461,7 +2487,7 @@ fn build_l2_ssh_command(key_path: &Path, remote_cmd: &str) -> Command {
 /// Boots L1 full Motor OS (`tests/kloader` + stock `initrd` + staged `l1-motor-os.raw`),
 /// launches `motor-io-host-{cwasm,wasm}` inside L1 to boot SMP full Motor OS in L2 with
 /// `virtio-blk`, `rush` shell, `virtio-net` (`IpDevice` `192.168.5.1/24`), and `russhd`,
-/// verifies ICMP + SSH (when `moto-tap` is active) or console `rush` commands, and verifies
+/// verifies ICMP + SSH (when `vmm-io-tap` is active) or console `rush` commands, and verifies
 /// clean L2 -> L1 -> L0 teardown.
 pub fn boot_nested_full_motor_os(mode: VmmMode, tmp: &TempTestDir, has_host_tap: bool) {
     boot_nested_full_motor_os_with_l0(L0Engine::Wasm(mode), mode, tmp, has_host_tap);
@@ -2505,7 +2531,7 @@ pub fn boot_nested_full_motor_os_with_l0(
         cmd_line: "system-tty",
         iommu: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: has_host_tap.then_some("moto-tap"),
+        tap_if_name: has_host_tap.then_some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -2877,7 +2903,7 @@ pub fn boot_nested_full_alpine_with_l0(
         cmd_line: "system-tty",
         iommu: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: has_host_tap.then_some("moto-tap"),
+        tap_if_name: has_host_tap.then_some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -3181,7 +3207,7 @@ pub fn build_direct_alpine_ssh_command(key_path: &Path, remote_cmd: &str) -> Com
 }
 
 /// Topology A: Boots L1 full Motor OS with `pci_passthrough=00:03.0` while L0 attaches
-/// `puff-tap` (`192.168.8.1/24`) at `00:03.0` behind `virtio-iommu`.
+/// `vmm-io-tap` (`192.168.8.1/24`) at `00:03.0` behind `virtio-iommu`.
 /// Verifies that L1 `sys-io` sees **zero** network devices, launches L2 Alpine Linux with
 /// `pci = ["00:03.0"]`, connects **directly** from L0 to L2 (`root@192.168.8.2:22`,
 /// `ProxyCommand=none`) over the passed-through `virtio-net` device, verifies ICMP + SSH +
@@ -3223,7 +3249,7 @@ pub fn boot_passthrough_net_alpine_with_l0(l0: L0Engine, mode: VmmMode, tmp: &Te
         cmd_line: "system-tty pci_passthrough=00:03.0",
         iommu: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: Some("puff-tap"),
+        tap_if_name: Some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -3305,7 +3331,7 @@ pub fn boot_passthrough_net_alpine_with_l0(l0: L0Engine, mode: VmmMode, tmp: &Te
         sess.fail(
             "passthrough_net_alpine",
             mode.as_str(),
-            format!("direct L0 -> L2 SSH (root@192.168.8.2:22 over puff-tap, ProxyCommand=none) failed: {last_err}"),
+            format!("direct L0 -> L2 SSH (root@192.168.8.2:22 over vmm-io-tap, ProxyCommand=none) failed: {last_err}"),
         );
     };
     if !ssh_out.contains("bytes from 192.168.8.1")
@@ -3447,7 +3473,7 @@ pub fn ensure_passthrough_blk_alpine_artifacts() -> &'static PassthroughBlkAlpin
 
 /// Topology B: Boots diskless (`initrd-only`) L1 Motor OS with
 /// `pci_passthrough=00:02.0,00:03.0` while L0 attaches `alpine.raw` (`virtio-blk` `00:02.0`)
-/// and `puff-tap` (`virtio-net` `00:03.0`) behind `virtio-iommu`.
+/// and `vmm-io-tap` (`virtio-net` `00:03.0`) behind `virtio-iommu`.
 /// L1's lean PID 2 (`test-init` + `InitrdBundle`) drives Ring-0 `vmm-core-motor.cwasm`
 /// directly with zero Ring-3 Wasmtime or `vmm-io`, passing both PCI endpoints straight
 /// through to L2 Alpine Linux. Verifies bidirectional serial console, direct L0 -> L2 SSH,
@@ -3480,7 +3506,7 @@ pub fn boot_passthrough_blk_alpine_with_l0(l0: L0Engine, l1_label: &str, tmp: &T
         cmd_line: "vmm-passthrough pci_passthrough=00:02.0,00:03.0",
         iommu: true,
         disk_raw: Some(&scratch_alpine),
-        tap_if_name: Some("puff-tap"),
+        tap_if_name: Some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -5330,7 +5356,7 @@ pub fn boot_airlock_linux_motor_os_with_l0(
         iommu: true,
         chv_rng: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: has_host_tap.then_some("puff-tap"),
+        tap_if_name: has_host_tap.then_some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -6096,7 +6122,7 @@ pub fn boot_airlock_linux_alpine_with_l0(
         iommu: true,
         chv_rng: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: has_host_tap.then_some("puff-tap"),
+        tap_if_name: has_host_tap.then_some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -6408,7 +6434,7 @@ pub fn ensure_airlock_passthrough_net_artifacts() -> &'static AirlockPassthrough
 }
 
 /// Sub-step `(l.5)` Scenario 5: Boots disk-backed L1 Alpine Linux (`1536M` RAM + `virtio-iommu`),
-/// dynamically unbinds `0000:00:03.0` (`virtio-net` on `puff-tap`) from L1's `virtio-pci` driver
+/// dynamically unbinds `0000:00:03.0` (`virtio-net` on `vmm-io-tap`) from L1's `virtio-pci` driver
 /// while L1 keeps `0000:00:02.0` (`virtio-blk`), loads `airlock.ko` (`!kvm`), launches L2 Alpine
 /// Linux with `pci = ["00:03.0"]` behind L1's `iommu_paging_domain_alloc` (`virtio-iommu`),
 /// connects **directly** from L0 to L2 (`root@192.168.8.2:22`, `ProxyCommand=none`), and verifies
@@ -6447,7 +6473,7 @@ pub fn boot_airlock_linux_passthrough_net_with_l0(l0: L0Engine, mode: VmmMode, t
         iommu: true,
         chv_rng: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: Some("puff-tap"),
+        tap_if_name: Some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -6530,7 +6556,7 @@ pub fn boot_airlock_linux_passthrough_net_with_l0(l0: L0Engine, mode: VmmMode, t
             "airlock_linux_passthrough_net",
             mode.as_str(),
             format!(
-                "direct L0 -> L2 SSH (root@192.168.8.2:22 over puff-tap, ProxyCommand=none) failed: {last_err}"
+                "direct L0 -> L2 SSH (root@192.168.8.2:22 over vmm-io-tap, ProxyCommand=none) failed: {last_err}"
             ),
         );
     };
@@ -6890,7 +6916,7 @@ pub fn boot_airlock_linux_passthrough_all_alpine_with_l0(
         iommu: true,
         chv_rng: false,
         disk_raw: Some(&scratch_alpine),
-        tap_if_name: Some("puff-tap"),
+        tap_if_name: Some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -7039,7 +7065,6 @@ pub struct AirlockPassthroughAllMotorOsArtifacts {
     pub l1_initrd_cwasm: PathBuf,
     pub l1_initrd_wasm: PathBuf,
     pub motor_template_raw: PathBuf,
-    pub motor_puff_tap_template_raw: PathBuf,
     pub ssh_key: PathBuf,
 }
 
@@ -7049,7 +7074,6 @@ fn build_airlock_passthrough_all_motor_os_artifacts() -> AirlockPassthroughAllMo
     let moto_dir = motor_os_release_dir();
     let ssh_key = moto_dir.join("test.key");
     let motor_template_raw = airlock.dir.join("motor-os-pt-all-template.raw");
-    let motor_puff_tap_template_raw = airlock.dir.join("motor-os-pt-all-puff-tap-template.raw");
     let l1_initrd_cwasm = airlock
         .dir
         .join("initramfs-airlock-pt-all-motor-os-cwasm.cpio");
@@ -7060,10 +7084,6 @@ fn build_airlock_passthrough_all_motor_os_artifacts() -> AirlockPassthroughAllMo
     if vmm_prebuilt() {
         require_prebuilt_file(&ssh_key, "Motor OS test.key");
         require_prebuilt_file(&motor_template_raw, "motor-os-pt-all-template.raw");
-        require_prebuilt_file(
-            &motor_puff_tap_template_raw,
-            "motor-os-pt-all-puff-tap-template.raw",
-        );
         require_prebuilt_file(
             &l1_initrd_cwasm,
             "initramfs-airlock-pt-all-motor-os-cwasm.cpio",
@@ -7077,7 +7097,6 @@ fn build_airlock_passthrough_all_motor_os_artifacts() -> AirlockPassthroughAllMo
             l1_initrd_cwasm,
             l1_initrd_wasm,
             motor_template_raw,
-            motor_puff_tap_template_raw,
             ssh_key,
         };
     }
@@ -7118,37 +7137,6 @@ fn build_airlock_passthrough_all_motor_os_artifacts() -> AirlockPassthroughAllMo
             "256M",
         ],
     );
-
-    let motor_puff_tap_template_raw = airlock.dir.join("motor-os-pt-all-puff-tap-template.raw");
-    let _ = fs::remove_file(&motor_puff_tap_template_raw);
-    copy_sparse_raw(&motor_template_raw, &motor_puff_tap_template_raw);
-    let puff_net_toml = airlock.dir.join("motor-os-pt-all-puff-sys-net.toml");
-    fs::write(
-        &puff_net_toml,
-        "auto_icmp_echo_reply = true\n\
-         loopback = true\n\
-         max_icmp_error_rate = 200\n\
-         max_rst_rate = 200\n\
-         max_syn_cookie_rate = 1000\n\n\
-         [devices.net0]\n\
-         mac = \"a4:a1:c2:00:00:01\"\n\
-         cidrs = [\"192.168.8.2/24\"]\n\
-         dns_servers = [\"8.8.8.8\"]\n\n\
-         [[devices.net0.routes]]\n\
-         ip_network = \"0.0.0.0/0\"\n\
-         gateway = \"192.168.8.1\"\n",
-    )
-    .expect("failed to write motor-os-pt-all-puff-sys-net.toml");
-    run_imager(
-        &imager,
-        &[
-            "put",
-            motor_puff_tap_template_raw.to_str().unwrap(),
-            puff_net_toml.to_str().unwrap(),
-            "/system/cfg/sys-net.toml",
-        ],
-    );
-    let _ = fs::remove_file(&puff_net_toml);
 
     let base_initramfs =
         fs::read(&base_initramfs_path).expect("failed to read initramfs.cpio.gz");
@@ -7218,7 +7206,6 @@ blk = []\n";
         l1_initrd_cwasm,
         l1_initrd_wasm,
         motor_template_raw,
-        motor_puff_tap_template_raw,
         ssh_key,
     }
 }
@@ -7259,15 +7246,7 @@ pub fn boot_airlock_linux_passthrough_all_motor_os_with_l0(
     }
     let art = ensure_airlock_passthrough_all_motor_os_artifacts();
 
-    let (src_template, gw_ip, guest_ip) = if tap_if_name == "puff-tap" {
-        (
-            &art.motor_puff_tap_template_raw,
-            "192.168.8.1",
-            "192.168.8.2",
-        )
-    } else {
-        (&art.motor_template_raw, "192.168.4.1", "192.168.4.2")
-    };
+    let (src_template, gw_ip, guest_ip) = (&art.motor_template_raw, "192.168.4.1", "192.168.4.2");
 
     let scratch_motor = tmp.path().join("motor-os.raw");
     copy_sparse_raw(src_template, &scratch_motor);
@@ -7479,6 +7458,12 @@ pub(crate) fn ensure_airlock_base_artifacts() -> &'static AirlockBaseArtifacts {
         let build_script = root.join("vmm-core-kmod/build.sh");
         let mut cmd = Command::new(&build_script);
         clear_host_rustup_env(&mut cmd);
+        if std::env::var_os("AIRLOCK_RUST_DEBUG_CHECKS").is_none() {
+            cmd.env(
+                "AIRLOCK_RUST_DEBUG_CHECKS",
+                if vmm_profile() == "debug" { "1" } else { "0" },
+            );
+        }
         let status = cmd
             .status()
             .unwrap_or_else(|e| panic!("failed to execute '{}': {e}", build_script.display()));
@@ -8343,7 +8328,7 @@ pub fn boot_airlock_linux_two_concurrent_alpine_with_l0(
         iommu: true,
         chv_rng: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: has_host_tap.then_some("puff-tap"),
+        tap_if_name: has_host_tap.then_some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 
@@ -8884,7 +8869,7 @@ pub fn boot_airlock_linux_concurrent_passthrough_and_initrd_with_l0(
         iommu: true,
         chv_rng: true,
         disk_raw: Some(&l1_disk),
-        tap_if_name: Some("puff-tap"),
+        tap_if_name: Some("vmm-io-tap"),
     });
     let state = Arc::clone(&sess.state);
 

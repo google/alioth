@@ -30,7 +30,7 @@ L1_SMP="${MOTO_L1_SMP:-4}"
 L1_MEM="${MOTO_L1_MEM:-1536M}"
 L2_SMP="${LINUX_L2_SMP:-2}"
 L2_MEM="${LINUX_L2_MEM:-256M}"
-TAP_IF="${PUFF_TAP_IF:-puff-tap}"
+TAP_IF="${PUFF_TAP_IF:-vmm-io-tap}"
 
 usage() {
     cat >&2 <<EOF
@@ -42,7 +42,7 @@ Usage: $0 [--vmm wasm|chv] [--cwasm | --wasm] [--l1-cpus N] [--l1-memory SIZE] [
   --l1-memory SIZE   L1 Motor OS RAM with M or G suffix (default: 1536M)
   --l2-cpus N        L2 nested Alpine Linux vCPU count (default: 2)
   --l2-memory SIZE   L2 nested Alpine Linux RAM with M or G suffix (default: 256M)
-  --tap IFACE        Host TAP interface passed through to L2 at 00:03.0 (default: puff-tap)
+  --tap IFACE        Host TAP interface passed through to L2 at 00:03.0 (default: vmm-io-tap)
 EOF
 }
 

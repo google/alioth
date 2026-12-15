@@ -3,7 +3,7 @@
 # (`run-airlock-linux-motor-os.sh`):
 #   - In `--passthrough-all` / `--passthrough-net` modes, L0's host TAP is passed
 #     straight through to L2, so this connects directly to `motor@<host>:2222`
-#     (`192.168.4.2` on `moto-tap`, or `192.168.8.2` when falling back to `puff-tap`).
+#     (`192.168.4.2` on `vmm-io-tap`).
 #   - In default bridged mode, L1 owns `192.168.8.2` and this jumps via L1's OpenSSH
 #     server to `motor@192.168.5.2:2222`.
 set -e
@@ -33,10 +33,8 @@ if [ "$SSH_MODE" = "direct" ]; then
         TARGET_HOST="$MOTO_SSH_HOST"
     elif [ -f "$RUNTIME_DIR/ssh-host" ]; then
         TARGET_HOST=$(cat "$RUNTIME_DIR/ssh-host")
-    elif [ -d /sys/class/net/moto-tap ]; then
-        TARGET_HOST="192.168.4.2"
     else
-        TARGET_HOST="192.168.8.2"
+        TARGET_HOST="192.168.4.2"
     fi
     exec ssh \
         -F /dev/null \

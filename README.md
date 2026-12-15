@@ -54,7 +54,7 @@ data/control paths, passthrough/IOMMU mechanics, hosts, and build artifacts.
    ```
 3. **Host TAP Interfaces** (for networked VM scripts and tests):
    ```sh
-   ./vm_scripts/create-tap.sh   # sets up puff-tap (192.168.8.1/24)
+   ./vm_scripts/create-tap.sh   # sets up vmm-io-tap (192.168.8.1/24, 192.168.4.1/24)
    ```
 
 ## Building & Testing
@@ -62,9 +62,6 @@ data/control paths, passthrough/IOMMU mechanics, hosts, and build artifacts.
 ```sh
 # 1. Build Linux hosts (vmm-{core,io}-host-{cwasm,wasm}) + Wasm/cwasm artifacts
 cargo build --release --target=x86_64-unknown-linux-musl
-
-# (Optional) Stage release Linux hosts, Wasm/cwasm modules, and a standalone run-vm.sh
-./publish.sh /path/to/stage-dir
 
 # 2. Build Linux Ring-0 airlock.ko + L1 guest kernel (in target/airlock/)
 ./vmm-core-kmod/build.sh
@@ -77,7 +74,52 @@ cargo build --release --target=x86_64-unknown-linux-musl
 
 # 4. Run unit and end-to-end integration tests
 cargo test --release
+
+# 5. Run the complete verification suite (release by default; pass --debug for debug)
+./full-test.sh
+./full-test.sh --debug
 ```
+
+### Full Verification Suite (`full-test.sh`)
+
+`./full-test.sh` runs the full repository test suite and exits non-zero on the first
+failure:
+
+1. **Optional overlay tests:** If `internal/full-test.sh` is present, runs it first
+   (forwarding `--debug` when set). If `internal/` is not checked out, logs a warning
+   and skips it.
+2. **Workspace build & `airlock.ko` static check:** Builds static musl VMM hosts,
+   helper binaries, `xtask`, the L1 Linux 7.4 kernel, and `airlock.ko`, then runs
+   `sparse` (`C=2 CF=-D__CHECK_ENDIAN__`) on `vmm-core-kmod/`.
+3. **Unit & VM integration tests:** Runs `vmm-core`, `vmm-io`, `vmm-core-host`,
+   `vmm-io-host`, `vmm-tests --lib`, `kmod_unit`, `boot_vms` (single-threaded), and
+   `bench_airlock_vs_motor`.
+4. **Miri:** Runs `vmm-core` and `kmod_unit` under `nightly-2025-12-28` Miri with
+   `-Zmiri-strict-provenance`.
+5. **Fuzzers:** Runs all three `fuzz/` `cargo-fuzz` targets (`fuzz_verify_no_fp`,
+   `fuzz_bridge_shm`, `fuzz_insn_decode`) for `FUZZ_TIME_SECS` each (default `30`s).
+6. **Sanitizers, fault injection & stress:** Runs `vm_scripts/run-qemu-airlock-stress.sh`
+   across `kasan` (full stress with mid-boot kill, OOM protection, and reload cycles),
+   `kcsan`, `kmemleak`, `kmsan`, `kcfi`, and `syzkaller` (KCOV + KASAN + `fail-nth`
+   fault-injection sweep, `AIRLOCK_FI_FAILSLAB=0` by default). Warns if `syz-manager`
+   is not installed for continuous syzkaller fuzzing.
+7. **Multi-VM nested:** Runs `vm_scripts/run-many-nested-vms.sh` across `mixed`,
+   `--airlock`, and `--kvm` modes.
+
+Motor OS tests unrelated to `wasm-vmm` (`tests/moto-sys` and the debug-only core kernel
+self-tests in `tests/kernel/src/init.rs`) are intentionally excluded.
+
+- **Release vs. debug:** `./full-test.sh` defaults to release mode. Passing `--debug`
+  compiles and runs workspace binaries, tests, Linux musl hosts, and `motor-io-host` in
+  debug mode, and builds `airlock.ko` with `AIRLOCK_RUST_DEBUG_CHECKS=1`. Special cases
+  keep their required modes: Miri (`nightly-2025-12-28`), `cargo-fuzz` (libFuzzer +
+  ASan), embedded `.wasm` modules, `airlock.ko` optimization (to keep kernel stacks
+  bounded), and `tests/{kernel,kloader}` (to avoid unrelated kernel self-tests and stay
+  under the `kloader` ELF size limit).
+- **Additional tools for `full-test.sh`:** `vmm-io-tap` (from
+  `./vm_scripts/create-tap.sh`), `nightly-2025-12-28` with `miri` and `rust-src`,
+  `cargo-fuzz`, `qemu-system-x86_64`, `cloud-hypervisor-static`, `clang` + LLVM tools,
+  and `sparse`.
 
 ## Example Command Lines
 
@@ -98,7 +140,7 @@ sudo insmod ./target/airlock/airlock.ko
 ### Direct L1 Guests (`vm_scripts/`)
 
 ```sh
-# Boot Alpine Linux (virtio-blk + virtio-net on puff-tap) and SSH in
+# Boot Alpine Linux (virtio-blk + virtio-net on vmm-io-tap) and SSH in
 ./vm_scripts/run-linux.sh --cwasm          # or --wasm
 ./vm_scripts/ssh-into-alpine.sh
 

@@ -22,8 +22,8 @@ concurrently on the same host.
 | `vm_scripts/`         |            | integration suite (`boot_vms`), and benchmark scripts.   |
 | `deps.toml`, `xtask/` | Public git | Declarative upstream dependency manifest and std-only    |
 | `scripts/bootstrap.sh`|            | Rust orchestrator (`cargo xtask deps {sync,export}`).    |
-| `patches/`            | Public git | Minimal `git format-patch` series for `wasmtime/` (2     |
-|                       |            | commits) and `linux-7.4/` (1 commit); `motor-os/` (0).   |
+| `patches/`            | Public git | Minimal `git format-patch` series for `wasmtime/` (3     |
+|                       |            | commits) and `linux-7.4/` (2 commits); `motor-os/` (0).  |
 | `docs/`               | Public git | Repo layout & design docs (see also `README.md` and      |
 |                       |            | `architecture.md`).                                      |
 | `.deps/`              | Gitignored | Materialized patched upstream trees (`wasmtime`,         |
@@ -95,6 +95,12 @@ All commands run from the repository root (`airlock-repo/`):
   cargo test -p vmm-core
   cargo test -p vmm-tests --lib
   cargo +nightly-2025-12-28 miri test -p vmm-core
+  ```
+- **Full verification suite (optional `internal/full-test.sh`, unit/integration, Miri, fuzzers,
+  sanitizers, fault injection, stress, and multi-VM nested):**
+  ```sh
+  ./full-test.sh            # release mode (default)
+  ./full-test.sh --debug    # debug mode (excluding Miri/fuzzers/kernel-size special cases)
   ```
 - **End-to-end VM integration suite (`72` tests, set `VMM_TEST_NO_NET=1` when TAP/IPv4 is
   unavailable):**

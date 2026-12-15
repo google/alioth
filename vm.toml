@@ -10,4 +10,4 @@ log_level = "info"
 [net.dev0]
 mac = "a4:a1:c2:00:00:01"
 mtu = 1500
-if_name = "puff-tap"
+if_name = "vmm-io-tap"

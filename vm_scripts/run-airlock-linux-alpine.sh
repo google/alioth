@@ -32,14 +32,14 @@ Usage: $0 [--vmm wasm|chv] [--cwasm | --wasm] [--initrd | --passthrough-net | --
   --cwasm              Run precompiled Wasm (.cwasm) in L0 and L1 Ring 3 (default)
   --wasm               Run Cranelift JIT (.wasm) in L0 and L1 Ring 3
   --initrd             Boot BusyBox initramfs.cpio.gz in L2 instead of full Alpine disk
-  --passthrough-net    Pass L0's 00:03.0 virtio-net (puff-tap) directly through to L2 behind virtio-iommu
+  --passthrough-net    Pass L0's 00:03.0 virtio-net (vmm-io-tap) directly through to L2 behind virtio-iommu
   --passthrough-all    Boot diskless initramfs-only L1 Linux and pass ALL PCI devices (00:02.0 + 00:03.0) to L2 Alpine
   --with-kvm-loaded    Also load kvm.ko + kvm-amd.ko in L1 alongside airlock.ko to demonstrate coexistence
   --l1-cpus N          L1 Linux vCPU count (default: 4)
   --l1-memory SIZE     L1 Linux RAM with M or G suffix (default: 1536M for Alpine, 1024M for --initrd / --passthrough-all)
   --l2-cpus N          L2 nested Linux vCPU count (default: 2)
   --l2-memory SIZE     L2 nested Linux RAM with M or G suffix (default: 256M)
-  --no-network         Omit L0 puff-tap device (emulated L1<->L2 tap0 192.168.5.0/24 still works!)
+  --no-network         Omit L0 vmm-io-tap device (emulated L1<->L2 tap0 192.168.5.0/24 still works!)
 EOF
 }
 
@@ -136,8 +136,8 @@ if [ "$NO_NETWORK" = 1 ]; then
             exit 2
             ;;
     esac
-elif [ ! -d /sys/class/net/puff-tap ]; then
-    echo "run-airlock-linux-alpine: tap device 'puff-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
+elif [ ! -d /sys/class/net/vmm-io-tap ]; then
+    echo "run-airlock-linux-alpine: tap device 'vmm-io-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
     exit 1
 fi
 
@@ -261,7 +261,7 @@ EOF
             --initramfs "$L1_INITRD" \
             --cmdline "$L1_CMDLINE" \
             --disk "path=$L2_RAW,image_type=raw,iommu=virtio,pci_device_id=2" \
-            --net "tap=puff-tap,mac=a4:a1:c2:00:00:01,iommu=virtio,pci_device_id=3"
+            --net "tap=vmm-io-tap,mac=a4:a1:c2:00:00:01,iommu=virtio,pci_device_id=3"
     else
         L0_CONFIG="$RUNTIME_DIR/vm-l0.toml"
         cat > "$L0_CONFIG" <<EOF
@@ -278,7 +278,7 @@ blk = ["$L2_RAW"]
 [net.dev0]
 mac = "a4:a1:c2:00:00:01"
 mtu = 1500
-if_name = "puff-tap"
+if_name = "vmm-io-tap"
 EOF
         banner "[Step 4/4] Launching L0 Linux Wasm VMM (virtio-iommu) -> L1 initramfs -> L2 Alpine ($MODE)"
         if [ "$MODE" = "wasm" ]; then
@@ -299,7 +299,7 @@ fi
 
 banner "[Step 2/4] Staging scratch L1 Alpine Linux & L2 Linux artifacts ($SUB_MODE)"
 L1_RAW="$RUNTIME_DIR/l1-alpine.raw"
-L0_TAP="puff-tap"
+L0_TAP="vmm-io-tap"
 
 case "$SUB_MODE" in
     initrd)

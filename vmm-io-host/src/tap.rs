@@ -308,8 +308,8 @@ mod tests {
 
     #[test]
     fn test_parse_if_name_and_cidr() {
-        let (name, cidr) = parse_if_name_and_cidr("puff-tap").unwrap();
-        assert_eq!(name, "puff-tap");
+        let (name, cidr) = parse_if_name_and_cidr("vmm-io-tap").unwrap();
+        assert_eq!(name, "vmm-io-tap");
         assert!(cidr.is_none());
 
         let (name, cidr) = parse_if_name_and_cidr("tap0:192.168.5.1/24").unwrap();

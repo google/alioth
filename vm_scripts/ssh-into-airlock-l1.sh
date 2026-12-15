@@ -1,5 +1,5 @@
 #!/bin/sh
-# Connects directly over `puff-tap` (192.168.8.1/24) to the disk-backed L1 Alpine
+# Connects directly over `vmm-io-tap` (192.168.8.1/24) to the disk-backed L1 Alpine
 # Linux hypervisor guest (`root@192.168.8.2:22`) started by
 # `run-airlock-linux-motor-os.sh` or `run-airlock-linux-alpine.sh`.
 set -e

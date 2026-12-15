@@ -28,12 +28,12 @@ Usage: $0 [--cwasm | --wasm] [-c path/to/vm.toml] [--cpus N] [--memory SIZE] [--
   -c FILE         Use an existing custom wasm-vmm TOML config
   --cpus N        Override vCPU count (or set LINUX_SMP, default: 4)
   --memory SIZE   Override guest RAM with M or G suffix (or set LINUX_MEM_SIZE, default: 256M)
-  --no-network    Omit the virtio-net device (puff-tap)
+  --no-network    Omit the virtio-net device (vmm-io-tap)
 
 Environment variables:
   LINUX_BLOBS_DIR Directory holding bzImage and alpine.raw (default: $LINUX_BLOBS_DIR)
   LINUX_IMAGE     Root raw disk filename in LINUX_BLOBS_DIR (default: alpine.raw)
-  LINUX_VM_LOCK   Host lock file for puff-tap / alpine.raw (default: /tmp/wasm-vmm-linux.<uid>.lock)
+  LINUX_VM_LOCK   Host lock file for vmm-io-tap / alpine.raw (default: /tmp/wasm-vmm-linux.<uid>.lock)
 EOF
 }
 
@@ -110,8 +110,8 @@ else
         echo "run-linux: disk image '$DISK_PATH' not found" >&2
         exit 1
     fi
-    if [ "$NO_NETWORK" != 1 ] && [ ! -d /sys/class/net/puff-tap ]; then
-        echo "run-linux: tap device 'puff-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
+    if [ "$NO_NETWORK" != 1 ] && [ ! -d /sys/class/net/vmm-io-tap ]; then
+        echo "run-linux: tap device 'vmm-io-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
         exit 1
     fi
 
@@ -131,7 +131,7 @@ else
             printf '\n[net.dev0]\n'
             printf 'mac = "a4:a1:c2:00:00:01"\n'
             printf 'mtu = 1500\n'
-            printf 'if_name = "puff-tap"\n'
+            printf 'if_name = "vmm-io-tap"\n'
         fi
     } > "$CONFIG"
     chmod 640 "$CONFIG"

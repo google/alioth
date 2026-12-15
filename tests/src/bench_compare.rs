@@ -36,6 +36,7 @@ use crate::{
     CpioEntry, TempTestDir, append_cpio_overlay, ensure_airlock_base_artifacts,
     ensure_motor_io_host_artifacts, ensure_test_guest_artifacts, ensure_vmm_artifacts,
     find_chv_binary, linux_blobs_dir, motor_os_release_dir, repo_root, run_imager, vmm_prebuilt,
+    vmm_profile,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,19 +290,26 @@ fn ensure_linux_bench_driver() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
         let root = repo_root();
-        let out = root.join("target/x86_64-unknown-linux-musl/release/vm_bench_driver");
+        let profile = vmm_profile();
+        let out = root
+            .join("target/x86_64-unknown-linux-musl")
+            .join(profile)
+            .join("vm_bench_driver");
         if !vmm_prebuilt() {
             let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-            let status = Command::new(&cargo)
-                .arg("build")
+            let mut cmd = Command::new(&cargo);
+            cmd.arg("build")
                 .arg("--manifest-path")
                 .arg(root.join("Cargo.toml"))
                 .arg("-p")
                 .arg("vmm-tests")
                 .arg("--bin")
                 .arg("vm_bench_driver")
-                .arg("--release")
-                .arg("--target=x86_64-unknown-linux-musl")
+                .arg("--target=x86_64-unknown-linux-musl");
+            if profile == "release" {
+                cmd.arg("--release");
+            }
+            let status = cmd
                 .status()
                 .expect("failed to invoke cargo build for vm_bench_driver");
             assert!(

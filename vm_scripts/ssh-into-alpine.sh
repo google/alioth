@@ -1,5 +1,5 @@
 #!/bin/sh
-# Connects directly over `puff-tap` (192.168.8.1/24) to the Alpine Linux guest
+# Connects directly over `vmm-io-tap` (192.168.8.1/24) to the Alpine Linux guest
 # started by `run-linux.sh`, `run-airlock-linux-alpine.sh` (`--passthrough-net` /
 # `--passthrough-all`), `run-passthrough-net-linux.sh`, or `run-passthrough-blk-linux.sh`.
 set -e

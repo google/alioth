@@ -40,7 +40,7 @@ Usage: $0 [--vmm wasm|chv] [--cwasm | --wasm] [--passthrough-net | --passthrough
   --vmm wasm|chv       Select L0 hypervisor: Linux Wasm VMM (default) or cloud-hypervisor-static (with virtio-iommu)
   --cwasm              Run precompiled Wasm (.cwasm) in L0 and L1 Ring 3 (default)
   --wasm               Run Cranelift JIT (.wasm) in L0 and L1 Ring 3
-  --passthrough-net    Pass L0's 00:03.0 virtio-net (moto-tap) directly through to L2 behind virtio-iommu
+  --passthrough-net    Pass L0's 00:03.0 virtio-net (vmm-io-tap) directly through to L2 behind virtio-iommu
   --passthrough-all    Boot diskless initramfs-only L1 Linux and pass ALL PCI devices (00:02.0 + 00:03.0) to L2 Motor OS
   --with-kvm-loaded    Also load kvm.ko + kvm-amd.ko in L1 alongside airlock.ko to demonstrate coexistence
   --l1-cpus N          L1 Linux vCPU count (default: 4)
@@ -131,49 +131,16 @@ if [ "$PT_MODE" != "none" ] && [ "$NO_NETWORK" = 1 ]; then
     exit 2
 fi
 
-PT_TAP="moto-tap"
+PT_TAP="vmm-io-tap"
 PT_GUEST_IP="192.168.4.2"
-if [ "$NO_NETWORK" = 0 ]; then
+if [ "$NO_NETWORK" = 0 ] && [ ! -d /sys/class/net/vmm-io-tap ]; then
     if [ "$PT_MODE" != "none" ]; then
-        if [ -d /sys/class/net/moto-tap ]; then
-            PT_TAP="moto-tap"
-            PT_GUEST_IP="192.168.4.2"
-        elif [ -d /sys/class/net/puff-tap ]; then
-            PT_TAP="puff-tap"
-            PT_GUEST_IP="192.168.8.2"
-            echo "run-airlock-linux-motor-os: 'moto-tap' not found; falling back to 'puff-tap' ($PT_GUEST_IP)" >&2
-        else
-            echo "run-airlock-linux-motor-os: neither 'moto-tap' nor 'puff-tap' found; run '$MOTO_DIR/create-tap.sh' or '$SCRIPT_DIR/create-tap.sh'" >&2
-            exit 1
-        fi
+        echo "run-airlock-linux-motor-os: tap device 'vmm-io-tap' not found; run '$SCRIPT_DIR/create-tap.sh'" >&2
     else
-        if [ ! -d /sys/class/net/puff-tap ]; then
-            echo "run-airlock-linux-motor-os: tap device 'puff-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
-            exit 1
-        fi
+        echo "run-airlock-linux-motor-os: tap device 'vmm-io-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
     fi
+    exit 1
 fi
-
-stage_puff_tap_motor_net() {
-    TARGET_RAW="$1"
-    cat > "$RUNTIME_DIR/stage/puff-sys-net.toml" <<EOF
-auto_icmp_echo_reply = true
-loopback = true
-max_icmp_error_rate = 200
-max_rst_rate = 200
-max_syn_cookie_rate = 1000
-
-[devices.net0]
-mac = "a4:a1:c2:00:00:01"
-cidrs = ["192.168.8.2/24"]
-dns_servers = ["8.8.8.8"]
-
-[[devices.net0.routes]]
-ip_network = "0.0.0.0/0"
-gateway = "192.168.8.1"
-EOF
-    "$IMAGER" put "$TARGET_RAW" "$RUNTIME_DIR/stage/puff-sys-net.toml" /system/cfg/sys-net.toml
-}
 
 banner() {
     printf '\n================================================================================\n'
@@ -212,9 +179,6 @@ if [ "$PT_MODE" = "all" ]; then
     banner "[Step 2/4] Staging diskless initramfs-only L1 Linux + passthrough L2 Motor OS disk"
     L2_RAW="$RUNTIME_DIR/motor-os.raw"
     "$IMAGER" resize -i "$MOTO_DIR/motor-os.qcow2" -o "$L2_RAW" --size 256M
-    if [ "$PT_TAP" = "puff-tap" ]; then
-        stage_puff_tap_motor_net "$L2_RAW"
-    fi
 
     cat > "$RUNTIME_DIR/stage/vm-l2.toml" <<EOF
 log_file = "/tmp/vmm-l2.log"
@@ -341,9 +305,6 @@ L1_RAW="$RUNTIME_DIR/l1-alpine.raw"
 
 if [ "$PT_MODE" = "net" ]; then
     L0_TAP="$PT_TAP"
-    if [ "$PT_TAP" = "puff-tap" ]; then
-        stage_puff_tap_motor_net "$L2_RAW"
-    fi
     echo "direct" > "$RUNTIME_DIR/ssh-mode"
     echo "$PT_GUEST_IP" > "$RUNTIME_DIR/ssh-host"
     cat > "$RUNTIME_DIR/stage/interfaces" <<EOF
@@ -365,7 +326,7 @@ EOF
     IFACES_ARG="--interfaces-file $RUNTIME_DIR/stage/interfaces"
     SSH_HINTS="       $SCRIPT_DIR/ssh-into-airlock-nested-motor-os.sh     # -> Direct L0->L2 russhd (motor@$PT_GUEST_IP:2222)"
 else
-    L0_TAP="puff-tap"
+    L0_TAP="vmm-io-tap"
     echo "jump" > "$RUNTIME_DIR/ssh-mode"
     cat > "$RUNTIME_DIR/stage/l2-sys-net.toml" <<EOF
 auto_icmp_echo_reply = true

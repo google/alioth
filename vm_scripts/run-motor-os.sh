@@ -46,7 +46,7 @@ Usage: $0 [--cwasm | --wasm] [-c path/to/vm.toml] [--cpus N] [--memory SIZE] [--
   --memory SIZE     Override guest RAM with M or G suffix (or set MOTO_MEMORY_MIB, default: 1024M)
   --system-tty      Append 'system-tty' to the kernel command line
   --cmdline STR     Pass kernel command line to Motor OS
-  --no-network      Omit the virtio-net device (moto-tap)
+  --no-network      Omit the virtio-net device (vmm-io-tap)
   --extra-disk FILE Attach an additional disk from \$MOTO_DIR (.img/.raw or .qcow2)
 
 Environment variables:
@@ -144,7 +144,7 @@ for DISK in $VM_DISKS; do
 done
 
 # Share the same host-wide lock as run-chv.sh / run-qemu.sh / run-fc.sh because
-# all Motor OS launchers share moto-tap (192.168.4.2) and the guest disk image.
+# all Motor OS launchers share vmm-io-tap (192.168.4.2) and the guest disk image.
 VM_LOCK="${MOTO_QEMU_LOCK:-/tmp/motor-os-qemu.$(id -u).lock}"
 exec 9>"$VM_LOCK"
 if ! flock -n 9; then
@@ -208,8 +208,8 @@ else
         fi
     done
 
-    if [ "$VM_NO_NETWORK" != 1 ] && [ ! -d /sys/class/net/moto-tap ]; then
-        echo "run-motor-os: tap device 'moto-tap' not found; run '$MOTO_DIR/create-tap.sh' or pass --no-network" >&2
+    if [ "$VM_NO_NETWORK" != 1 ] && [ ! -d /sys/class/net/vmm-io-tap ]; then
+        echo "run-motor-os: tap device 'vmm-io-tap' not found; run '$SCRIPT_DIR/create-tap.sh' or pass --no-network" >&2
         exit 1
     fi
 
@@ -241,7 +241,7 @@ else
             printf '\n[net.dev0]\n'
             printf 'mac = "a4:a1:c2:00:00:01"\n'
             printf 'mtu = 1500\n'
-            printf 'if_name = "moto-tap"\n'
+            printf 'if_name = "vmm-io-tap"\n'
         fi
     } > "$CONFIG"
     chmod 640 "$CONFIG"

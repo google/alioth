@@ -9,7 +9,8 @@ PCP_HIGH_FRACTION="${PCP_HIGH_FRACTION:-4096}"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 RUNTIME_DIR="$REPO_ROOT/target/vm-runtime/many-nested-vms"
-HOST_TARGET_DIR="$REPO_ROOT/target/x86_64-unknown-linux-musl/release"
+VMM_PROFILE="${VMM_PROFILE:-release}"
+HOST_TARGET_DIR="${HOST_TARGET_DIR:-$REPO_ROOT/target/x86_64-unknown-linux-musl/$VMM_PROFILE}"
 
 LINUX_SRC="${LINUX_SRC:-$REPO_ROOT/.deps/linux-7.4}"
 LINUX_BLOBS_DIR="${LINUX_BLOBS_DIR:-$REPO_ROOT/.deps/guest-images}"
@@ -253,12 +254,12 @@ if [ "$SKIP_BUILD" -eq 1 ]; then
             fi
         done
     fi
-    if [ -x "$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest" ]; then
-        STAGE_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest"
-    elif [ -x "$REPO_ROOT/target/release/stage_airlock_guest" ]; then
-        STAGE_BIN="$REPO_ROOT/target/release/stage_airlock_guest"
+    if [ -x "$REPO_ROOT/target/x86_64-unknown-linux-musl/$VMM_PROFILE/stage_airlock_guest" ]; then
+        STAGE_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/$VMM_PROFILE/stage_airlock_guest"
+    elif [ -x "$REPO_ROOT/target/$VMM_PROFILE/stage_airlock_guest" ]; then
+        STAGE_BIN="$REPO_ROOT/target/$VMM_PROFILE/stage_airlock_guest"
     else
-        echo "run-many-nested-vms: missing prebuilt stage_airlock_guest binary in '$REPO_ROOT/target/{x86_64-unknown-linux-musl/release,release}/stage_airlock_guest'" >&2
+        echo "run-many-nested-vms: missing prebuilt stage_airlock_guest binary in '$REPO_ROOT/target/{x86_64-unknown-linux-musl/$VMM_PROFILE,$VMM_PROFILE}/stage_airlock_guest'" >&2
         exit 1
     fi
 else
@@ -301,20 +302,29 @@ EOF
     echo "[many-nested-vms] Building L1 bzImage in $KBUILD_DIR ..."
     make -C "$LINUX_SRC" O="$KBUILD_DIR" -j"$(nproc)" bzImage modules >/dev/null
 
+    CARGO_PROFILE_FLAG=""
+    AIRLOCK_DBG=0
+    if [ "$VMM_PROFILE" = "release" ]; then
+        CARGO_PROFILE_FLAG="--release"
+    else
+        AIRLOCK_DBG=1
+    fi
     if [ "$MODE" = "airlock" ] || [ "$MODE" = "mixed" ]; then
-        echo "[many-nested-vms] Building vmm-core-host + vmm-io-host (musl release) ..."
-        cargo build --release --target=x86_64-unknown-linux-musl \
+        echo "[many-nested-vms] Building vmm-core-host + vmm-io-host (musl $VMM_PROFILE) ..."
+        # shellcheck disable=SC2086
+        cargo build $CARGO_PROFILE_FLAG --target=x86_64-unknown-linux-musl \
             --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-core-host -p vmm-io-host
         echo "[many-nested-vms] Building airlock.ko against $KBUILD_DIR ..."
-        OUT_DIR="$AIRLOCK_OUT_DIR" \
+        OUT_DIR="$AIRLOCK_OUT_DIR" AIRLOCK_RUST_DEBUG_CHECKS="${AIRLOCK_RUST_DEBUG_CHECKS:-$AIRLOCK_DBG}" \
             "$REPO_ROOT/vmm-core-kmod/build.sh" --kmod-only --kdir "$KBUILD_DIR"
     fi
 
-    if [ -x "$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest" ]; then
-        STAGE_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release/stage_airlock_guest"
+    if [ -x "$REPO_ROOT/target/x86_64-unknown-linux-musl/$VMM_PROFILE/stage_airlock_guest" ]; then
+        STAGE_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/$VMM_PROFILE/stage_airlock_guest"
     else
-        cargo build --release --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-tests --bin stage_airlock_guest
-        STAGE_BIN="$REPO_ROOT/target/release/stage_airlock_guest"
+        # shellcheck disable=SC2086
+        cargo build $CARGO_PROFILE_FLAG --manifest-path "$REPO_ROOT/Cargo.toml" -p vmm-tests --bin stage_airlock_guest
+        STAGE_BIN="$REPO_ROOT/target/$VMM_PROFILE/stage_airlock_guest"
     fi
 fi
 
