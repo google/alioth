@@ -172,4 +172,4 @@ where
 
 #[cfg(test)]
 #[path = "emulated_test.rs"]
-mod tests;
+pub(crate) mod tests;

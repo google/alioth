@@ -21,6 +21,36 @@ use zerocopy::{Immutable, IntoBytes};
 use super::{Action, Mmio, MmioBus};
 use crate::mem::Result;
 
+#[derive(Debug, Clone)]
+pub struct DummyMmio {
+    pub size: u64,
+    pub read_val: u64,
+}
+
+impl DummyMmio {
+    pub fn new(size: u64) -> Self {
+        Self { size, read_val: 0 }
+    }
+
+    pub fn with_val(size: u64, read_val: u64) -> Self {
+        Self { size, read_val }
+    }
+}
+
+impl Mmio for DummyMmio {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, _offset: u64, _size: u8) -> Result<u64> {
+        Ok(self.read_val)
+    }
+
+    fn write(&self, _offset: u64, _size: u8, _val: u64) -> Result<Action> {
+        Ok(Action::None)
+    }
+}
+
 #[derive(Debug)]
 struct TestRange {
     size: u64,
