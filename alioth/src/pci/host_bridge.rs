@@ -18,6 +18,9 @@ use crate::pci::cap::PciCapList;
 use crate::pci::config::{CommonHeader, DeviceHeader, EmulatedConfig, HeaderType, PciConfig};
 use crate::pci::{Pci, PciBar};
 
+pub const HOST_BRIDGE_VENDOR_ID: u16 = 0x1ae0;
+pub const HOST_BRIDGE_DEVICE_ID: u16 = 0x00c8;
+
 #[derive(Debug)]
 pub struct HostBridge {
     pub config: EmulatedConfig,
@@ -33,8 +36,8 @@ impl HostBridge {
     pub fn new() -> Self {
         let header = DeviceHeader {
             common: CommonHeader {
-                vendor: 0x1022,
-                device: 0x1480,
+                vendor: HOST_BRIDGE_VENDOR_ID,
+                device: HOST_BRIDGE_DEVICE_ID,
                 class: 0x06,
                 subclass: 0x00,
                 header_type: HeaderType::DEVICE,

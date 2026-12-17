@@ -16,8 +16,8 @@ use assert_matches::assert_matches;
 
 use crate::mem::emulated::Mmio;
 use crate::pci::Pci;
-use crate::pci::config::{CommonHeader, HeaderType};
-use crate::pci::host_bridge::HostBridge;
+use crate::pci::config::{CommonHeader, DeviceHeader, HeaderType};
+use crate::pci::host_bridge::{HOST_BRIDGE_DEVICE_ID, HOST_BRIDGE_VENDOR_ID, HostBridge};
 
 #[test]
 fn test_host_bridge() {
@@ -29,6 +29,14 @@ fn test_host_bridge() {
 
     let header = config.get_header();
 
+    assert_matches!(
+        header.read(CommonHeader::OFFSET_VENDOR as u64, 2),
+        Ok(v) if v == HOST_BRIDGE_VENDOR_ID as u64
+    );
+    assert_matches!(
+        header.read(CommonHeader::OFFSET_DEVICE as u64, 2),
+        Ok(d) if d == HOST_BRIDGE_DEVICE_ID as u64
+    );
     assert_matches!(header.read(CommonHeader::OFFSET_CLASS as u64, 1), Ok(0x06));
     assert_matches!(
         header.read(CommonHeader::OFFSET_SUBCLASS as u64, 1),
@@ -38,6 +46,11 @@ fn test_host_bridge() {
         header.read(CommonHeader::OFFSET_HEADER_TYPE as u64, 1),
         Ok(t) if t as u8 == HeaderType::DEVICE.raw()
     );
+    assert_matches!(
+        header.read(DeviceHeader::OFFSET_SUBSYSTEM_VENDOR as u64, 2),
+        Ok(0)
+    );
+    assert_matches!(header.read(DeviceHeader::OFFSET_SUBSYSTEM as u64, 2), Ok(0));
 
     assert_matches!(bridge.reset(), Ok(()));
 }
