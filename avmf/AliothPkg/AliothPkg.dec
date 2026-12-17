@@ -1,0 +1,27 @@
+## @file
+#  Alioth Virtual Machine Firmware (AVMF) Package.
+#
+#  Copyright 2026 Google LLC
+#
+#  Licensed under the Apache License, Version 2.0 (the "License");
+#  you may not use this file except in compliance with the License.
+#  You may obtain a copy of the License at
+#
+#      https://www.apache.org/licenses/LICENSE-2.0
+#
+#  Unless required by applicable law or agreed to in writing, software
+#  distributed under the License is distributed on an "AS IS" BASIS,
+#  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#  See the License for the specific language governing permissions and
+#  limitations under the License.
+#
+##
+
+[Defines]
+  DEC_SPECIFICATION              = 0x00010005
+  PACKAGE_NAME                   = AliothPkg
+  PACKAGE_GUID                   = 9A1D7E21-4B8F-4A2C-9E3A-1D5C8F72B604
+  PACKAGE_VERSION                = 0.1
+
+[Includes]
+  Include
