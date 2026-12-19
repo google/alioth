@@ -27,7 +27,8 @@ use crate::pci::cap::{
     MsiCapHdr, MsiMsgCtrl, MsixCap, MsixCapOffset, MsixMsgCtrl, PciCapHdr, PciCapId,
 };
 use crate::pci::config::{
-    BAR_IO, BAR_MEM32, Command, CommonHeader, DeviceHeader, HeaderType, Status,
+    self, BAR_IO, BAR_MEM32, BAR_MEM64, BAR_PREFETCHABLE, Command, CommonHeader, DeviceHeader,
+    HeaderType, Status,
 };
 use crate::pci::{Pci, PciBar};
 use crate::sys;
@@ -815,4 +816,106 @@ fn test_vfio_pci_io_bar_ignores_mmap() {
     )
     .unwrap();
     assert_matches!(dev.config.header.bars[0], PciBar::Io(_));
+}
+
+#[test]
+fn test_vfio_pci_clears_host_bar_addresses_and_sizes_large_bar64() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();
+    header.common.status = Status::empty();
+    header.capability_pointer = 0;
+    // Simulate host physical addresses in BARs, including a >4 GiB non-power-of-two
+    // 64-bit prefetchable BAR (e.g., 0x45_6300_0000 -> 512 GiB mask) whose host HPA
+    // has non-zero bits below the BAR alignment boundary.
+    header.bars[0] = 0xf000_0000 | BAR_MEM32;
+    header.bars[1] = 0x0000_e001; // IO BAR with host port
+    header.bars[2] = 0xdead_0000; // unused BAR with stale bits
+    header.bars[4] = 0x0400_0000 | BAR_MEM64 | BAR_PREFETCHABLE;
+    header.bars[5] = 0x0000_0040;
+    header.expansion_rom = 0xfe00_0001;
+    header.intx_line = 11;
+    config[0..64].copy_from_slice(header.as_bytes());
+    mock.add_config(config);
+
+    mock.add_region(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+        vec![],
+    );
+    mock.add_region(
+        VfioPciRegion::BAR1.raw(),
+        0x100,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+        vec![],
+    );
+    mock.add_region(
+        VfioPciRegion::BAR4.raw(),
+        0x45_6300_0000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+        vec![],
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-large-bar64"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+    )
+    .unwrap();
+
+    let cfg = dev.config();
+
+    // Host HPA bits must be cleared, keeping only BAR type/flags.
+    assert_matches!(cfg.read(config::offset_bar(0) as u64, 4), Ok(val) if val == BAR_MEM32 as u64);
+    assert_matches!(cfg.read(config::offset_bar(1) as u64, 4), Ok(val) if val == BAR_IO as u64);
+    assert_matches!(cfg.read(config::offset_bar(2) as u64, 4), Ok(0));
+    assert_matches!(cfg.read(config::offset_bar(3) as u64, 4), Ok(0));
+    assert_matches!(
+        cfg.read(config::offset_bar(4) as u64, 4),
+        Ok(val) if val == (BAR_MEM64 | BAR_PREFETCHABLE) as u64
+    );
+    assert_matches!(cfg.read(config::offset_bar(5) as u64, 4), Ok(0));
+    assert_matches!(
+        cfg.read(DeviceHeader::OFFSET_EXPANSION_ROM as u64, 4),
+        Ok(0)
+    );
+    assert_matches!(cfg.read(DeviceHeader::OFFSET_INTX_LINE as u64, 1), Ok(0));
+
+    // Guest PCI BAR sizing probes (write 0xffffffff) must report exact sizes without stale host bits.
+    for (bar, expected) in [
+        (0, (0xffff_0000 | BAR_MEM32) as u64),
+        (1, (0xffff_ff00 | BAR_IO) as u64),
+        (2, 0),
+        (4, (BAR_MEM64 | BAR_PREFETCHABLE) as u64),
+        (5, 0xffff_ff80),
+    ] {
+        assert_matches!(
+            cfg.write(config::offset_bar(bar) as u64, 4, 0xffff_ffff),
+            Ok(Action::None)
+        );
+        assert_matches!(
+            cfg.read(config::offset_bar(bar) as u64, 4),
+            Ok(val) if val == expected
+        );
+    }
+
+    // Programming aligned guest GPA 0x180_0000_0000 must not retain stale host bits.
+    assert_matches!(
+        cfg.write(config::offset_bar(4) as u64, 4, 0x0000_0000),
+        Ok(Action::None)
+    );
+    assert_matches!(
+        cfg.write(config::offset_bar(5) as u64, 4, 0x0000_0180),
+        Ok(Action::None)
+    );
+    assert_matches!(
+        cfg.read(config::offset_bar(4) as u64, 4),
+        Ok(val) if val == (BAR_MEM64 | BAR_PREFETCHABLE) as u64
+    );
+    assert_matches!(cfg.read(config::offset_bar(5) as u64, 4), Ok(0x0000_0180));
 }

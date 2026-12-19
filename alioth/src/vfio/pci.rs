@@ -35,8 +35,8 @@ use crate::pci::cap::{
     NullCap, PciCap, PciCapHdr, PciCapId,
 };
 use crate::pci::config::{
-    BAR_IO, Command, CommonHeader, ConfigHeader, DeviceHeader, EmulatedHeader, HeaderType,
-    PciConfig, PciConfigArea, Status,
+    BAR_IO, BAR_MEM_MASK, Command, CommonHeader, ConfigHeader, DeviceHeader, EmulatedHeader,
+    HeaderType, PciConfig, PciConfigArea, Status,
 };
 use crate::pci::{self, Pci, PciBar};
 use crate::sys::vfio::{
@@ -575,6 +575,8 @@ where
         }
         dev_header.common.header_type = HeaderType::DEVICE;
         dev_header.intx_pin = 0;
+        dev_header.intx_line = 0;
+        dev_header.expansion_rom = 0;
         dev_header.common.command = Command::empty();
 
         let mut masked_caps: Vec<(u64, Box<dyn PciConfigArea>)> = vec![];
@@ -685,8 +687,6 @@ where
             )?;
         }
 
-        let config_header = ConfigHeader::Device(dev_header);
-
         cdev.reset()?;
 
         let msix_count = match &msix_cap {
@@ -704,7 +704,8 @@ where
         });
 
         let mut bars = [const { PciBar::Empty }; 6];
-        let bar_vals = config_header.bars();
+        let bar_vals = dev_header.bars;
+        dev_header.bars = [0; 6];
 
         for index in VfioPciRegion::BAR0.raw()..=VfioPciRegion::BAR5.raw() {
             let region_info = cdev.dev.get_region_info(index)?;
@@ -741,6 +742,7 @@ where
                     offset: 0,
                     region: Arc::new(region_info.info),
                 };
+                dev_header.bars[index as usize] = BAR_IO;
                 bars[index as usize] = PciBar::Io(Arc::new(IoRegion::new(Arc::new(pth))));
                 continue;
             }
@@ -780,12 +782,13 @@ where
                     }));
                 }
             }
+            dev_header.bars[index as usize] = bar_val & BAR_MEM_MASK;
             bars[index as usize] = PciBar::Mem(Arc::new(region));
         }
 
         Ok(VfioPciDev {
             config: PciPthConfig {
-                header: EmulatedHeader::new(config_header, bars),
+                header: EmulatedHeader::new(ConfigHeader::Device(dev_header), bars),
                 extra: extra_areas,
                 dev: cdev,
             },
