@@ -57,6 +57,11 @@ pub enum Error {
     RegionCap { index: u32, detail: &'static str },
     #[snafu(display("Region {index}: invalid sparse mmap area: {detail}"))]
     SparseMmapArea { index: u32, detail: &'static str },
+    #[snafu(display("Invalid PCI config mirror {mirror:?}: {detail}"))]
+    InvalidConfigMirror {
+        mirror: PciConfigMirrorSpec,
+        detail: &'static str,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -102,12 +107,40 @@ pub fn resolve_vfio_group_path(device: &str) -> Result<PathBuf> {
     )
 }
 
+const fn default_config_mirror_size() -> u32 {
+    4096
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Help)]
+pub struct PciConfigMirrorSpec {
+    /// PCI BAR index (0..6) containing the config space mirror.
+    pub bar: u8,
+    /// Byte offset within the BAR where the mirror starts.
+    pub start: u64,
+    /// Size of the mirrored config space window in bytes. [default: 4096]
+    #[serde(default = "default_config_mirror_size")]
+    pub size: u32,
+    /// Drop writes to the mirror instead of forwarding to emulated PCI config space. [default: false]
+    #[serde(default)]
+    pub readonly: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize, Help)]
+pub struct VfioPciSpec {
+    /// BAR region mirroring PCI config space (e.g. NVIDIA NV_PCFG).
+    #[serde(default)]
+    pub config_mirror: Option<PciConfigMirrorSpec>,
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]
 pub struct VfioCdevSpec {
     /// Path to a VFIO cdev, e.g. /dev/vfio/devices/vfio0.
     pub path: Box<Path>,
     /// Name of the IO Address space to which this device should be attached.
     pub ioas: Option<Box<str>>,
+    /// PCI passthrough device options.
+    #[serde(default)]
+    pub pci: VfioPciSpec,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]
@@ -129,6 +162,9 @@ pub struct VfioLegacyDeviceSpec {
     /// Name of the container to which this device should be attached.
     #[serde(default)]
     pub container: Option<Box<str>>,
+    /// PCI passthrough device options.
+    #[serde(default)]
+    pub pci: VfioPciSpec,
 }
 
 /// DEPRECATED: Use `VfioLegacyDeviceSpec` instead.

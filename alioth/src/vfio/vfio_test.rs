@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -19,7 +20,7 @@ use std::path::Path;
 use assert_matches::assert_matches;
 
 use crate::vfio::{
-    self, Error, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec,
+    self, Error, PciConfigMirrorSpec, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec,
     VfioLegacyDeviceSpec, VfioUserSpec,
 };
 
@@ -30,6 +31,25 @@ fn test_vfio_specs_deserialization() {
     let cdev_spec: VfioCdevSpec = serde_aco::from_arg(cdev_aco).unwrap();
     assert_eq!(cdev_spec.path.to_str().unwrap(), "/dev/vfio/devices/vfio0");
     assert_eq!(cdev_spec.ioas.as_deref(), Some("my_ioas"));
+    assert!(cdev_spec.pci.config_mirror.is_none());
+
+    let objects = HashMap::from([
+        ("id_pci_cdev", "config_mirror=id_cm_default"),
+        ("id_pci_legacy", "config_mirror=id_cm_ro"),
+        ("id_cm_default", "bar=0,start=0x88000"),
+        ("id_cm_ro", "bar=0,start=0x88000,size=0x100,readonly=true"),
+    ]);
+    let cdev_mirror: VfioCdevSpec =
+        serde_aco::from_args("path=/dev/vfio/devices/vfio0,pci=id_pci_cdev", &objects).unwrap();
+    assert_eq!(
+        cdev_mirror.pci.config_mirror,
+        Some(PciConfigMirrorSpec {
+            bar: 0,
+            start: 0x88000,
+            size: 4096,
+            readonly: false,
+        })
+    );
 
     // VfioIoasSpec
     let ioas_aco = "name=ioas0,dev_iommu=/dev/iommu";
@@ -55,19 +75,39 @@ fn test_vfio_specs_deserialization() {
     );
 
     // VfioLegacyDeviceSpec (explicit group and auto-resolved group)
-    let legacy_aco = "device=0000:06:0d.0,group=/dev/vfio/12,container=c0";
-    let legacy_spec: VfioLegacyDeviceSpec = serde_aco::from_arg(legacy_aco).unwrap();
+    let legacy_aco = "device=0000:06:0d.0,group=/dev/vfio/12,container=c0,pci=id_pci_legacy";
+    let legacy_spec: VfioLegacyDeviceSpec = serde_aco::from_args(legacy_aco, &objects).unwrap();
     assert_eq!(&*legacy_spec.device, "0000:06:0d.0");
     assert_eq!(
         legacy_spec.group.as_deref(),
         Some(Path::new("/dev/vfio/12"))
     );
     assert_eq!(legacy_spec.container.as_deref(), Some("c0"));
+    assert_eq!(
+        legacy_spec.pci.config_mirror,
+        Some(PciConfigMirrorSpec {
+            bar: 0,
+            start: 0x88000,
+            size: 0x100,
+            readonly: true,
+        })
+    );
 
     let legacy_auto: VfioLegacyDeviceSpec = serde_aco::from_arg("device=0000:06:0e.0").unwrap();
     assert_eq!(&*legacy_auto.device, "0000:06:0e.0");
     assert!(legacy_auto.group.is_none());
     assert!(legacy_auto.container.is_none());
+    assert!(legacy_auto.pci.config_mirror.is_none());
+
+    // Help text exposes nested VfioPciSpec and PciConfigMirrorSpec sections.
+    let cdev_help = serde_aco::help_text::<VfioCdevSpec>("vfio-cdev");
+    assert!(cdev_help.contains("pci=<VfioPciSpec>"));
+    assert!(cdev_help.contains("# VfioPciSpec"));
+    assert!(cdev_help.contains("# PciConfigMirrorSpec"));
+    let legacy_help = serde_aco::help_text::<VfioLegacyDeviceSpec>("vfio-legacy-device");
+    assert!(legacy_help.contains("pci=<VfioPciSpec>"));
+    assert!(legacy_help.contains("# VfioPciSpec"));
+    assert!(legacy_help.contains("# PciConfigMirrorSpec"));
 
     // VfioUserSpec
     let user_aco = "socket=/tmp/vfio-user.sock";

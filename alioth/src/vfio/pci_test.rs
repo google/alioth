@@ -33,10 +33,10 @@ use crate::pci::config::{
 use crate::pci::{Pci, PciBar};
 use crate::sys;
 use crate::sys::vfio::{VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfoFlag};
-use crate::vfio::Error;
 use crate::vfio::device::RegionMmap;
 use crate::vfio::device::tests::MockVfioDevice;
-use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev};
+use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev, VfioPciDevOptions};
+use crate::vfio::{Error, PciConfigMirrorSpec, VfioPciSpec};
 
 /// No hypervisor notifier support, i.e. everything is emulated.
 fn no_registry() -> Option<TestNotifierRegistry> {
@@ -108,6 +108,7 @@ fn test_vfio_pci_dev_creation_and_config() {
         mock.clone(),
         msi_sender,
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -160,6 +161,7 @@ fn test_vfio_pci_dev_unsupported_header_type() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     );
     assert_matches!(res, Err(Error::NotSupportedHeader { ty: 1, .. }));
 }
@@ -182,6 +184,7 @@ fn test_vfio_pci_dev_msix_bar_and_irqfd() {
         mock.clone(),
         msi_sender,
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -264,6 +267,7 @@ fn test_vfio_pci_dev_msi_only() {
         mock.clone(),
         msi_sender,
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -331,6 +335,7 @@ fn test_vfio_pci_dev_both_msi_and_msix() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -372,6 +377,7 @@ fn test_vfio_pci_dev_bar_types_and_splitting() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -443,6 +449,7 @@ fn test_vfio_pci_dev_mmap_bar() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
     assert_eq!(dev.config.header.bars.len(), 6);
@@ -475,6 +482,7 @@ fn test_vfio_pci_dev_bar_mem64() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
     assert_matches!(dev.config.header.bars[0], PciBar::Mem(_));
@@ -501,6 +509,7 @@ fn test_vfio_pci_cap_parsing_malformed(#[case] offset: u8) {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
     assert_eq!(dev.name(), "test-malformed-cap");
@@ -536,6 +545,7 @@ fn test_vfio_pci_disjoint_and_reversed_msix_bar() {
         mock.clone(),
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
     let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
@@ -588,6 +598,7 @@ fn test_vfio_pci_bar_notifiers() {
         mock.clone(),
         TestMsiSender::default(),
         Some(registry.clone()),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -639,6 +650,7 @@ fn test_vfio_pci_bar_notifiers_without_registry() {
         mock.clone(),
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -701,6 +713,7 @@ fn test_vfio_pci_sparse_multi_fd_bar_and_gaps() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -771,6 +784,7 @@ fn test_vfio_pci_sparse_bar_split_by_msix() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -813,6 +827,7 @@ fn test_vfio_pci_io_bar_ignores_mmap() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
     assert_matches!(dev.config.header.bars[0], PciBar::Io(_));
@@ -865,6 +880,7 @@ fn test_vfio_pci_clears_host_bar_addresses_and_sizes_large_bar64() {
         mock,
         TestMsiSender::default(),
         no_registry(),
+        VfioPciDevOptions::default(),
     )
     .unwrap();
 
@@ -918,4 +934,215 @@ fn test_vfio_pci_clears_host_bar_addresses_and_sizes_large_bar64() {
         Ok(val) if val == (BAR_MEM64 | BAR_PREFETCHABLE) as u64
     );
     assert_matches!(cfg.read(config::offset_bar(5) as u64, 4), Ok(0x0000_0180));
+}
+
+#[test]
+fn test_vfio_pci_config_mirror_carves_mmap_and_routes_rw() {
+    let page = sys::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    // Clear MSI-X capability so only the config mirror splits BAR 0.
+    let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();
+    header.common.status = Status::empty();
+    header.capability_pointer = 0;
+    config[0..64].copy_from_slice(header.as_bytes());
+    mock.add_config(config);
+
+    // Backing file with recognizable bytes per page; page 2 is where the mirror sits.
+    let mut file = tempfile::tempfile().unwrap();
+    for i in 0..4u8 {
+        file.write_all(&vec![0x50 + i; page as usize]).unwrap();
+    }
+    mock.mmap_fds.write().insert(0, Arc::new(file));
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page * 4,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        0,
+    );
+
+    let mirror = PciConfigMirrorSpec {
+        bar: 0,
+        start: page * 2,
+        size: 4096,
+        readonly: false,
+    };
+    let dev = VfioPciDev::new(
+        Arc::from("test-config-mirror"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                config_mirror: Some(mirror),
+            },
+        },
+    )
+    .unwrap();
+
+    let weak_config = Arc::downgrade(&dev.config);
+
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR for BAR 0");
+    };
+    // Layout: [DevMem 0..2p, Emulated(mirror) 2p..3p, DevMem 3p..4p]
+    assert_eq!(bar0.ranges.len(), 3);
+    assert_matches!(&bar0.ranges[0], MemRange::DevMem { pages, .. } if pages.size() == page * 2 && pages.as_slice()[0] == 0x50);
+    let MemRange::Emulated(mirror_mmio) = &bar0.ranges[1] else {
+        panic!("expected Emulated range for config mirror page");
+    };
+    assert_eq!(mirror_mmio.size(), page);
+    assert_matches!(&bar0.ranges[2], MemRange::DevMem { pages, .. } if pages.size() == page && pages.as_slice()[0] == 0x53);
+
+    // Reads through the BAR mirror return emulated PCI config space, not raw BAR contents.
+    assert_matches!(mirror_mmio.read(0x00, 2), Ok(0x1ae0)); // Vendor ID
+    assert_matches!(mirror_mmio.read(0x02, 2), Ok(0x1234)); // Device ID
+    assert_matches!(mirror_mmio.read(0x04, 2), Ok(0)); // Emulated Command starts cleared
+
+    // Writes to COMMAND through the mirror update emulated config and propagate ChangeLayout.
+    assert_matches!(
+        mirror_mmio.write(0x04, 2, Command::MEM.bits() as u64),
+        Ok(Action::ChangeLayout { .. })
+    );
+    assert_matches!(
+        dev.config().read(0x04, 2),
+        Ok(val) if val == Command::MEM.bits() as u64
+    );
+
+    // Writes to extended config space through the mirror hit config space, not BAR0 backend.
+    assert_matches!(mirror_mmio.write(0x100, 4, 0xdead_beef), Ok(Action::None));
+    assert_matches!(dev.config().read(0x100, 4), Ok(0xdead_beef));
+    assert_matches!(mirror_mmio.read(0x100, 4), Ok(0xdead_beef));
+    let bar0_raw = {
+        let regions = mock.regions.read();
+        let data = &regions[&VfioPciRegion::BAR0.raw()].1;
+        let off = (page * 2 + 0x100) as usize;
+        u32::from_le_bytes(data[off..off + 4].try_into().unwrap())
+    };
+    assert_eq!(bar0_raw, 0);
+
+    // Verify no Arc reference cycle: dropping VfioPciDev releases PciPthConfig.
+    drop(dev);
+    assert_eq!(weak_config.strong_count(), 0);
+}
+
+#[test]
+fn test_vfio_pci_config_mirror_readonly_subpage_and_straddling() {
+    let page = sys::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();
+    header.common.status = Status::empty();
+    header.capability_pointer = 0;
+    config[0..64].copy_from_slice(header.as_bytes());
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page * 2,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+
+    // Sub-page read-only mirror at [0x100..0x200) inside page 0.
+    let mirror = PciConfigMirrorSpec {
+        bar: 0,
+        start: 0x100,
+        size: 0x100,
+        readonly: true,
+    };
+    let dev = VfioPciDev::new(
+        Arc::from("test-config-mirror-ro"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                config_mirror: Some(mirror),
+            },
+        },
+    )
+    .unwrap();
+
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR for BAR 0");
+    };
+    let MemRange::Emulated(page0) = &bar0.ranges[0] else {
+        panic!("expected Emulated range for page 0");
+    };
+
+    // Mirror reads return emulated PCI config header.
+    assert_matches!(page0.read(0x100, 2), Ok(0x1ae0));
+    assert_matches!(page0.read(0x102, 2), Ok(0x1234));
+
+    // Writes inside read-only mirror are dropped without modifying emulated config.
+    assert_matches!(
+        page0.write(0x104, 2, Command::MEM.bits() as u64),
+        Ok(Action::None)
+    );
+    assert_matches!(dev.config().read(0x04, 2), Ok(0));
+
+    // Registers outside [0x100..0x200) on the same page pass through to BAR 0 backend.
+    assert_matches!(page0.write(0x040, 4, 0x1122_3344), Ok(Action::None));
+    assert_matches!(page0.read(0x040, 4), Ok(0x1122_3344));
+    assert_matches!(page0.write(0x300, 4, 0x5566_7788), Ok(Action::None));
+    assert_matches!(page0.read(0x300, 4), Ok(0x5566_7788));
+
+    // Straddling accesses across start or end boundary are safely ignored (no panic, no passthrough).
+    assert_matches!(page0.write(0x0fe, 4, 0xaaaa_bbbb), Ok(Action::None));
+    assert_matches!(page0.read(0x0fe, 4), Ok(0));
+    assert_matches!(page0.write(0x1fe, 4, 0xcccc_dddd), Ok(Action::None));
+    assert_matches!(page0.read(0x1fe, 4), Ok(0));
+    let bar0_at_boundary = {
+        let regions = mock.regions.read();
+        let data = &regions[&VfioPciRegion::BAR0.raw()].1;
+        (
+            u32::from_le_bytes(data[0x0fc..0x100].try_into().unwrap()),
+            u32::from_le_bytes(data[0x1fc..0x200].try_into().unwrap()),
+        )
+    };
+    assert_eq!(bar0_at_boundary, (0, 0));
+}
+
+#[rstest]
+#[case(PciConfigMirrorSpec { bar: 6, start: 0, size: 4096, readonly: false })]
+#[case(PciConfigMirrorSpec { bar: 0, start: 0, size: 0, readonly: false })]
+#[case(PciConfigMirrorSpec { bar: 0, start: 0, size: 8192, readonly: false })]
+#[case(PciConfigMirrorSpec { bar: 0, start: u64::MAX, size: 4096, readonly: false })]
+#[case(PciConfigMirrorSpec { bar: 2, start: 0, size: 4096, readonly: false })] // empty BAR 2
+#[case(PciConfigMirrorSpec { bar: 1, start: 0, size: 0x40, readonly: false })] // port IO BAR 1
+#[case(PciConfigMirrorSpec { bar: 0, start: 0xf800, size: 4096, readonly: false })] // exceeds BAR 0
+#[case(PciConfigMirrorSpec { bar: 0, start: 0, size: 4096, readonly: false })] // overlaps MSI-X table/PBA
+fn test_vfio_pci_config_mirror_validation_errors(#[case] mirror: PciConfigMirrorSpec) {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    let (mut header, _) = DeviceHeader::read_from_prefix(&config).unwrap();
+    header.bars[0] = BAR_MEM32;
+    header.bars[1] = BAR_IO;
+    config[0..64].copy_from_slice(header.as_bytes());
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+    mock.add_bar(
+        VfioPciRegion::BAR1.raw(),
+        0x100,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+
+    let res = VfioPciDev::new(
+        Arc::from("test-invalid-mirror"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                config_mirror: Some(mirror),
+            },
+        },
+    );
+    assert_matches!(res, Err(Error::InvalidConfigMirror { .. }));
 }
