@@ -50,6 +50,7 @@ use crate::{align_down, align_up, mem, sys};
 const PCI_CONFIG_HEADER_LEN: usize = 0x40;
 const PCIE_EXT_CAP_START: usize = 0x100;
 const PCIE_CONFIG_LEN: usize = 0x1000;
+const MAX_MSIX_VECTORS: u16 = 2048;
 
 fn round_up_range(range: &Range<u64>, page_shift: u32, max_end: u64) -> Range<u64> {
     if range.is_empty() {
@@ -1126,6 +1127,12 @@ where
             return error::InvalidConfigMirror { mirror, detail }.fail();
         }
 
+        if let Some(count) = opts.pci.max_msix_vectors
+            && (count == 0 || count > MAX_MSIX_VECTORS)
+        {
+            return error::InvalidMaxMsixVectors { count }.fail();
+        }
+
         let pci_command = Command::IO | Command::MEM | Command::BUS_MASTER | Command::INTX_DISABLE;
         cdev.dev.write(
             &region_config,
@@ -1158,7 +1165,7 @@ where
             Vec::new()
         };
         // The hardware MSI-X table and PBA stay trapped in the BARs even if
-        // MSI-X is hidden from the guest.
+        // MSI-X is capped or hidden from the guest.
         let hw_msix_cap = std_caps
             .iter()
             .rfind(|cap| cap.id == PciCapId::MSIX)
@@ -1182,6 +1189,11 @@ where
                     c.header.next = cap.next;
                     c.control.set_enabled(false);
                     c.control.set_masked(false);
+                    if let Some(max_vectors) = opts.pci.max_msix_vectors {
+                        let hw_count = c.control.table_len() + 1;
+                        let guest_count = min(hw_count, max_vectors);
+                        c.control.set_table_len(guest_count - 1);
+                    }
                     msix_info = Some((cap.offset, c));
                 } else {
                     log::error!(

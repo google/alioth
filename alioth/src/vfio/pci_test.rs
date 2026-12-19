@@ -1893,3 +1893,79 @@ fn test_vfio_pci_config_mask_validation_errors(#[case] mask: PciConfigMaskSpec) 
     );
     assert_matches!(res, Err(Error::InvalidConfigMask { .. }));
 }
+
+#[test]
+fn test_vfio_pci_max_msix_vectors_caps_guest_and_carves_full_hw_table() {
+    let page = sys::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    let msix_cap = MsixCap {
+        header: PciCapHdr {
+            id: PciCapId::MSIX,
+            next: 0,
+        },
+        control: MsixMsgCtrl::new(512),
+        table_offset: MsixCapOffset::new(0, 0),
+        pba_offset: MsixCapOffset::new((page * 3) as u32, 0),
+    };
+    config[0x40..0x40 + std::mem::size_of::<MsixCap>()].copy_from_slice(msix_cap.as_bytes());
+    mock.add_config(config);
+
+    let tmp_file = tempfile::tempfile().unwrap();
+    tmp_file.set_len(page * 5).unwrap();
+    mock.mmap_fds.write().insert(0, Arc::new(tmp_file));
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page * 5,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-cap-msix"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                max_msix_vectors: Some(32),
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+
+    let ctrl = MsixMsgCtrl(dev.config().read(0x42, 2).unwrap() as u16);
+    assert_eq!(ctrl.table_len() + 1, 32);
+    assert_eq!(dev.msix_table.entries.read().len(), 32);
+
+    let expected_table_bytes = (512u64 * 16).div_ceil(page) * page;
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR for BAR 0");
+    };
+    let MemRange::Emulated(table_mmio) = &bar0.ranges[0] else {
+        panic!("expected Emulated range for MSI-X table");
+    };
+    assert_eq!(table_mmio.size(), expected_table_bytes);
+
+    assert_matches!(table_mmio.write(32 * 16 + 12, 4, 0), Ok(Action::None));
+    assert!(mock.irq_eventfds.lock().is_empty());
+
+    for invalid in [0u16, 2049] {
+        let m = Arc::new(MockVfioDevice::default());
+        m.add_config(create_mock_pci_config_space());
+        let res = VfioPciDev::new(
+            Arc::from("test-invalid-msix"),
+            m,
+            TestMsiSender::default(),
+            no_registry(),
+            VfioPciDevOptions {
+                pci: VfioPciSpec {
+                    max_msix_vectors: Some(invalid),
+                    ..Default::default()
+                },
+            },
+        );
+        assert_matches!(res, Err(Error::InvalidMaxMsixVectors { count, .. }) if count == invalid);
+    }
+}

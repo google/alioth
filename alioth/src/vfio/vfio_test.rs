@@ -36,11 +36,11 @@ fn test_vfio_specs_deserialization() {
     let objects = HashMap::from([
         (
             "id_pci_cdev",
-            "config_mirrors=id_cms_cdev,hide_caps=id_hc,hide_ext_caps=id_hec,config_masks=id_masks",
+            "config_mirrors=id_cms_cdev,hide_caps=id_hc,hide_ext_caps=id_hec,config_masks=id_masks,max_msix_vectors=32",
         ),
         (
             "id_pci_legacy",
-            "config_mirrors=id_cms_legacy,hide_caps=0x05,hide_ext_caps=0x000b,config_masks=id_masks",
+            "config_mirrors=id_cms_legacy,hide_caps=0x05,hide_ext_caps=0x000b,config_masks=id_masks,max_msix_vectors=16",
         ),
         ("id_cms_cdev", "id_cm_88000"),
         ("id_cms_legacy", "id_cm_1800,id_cm_88000"),
@@ -79,6 +79,7 @@ fn test_vfio_specs_deserialization() {
             },
         ]
     );
+    assert_eq!(cdev_mirror.pci.max_msix_vectors, Some(32));
 
     // VfioIoasSpec
     let ioas_aco = "name=ioas0,dev_iommu=/dev/iommu";
@@ -130,6 +131,7 @@ fn test_vfio_specs_deserialization() {
     assert_eq!(legacy_spec.pci.hide_caps, vec![0x05]);
     assert_eq!(legacy_spec.pci.hide_ext_caps, vec![0x000b]);
     assert_eq!(legacy_spec.pci.config_masks.len(), 2);
+    assert_eq!(legacy_spec.pci.max_msix_vectors, Some(16));
 
     let legacy_auto: VfioLegacyDeviceSpec = serde_aco::from_arg("device=0000:06:0e.0").unwrap();
     assert_eq!(&*legacy_auto.device, "0000:06:0e.0");
@@ -139,6 +141,7 @@ fn test_vfio_specs_deserialization() {
     assert!(legacy_auto.pci.hide_caps.is_empty());
     assert!(legacy_auto.pci.hide_ext_caps.is_empty());
     assert!(legacy_auto.pci.config_masks.is_empty());
+    assert!(legacy_auto.pci.max_msix_vectors.is_none());
 
     // Help text exposes nested VfioPciSpec and PciConfigMirrorSpec sections.
     let cdev_help = serde_aco::help_text::<VfioCdevSpec>("vfio-cdev");

@@ -120,7 +120,7 @@ fn test_parse_args() {
         #[cfg(target_os = "linux")]
         (
             "id_pci_cdev",
-            "config_mirrors=id_cms_cdev,hide_caps=0x01,hide_ext_caps=0x000b,config_masks=id_masks",
+            "config_mirrors=id_cms_cdev,hide_caps=0x01,hide_ext_caps=0x000b,config_masks=id_masks,max_msix_vectors=32",
         ),
         #[cfg(target_os = "linux")]
         ("id_pci_legacy", "config_mirrors=id_cms_legacy"),
@@ -256,6 +256,7 @@ fn test_parse_args() {
                     size: 0x10,
                     readonly: true,
                 }],
+                max_msix_vectors: Some(32),
             },
         }],
         #[cfg(target_os = "linux")]

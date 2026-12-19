@@ -67,6 +67,8 @@ pub enum Error {
         mask: PciConfigMaskSpec,
         detail: &'static str,
     },
+    #[snafu(display("Invalid max MSI-X vector count {count}: must be 1..=2048"))]
+    InvalidMaxMsixVectors { count: u16 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -152,6 +154,9 @@ pub struct VfioPciSpec {
     /// PCI config space byte ranges to mask (zero or read-only).
     #[serde(default)]
     pub config_masks: Vec<PciConfigMaskSpec>,
+    /// Cap the number of MSI-X vectors exposed to the guest (1..=2048).
+    #[serde(default)]
+    pub max_msix_vectors: Option<u16>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]
