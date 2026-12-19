@@ -28,7 +28,7 @@ use crate::fuse::bindings::{
     FuseInitIn, FuseInitOut, FuseIoctlIn, FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader,
     FusePollIn, FuseReadIn, FuseReleaseIn, FuseRemovemappingIn, FuseRemovemappingOne,
     FuseRename2In, FuseRenameIn, FuseSetupmappingFlag, FuseSetupmappingIn, FuseSyncfsIn,
-    FuseWriteIn, FuseWriteOut,
+    FuseWriteIn, FuseWriteOut, LinuxErrno,
 };
 use crate::fuse::passthrough::Passthrough;
 use crate::fuse::{DaxRegion, Error, Fuse};
@@ -644,7 +644,7 @@ fn test_virtio_fs_worker_end_to_end() {
             let (_, outs) = session.submit(1, &refs, &w_lens);
             let out_hdr = FuseOutHeader::read_from_bytes(&outs[0]).unwrap();
             assert_eq!(out_hdr.unique, unique);
-            assert_eq!(out_hdr.error, -libc::ENOSYS);
+            assert_eq!(out_hdr.error, -LinuxErrno::ENOSYS.raw());
         }
 
         // 8) Malformed descriptor chains and out-of-range queue notification do not crash worker.
@@ -676,7 +676,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(
             FuseOutHeader::read_from_bytes(&outs[0]).unwrap().error,
-            -libc::EINVAL
+            -LinuxErrno::EINVAL.raw()
         );
         let (_, outs) = session.submit(
             1,
@@ -685,7 +685,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(
             FuseOutHeader::read_from_bytes(&outs[0]).unwrap().error,
-            -libc::EINVAL
+            -LinuxErrno::EINVAL.raw()
         );
         let (_, outs) = session.submit(
             1,
@@ -694,7 +694,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(
             FuseOutHeader::read_from_bytes(&outs[0]).unwrap().error,
-            -libc::EINVAL
+            -LinuxErrno::EINVAL.raw()
         );
         let (_, outs) = session.submit(
             1,
@@ -706,7 +706,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(
             FuseOutHeader::read_from_bytes(&outs[0]).unwrap().error,
-            -libc::EINVAL
+            -LinuxErrno::EINVAL.raw()
         );
         let (_, outs) = session.submit(
             1,
@@ -715,7 +715,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(
             FuseOutHeader::read_from_bytes(&outs[0]).unwrap().error,
-            -libc::EINVAL
+            -LinuxErrno::EINVAL.raw()
         );
         let (_, outs) = session.submit(
             1,
@@ -727,7 +727,7 @@ fn test_virtio_fs_worker_end_to_end() {
         );
         assert_eq!(
             FuseOutHeader::read_from_bytes(&outs[0]).unwrap().error,
-            -libc::EINVAL
+            -LinuxErrno::EINVAL.raw()
         );
     });
 
