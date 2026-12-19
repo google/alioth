@@ -27,7 +27,7 @@ use alioth::fuse::bindings::{
     FuseDirentType, FuseFlushIn, FuseForgetIn, FuseGetattrFlag, FuseGetattrIn, FuseInHeader,
     FuseInitIn, FuseIoctlIn, FuseOpcode, FuseOpenIn, FusePollIn, FuseReadIn, FuseReleaseIn,
     FuseRemovemappingIn, FuseRemovemappingOne, FuseRename2In, FuseRenameIn, FuseSetupmappingFlag,
-    FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn, RenameFlag,
+    FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn, LinuxErrno, RenameFlag,
 };
 use alioth::fuse::passthrough::Passthrough;
 use alioth::fuse::{Error, Fuse};
@@ -210,7 +210,7 @@ fn lookup_invalid_name_test(#[case] name: &str) {
         .lookup(&hdr(FuseOpcode::LOOKUP), &c_name(name))
         .unwrap_err();
     assert_matches!(err, Error::InvalidFileName { .. });
-    assert_eq!(err.error_code(), libc::EINVAL);
+    assert_eq!(err.error_code(), LinuxErrno::EINVAL.raw());
 }
 
 #[rstest]
@@ -296,7 +296,7 @@ fn create_test(#[case] symlink: bool) {
     let mut fuse = dirs.passthrough();
     let ret = fuse.create(&hdr(FuseOpcode::CREATE), &CREATE_IN, &c_name("file"));
     if symlink {
-        assert_eq!(ret.unwrap_err().error_code(), libc::ELOOP);
+        assert_eq!(ret.unwrap_err().error_code(), LinuxErrno::ELOOP.raw());
     } else {
         assert_matches!(ret, Ok(_));
         assert!(file.is_file());
@@ -334,7 +334,7 @@ fn open_test(#[case] symlink: bool) {
     };
     let ret = fuse.open(&open_hdr, &in_);
     if symlink {
-        assert_eq!(ret.unwrap_err().error_code(), libc::ELOOP);
+        assert_eq!(ret.unwrap_err().error_code(), LinuxErrno::ELOOP.raw());
     } else {
         assert_matches!(ret, Ok(_));
         assert_eq!(fs::read_to_string(file).unwrap(), "");
@@ -364,7 +364,7 @@ fn read_dir_types_eof_and_release_test() {
         )
         .unwrap_err();
     assert_matches!(err, Error::DirNotOpened { .. });
-    assert_eq!(err.error_code(), libc::EBADF);
+    assert_eq!(err.error_code(), LinuxErrno::EBADF.raw());
 
     let open = fuse
         .open_dir(&hdr(FuseOpcode::OPENDIR), &FuseOpenIn::default())
@@ -466,11 +466,11 @@ fn init_and_default_unimplemented_ops_test() {
     let err = fuse
         .poll(&hdr(FuseOpcode::POLL), &FusePollIn::default())
         .unwrap_err();
-    assert_eq!(err.error_code(), libc::ENOSYS);
+    assert_eq!(err.error_code(), LinuxErrno::ENOSYS.raw());
     let err = fuse
         .ioctl(&hdr(FuseOpcode::IOCTL), &FuseIoctlIn::default())
         .unwrap_err();
-    assert_eq!(err.error_code(), libc::ENOSYS);
+    assert_eq!(err.error_code(), LinuxErrno::ENOSYS.raw());
     let mut xbuf = [0u8; 16];
     let err = fuse
         .get_xattr(
@@ -479,11 +479,11 @@ fn init_and_default_unimplemented_ops_test() {
             &mut [IoSliceMut::new(&mut xbuf)],
         )
         .unwrap_err();
-    assert_eq!(err.error_code(), libc::ENOSYS);
+    assert_eq!(err.error_code(), LinuxErrno::ENOSYS.raw());
     let err = fuse
         .set_xattr(&hdr(FuseOpcode::SETXATTR), b"user.test\0val")
         .unwrap_err();
-    assert_eq!(err.error_code(), libc::ENOSYS);
+    assert_eq!(err.error_code(), LinuxErrno::ENOSYS.raw());
 }
 
 #[test]
@@ -498,7 +498,7 @@ fn lookup_refcount_forget_and_getattr_test() {
         .lookup(&hdr(FuseOpcode::LOOKUP), b"hello.txt")
         .unwrap_err();
     assert_matches!(err, Error::InvalidCString { .. });
-    assert_eq!(err.error_code(), libc::EINVAL);
+    assert_eq!(err.error_code(), LinuxErrno::EINVAL.raw());
 
     // Repeated lookup returns the same nodeid and increments refcount.
     let e1 = fuse
@@ -533,7 +533,7 @@ fn lookup_refcount_forget_and_getattr_test() {
         )
         .unwrap_err();
     assert_matches!(err, Error::InvalidFileHandle { .. });
-    assert_eq!(err.error_code(), libc::EBADF);
+    assert_eq!(err.error_code(), LinuxErrno::EBADF.raw());
 
     // Open file, check mismatched FH fails and matching FH succeeds.
     let opened = fuse
@@ -581,7 +581,7 @@ fn lookup_refcount_forget_and_getattr_test() {
         .get_attr(&node_hdr(FuseOpcode::GETATTR), &FuseGetattrIn::default())
         .unwrap_err();
     assert_matches!(err, Error::NodeId { .. });
-    assert_eq!(err.error_code(), libc::ENOENT);
+    assert_eq!(err.error_code(), LinuxErrno::ENOENT.raw());
 
     // Symlink swap after lookup is blocked by O_NOFOLLOW (ELOOP).
     let target = dirs.outside.join("secret");
@@ -600,7 +600,7 @@ fn lookup_refcount_forget_and_getattr_test() {
             &FuseGetattrIn::default(),
         )
         .unwrap_err();
-    assert_eq!(err.error_code(), libc::ELOOP);
+    assert_eq!(err.error_code(), LinuxErrno::ELOOP.raw());
 }
 
 #[test]
@@ -628,7 +628,7 @@ fn file_io_lifecycle_test() {
         )
         .unwrap_err();
     assert_matches!(err, Error::FileNotOpened { .. });
-    assert_eq!(err.error_code(), libc::EBADF);
+    assert_eq!(err.error_code(), LinuxErrno::EBADF.raw());
     assert_matches!(
         fuse.write(
             &node_hdr(FuseOpcode::WRITE),
@@ -649,7 +649,7 @@ fn file_io_lifecycle_test() {
         )
         .unwrap_err();
     assert_matches!(err, Error::InvalidAccMode { mode: 3, .. });
-    assert_eq!(err.error_code(), libc::EINVAL);
+    assert_eq!(err.error_code(), LinuxErrno::EINVAL.raw());
 
     // Open O_WRONLY, perform vectored write at offset 0 and offset 5, flush, syncfs, release.
     let w_open = fuse
@@ -775,14 +775,14 @@ fn unlink_rmdir_and_rename_test() {
         )
         .unwrap_err();
     assert_matches!(err, Error::Unsupported { .. });
-    assert_eq!(err.error_code(), libc::EOPNOTSUPP);
+    assert_eq!(err.error_code(), LinuxErrno::EOPNOTSUPP.raw());
 
     // Malformed rename2 buffers (empty / missing second name) fail with EINVAL.
     assert_eq!(
         fuse.rename2(&hdr(FuseOpcode::RENAME2), &FuseRename2In::default(), &[])
             .unwrap_err()
             .error_code(),
-        libc::EINVAL
+        LinuxErrno::EINVAL.raw()
     );
     assert_eq!(
         fuse.rename2(
@@ -792,7 +792,7 @@ fn unlink_rmdir_and_rename_test() {
         )
         .unwrap_err()
         .error_code(),
-        libc::EINVAL
+        LinuxErrno::EINVAL.raw()
     );
 
     // Non-empty rmdir fails, unlink succeeds, then empty rmdir succeeds.
@@ -841,13 +841,13 @@ fn dax_mapping_lifecycle_test() {
         )
         .unwrap_err()
         .error_code(),
-        libc::ENOSYS
+        LinuxErrno::ENOSYS.raw()
     );
     assert_eq!(
         fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), &[])
             .unwrap_err()
             .error_code(),
-        libc::ENOSYS
+        LinuxErrno::ENOSYS.raw()
     );
 
     // Attach a real 2-page DAX window.
@@ -918,21 +918,21 @@ fn dax_mapping_lifecycle_test() {
         )
         .unwrap_err();
     assert_matches!(err, Error::InvalidDaxRange { .. });
-    assert_eq!(err.error_code(), libc::EINVAL);
+    assert_eq!(err.error_code(), LinuxErrno::EINVAL.raw());
 
     // Truncated remove_mapping header or entry payload returns EINVAL.
     assert_eq!(
         fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), &[0u8; 2])
             .unwrap_err()
             .error_code(),
-        libc::EINVAL
+        LinuxErrno::EINVAL.raw()
     );
     let trunc_entry = FuseRemovemappingIn { count: 1 };
     assert_eq!(
         fuse.remove_mapping(&node_hdr(FuseOpcode::REMOVEMAPPING), trunc_entry.as_bytes(),)
             .unwrap_err()
             .error_code(),
-        libc::EINVAL
+        LinuxErrno::EINVAL.raw()
     );
 
     // Remove both pages in a single multi-entry REMOVEMAPPING request.

@@ -30,7 +30,7 @@ use self::bindings::{
     FuseGetattrIn, FuseInHeader, FuseInitIn, FuseInitOut, FuseIoctlIn, FuseIoctlOut, FuseOpcode,
     FuseOpenIn, FuseOpenOut, FusePollIn, FusePollOut, FuseReadIn, FuseReleaseIn, FuseRename2In,
     FuseRenameIn, FuseSetupmappingFlag, FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn,
-    FuseWriteOut,
+    FuseWriteOut, LinuxErrno,
 };
 
 #[trace_error]
@@ -70,21 +70,116 @@ impl From<&IoError> for Error {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn os_errno(errno: i32) -> LinuxErrno {
+    match errno {
+        libc::ENOTSUP => LinuxErrno::EOPNOTSUPP,
+        libc::EQFULL => LinuxErrno::ENOBUFS,
+        libc::EBADEXEC | libc::EBADARCH | libc::ESHLIBVERS | libc::EBADMACHO => LinuxErrno::ENOEXEC,
+        libc::ENODATA => LinuxErrno::ENODATA,
+        libc::ENOSR => LinuxErrno::ENOSR,
+        libc::ENOSTR => LinuxErrno::ENOSTR,
+        libc::ETIME => LinuxErrno::ETIME,
+        // Non-positive or macOS-only values with no Linux equivalent.
+        _ => LinuxErrno::EIO,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn os_errno(_errno: i32) -> LinuxErrno {
+    LinuxErrno::EIO
+}
+
+/// Translates a host errno into its Linux value.
+#[cfg(not(target_os = "linux"))]
+fn linux_errno(errno: i32) -> LinuxErrno {
+    match errno {
+        libc::EDEADLK => LinuxErrno::EDEADLK,
+        libc::EAGAIN | libc::EPROCLIM => LinuxErrno::EAGAIN,
+        libc::EINPROGRESS => LinuxErrno::EINPROGRESS,
+        libc::EALREADY => LinuxErrno::EALREADY,
+        libc::ENOTSOCK => LinuxErrno::ENOTSOCK,
+        libc::EDESTADDRREQ => LinuxErrno::EDESTADDRREQ,
+        libc::EMSGSIZE => LinuxErrno::EMSGSIZE,
+        libc::EPROTOTYPE => LinuxErrno::EPROTOTYPE,
+        libc::ENOPROTOOPT => LinuxErrno::ENOPROTOOPT,
+        libc::EPROTONOSUPPORT => LinuxErrno::EPROTONOSUPPORT,
+        libc::ESOCKTNOSUPPORT => LinuxErrno::ESOCKTNOSUPPORT,
+        libc::EOPNOTSUPP => LinuxErrno::EOPNOTSUPP,
+        libc::EPFNOSUPPORT => LinuxErrno::EPFNOSUPPORT,
+        libc::EAFNOSUPPORT => LinuxErrno::EAFNOSUPPORT,
+        libc::EADDRINUSE => LinuxErrno::EADDRINUSE,
+        libc::EADDRNOTAVAIL => LinuxErrno::EADDRNOTAVAIL,
+        libc::ENETDOWN => LinuxErrno::ENETDOWN,
+        libc::ENETUNREACH => LinuxErrno::ENETUNREACH,
+        libc::ENETRESET => LinuxErrno::ENETRESET,
+        libc::ECONNABORTED => LinuxErrno::ECONNABORTED,
+        libc::ECONNRESET => LinuxErrno::ECONNRESET,
+        libc::ENOBUFS => LinuxErrno::ENOBUFS,
+        libc::EISCONN => LinuxErrno::EISCONN,
+        libc::ENOTCONN => LinuxErrno::ENOTCONN,
+        libc::ESHUTDOWN => LinuxErrno::ESHUTDOWN,
+        libc::ETOOMANYREFS => LinuxErrno::ETOOMANYREFS,
+        libc::ETIMEDOUT => LinuxErrno::ETIMEDOUT,
+        libc::ECONNREFUSED => LinuxErrno::ECONNREFUSED,
+        libc::ELOOP => LinuxErrno::ELOOP,
+        libc::ENAMETOOLONG => LinuxErrno::ENAMETOOLONG,
+        libc::EHOSTDOWN => LinuxErrno::EHOSTDOWN,
+        libc::EHOSTUNREACH => LinuxErrno::EHOSTUNREACH,
+        libc::ENOTEMPTY => LinuxErrno::ENOTEMPTY,
+        libc::EUSERS => LinuxErrno::EUSERS,
+        libc::EDQUOT => LinuxErrno::EDQUOT,
+        libc::ESTALE => LinuxErrno::ESTALE,
+        libc::EREMOTE => LinuxErrno::EREMOTE,
+        libc::ENOLCK => LinuxErrno::ENOLCK,
+        libc::ENOSYS => LinuxErrno::ENOSYS,
+        libc::EOVERFLOW => LinuxErrno::EOVERFLOW,
+        libc::ECANCELED => LinuxErrno::ECANCELED,
+        libc::EIDRM => LinuxErrno::EIDRM,
+        libc::ENOMSG => LinuxErrno::ENOMSG,
+        libc::EILSEQ => LinuxErrno::EILSEQ,
+        // Linux reports a missing extended attribute as ENODATA.
+        libc::ENOATTR => LinuxErrno::ENODATA,
+        libc::EBADMSG => LinuxErrno::EBADMSG,
+        libc::EMULTIHOP => LinuxErrno::EMULTIHOP,
+        libc::ENOLINK => LinuxErrno::ENOLINK,
+        libc::EPROTO => LinuxErrno::EPROTO,
+        libc::ENOTRECOVERABLE => LinuxErrno::ENOTRECOVERABLE,
+        libc::EOWNERDEAD => LinuxErrno::EOWNERDEAD,
+        // The remaining values in EPERM..=ERANGE match Linux.
+        libc::EPERM..=libc::ERANGE => LinuxErrno::from(errno),
+        _ => os_errno(errno),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_errno(errno: i32) -> LinuxErrno {
+    if errno > 0 {
+        LinuxErrno::from(errno)
+    } else {
+        LinuxErrno::EIO
+    }
+}
+
 impl Error {
+    /// Returns the Linux errno value to put in a FUSE reply.
     pub fn error_code(&self) -> i32 {
-        match self {
-            Error::System { error, .. } => error.raw_os_error().unwrap_or(libc::EINVAL),
-            Error::NodeId { .. } => libc::ENOENT,
-            Error::InvalidCString { .. } => libc::EINVAL,
-            Error::InvalidFileName { .. } => libc::EINVAL,
-            Error::Unsupported { .. } => libc::EOPNOTSUPP,
-            Error::DirNotOpened { .. } => libc::EBADF,
-            Error::InvalidAccMode { .. } => libc::EINVAL,
-            Error::FileNotOpened { .. } => libc::EBADF,
-            Error::InvalidFileHandle { .. } => libc::EBADF,
-            Error::DaxMapping { .. } => libc::EINVAL,
-            Error::InvalidDaxRange { .. } => libc::EINVAL,
-        }
+        let errno = match self {
+            Error::System { error, .. } => {
+                error.raw_os_error().map_or(LinuxErrno::EINVAL, linux_errno)
+            }
+            Error::NodeId { .. } => LinuxErrno::ENOENT,
+            Error::InvalidCString { .. } => LinuxErrno::EINVAL,
+            Error::InvalidFileName { .. } => LinuxErrno::EINVAL,
+            Error::Unsupported { .. } => LinuxErrno::EOPNOTSUPP,
+            Error::DirNotOpened { .. } => LinuxErrno::EBADF,
+            Error::InvalidAccMode { .. } => LinuxErrno::EINVAL,
+            Error::FileNotOpened { .. } => LinuxErrno::EBADF,
+            Error::InvalidFileHandle { .. } => LinuxErrno::EBADF,
+            Error::DaxMapping { .. } => LinuxErrno::EINVAL,
+            Error::InvalidDaxRange { .. } => LinuxErrno::EINVAL,
+        };
+        errno.raw()
     }
 }
 
@@ -161,3 +256,7 @@ pub trait Fuse {
     fuse_method!(remove_mapping, &[u8], ());
     fn set_dax_region(&mut self, dax_region: Box<dyn DaxRegion>);
 }
+
+#[cfg(test)]
+#[path = "fuse_test.rs"]
+mod tests;
