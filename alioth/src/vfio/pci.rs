@@ -17,8 +17,8 @@ use std::fs::File;
 use std::mem::size_of;
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock, Weak};
 
 use libc::{PROT_READ, PROT_WRITE};
 use parking_lot::{Mutex, RwLock};
@@ -43,7 +43,7 @@ use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfo, VfioRegionInfoFlag,
 };
 use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
-use crate::vfio::{Result, error};
+use crate::vfio::{PciConfigMirrorSpec, Result, VfioPciSpec, error};
 use crate::{align_down, align_up, mem, sys};
 
 fn round_up_range(range: &Range<u64>, page_shift: u32, max_end: u64) -> Range<u64> {
@@ -199,11 +199,29 @@ fn split_bar_ranges(mmaps: Vec<RegionMmap>, excluded: Vec<Range<u64>>) -> Vec<Ba
     slices
 }
 
+type ConfigRef<D> = OnceLock<Weak<PciPthConfig<D>>>;
+
+#[derive(Debug)]
+struct ConfigMirror<D> {
+    range: Range<u64>,
+    config: Arc<ConfigRef<D>>,
+}
+
+impl<D> Clone for ConfigMirror<D> {
+    fn clone(&self) -> Self {
+        ConfigMirror {
+            range: self.range.clone(),
+            config: self.config.clone(),
+        }
+    }
+}
+
 fn create_splitted_bar_region<I, M, D>(
     dev: Arc<VfioDev<D>>,
     region_info: RegionInfo,
     table_range: Range<u64>,
     pba_range: Range<u64>,
+    config_mirrors: Vec<ConfigMirror<D>>,
     msix_table: Arc<MsixTableMmio<I>>,
     msi_sender: Arc<M>,
 ) -> Result<MemRegion>
@@ -213,7 +231,10 @@ where
     D: Device,
 {
     let info = Arc::new(region_info.info);
-    let excluded = normalize_excluded_ranges([&table_range, &pba_range], info.size);
+    let raw_ranges = [&table_range, &pba_range]
+        .into_iter()
+        .chain(config_mirrors.iter().map(|mirror| &mirror.range));
+    let excluded = normalize_excluded_ranges(raw_ranges, info.size);
     let slices = split_bar_ranges(region_info.mmaps, excluded);
     if !slices.iter().any(|s| matches!(s, BarSlice::DevMem(_))) {
         log::warn!("{}: region {} is not mappable", dev.name, info.index);
@@ -241,6 +262,11 @@ where
         }
         match slice {
             BarSlice::Trapped(ex) => {
+                let config_mirrors = config_mirrors
+                    .iter()
+                    .filter(|mirror| ranges_overlap(&mirror.range, &ex))
+                    .cloned()
+                    .collect();
                 region
                     .ranges
                     .push(MemRange::Emulated(Arc::new(TrappedBarMmio {
@@ -249,6 +275,7 @@ where
                         msi_sender: msi_sender.clone(),
                         pba: Arc::new([]),
                         pba_range: pba_range.clone(),
+                        config_mirrors,
                         cdev: dev.clone(),
                         region: info.clone(),
                         region_start: ex.start,
@@ -280,6 +307,8 @@ fn create_bar_region<I, M, D>(
     msix_cap: Option<&MsixCap>,
     msix_table: Arc<MsixTableMmio<I>>,
     msi_sender: Arc<M>,
+    mirror_specs: &[PciConfigMirrorSpec],
+    config: &Arc<ConfigRef<D>>,
 ) -> Result<MemRegion>
 where
     I: IrqFd,
@@ -306,11 +335,49 @@ where
         (0..0, 0..0)
     };
 
+    let mut config_mirrors: Vec<ConfigMirror<D>> = Vec::with_capacity(mirror_specs.len());
+    for &mirror in mirror_specs {
+        let Some(end) = mirror
+            .start
+            .checked_add(u64::from(mirror.size))
+            .filter(|&end| end <= region_info.info.size)
+        else {
+            return error::InvalidConfigMirror {
+                mirror,
+                detail: "mirror range exceeds BAR size",
+            }
+            .fail();
+        };
+        let range = mirror.start..end;
+        if ranges_overlap(&range, &table_range) || ranges_overlap(&range, &pba_range) {
+            return error::InvalidConfigMirror {
+                mirror,
+                detail: "mirror range overlaps MSI-X table or PBA",
+            }
+            .fail();
+        }
+        if config_mirrors
+            .iter()
+            .any(|other| ranges_overlap(&range, &other.range))
+        {
+            return error::InvalidConfigMirror {
+                mirror,
+                detail: "mirror range overlaps another mirror",
+            }
+            .fail();
+        }
+        config_mirrors.push(ConfigMirror {
+            range,
+            config: config.clone(),
+        });
+    }
+
     create_splitted_bar_region(
         cdev,
         region_info,
         table_range,
         pba_range,
+        config_mirrors,
         msix_table,
         msi_sender,
     )
@@ -502,12 +569,17 @@ where
     }
 }
 
+#[derive(Debug, Default)]
+pub struct VfioPciDevOptions {
+    pub pci: VfioPciSpec,
+}
+
 #[derive(Debug)]
 pub struct VfioPciDev<M, D>
 where
     M: MsiSender,
 {
-    config: PciPthConfig<D>,
+    config: Arc<PciPthConfig<D>>,
     msix_table: Arc<MsixTableMmio<M::IrqFd>>,
 }
 
@@ -528,7 +600,7 @@ where
     }
 
     fn config(&self) -> &dyn PciConfig {
-        &self.config
+        &*self.config
     }
 
     fn reset(&self) -> pci::Result<()> {
@@ -548,6 +620,7 @@ where
         dev: D,
         msi_sender: M,
         notifier_reg: Option<R>,
+        opts: VfioPciDevOptions,
     ) -> Result<VfioPciDev<M, D>>
     where
         R: NotifierRegistry,
@@ -559,6 +632,20 @@ where
         let msi_sender = Arc::new(msi_sender);
 
         let region_config = Arc::new(cdev.dev.get_region_info(VfioPciRegion::CONFIG.raw())?.info);
+
+        let config_mirrors = opts.pci.config_mirrors;
+        for &mirror in &config_mirrors {
+            let detail = if mirror.bar >= 6 {
+                "BAR index must be 0..6"
+            } else if mirror.size == 0 {
+                "mirror size must be non-zero"
+            } else if u64::from(mirror.size) > region_config.size {
+                "mirror size exceeds PCI config space size"
+            } else {
+                continue;
+            };
+            return error::InvalidConfigMirror { mirror, detail }.fail();
+        }
 
         let pci_command = Command::IO | Command::MEM | Command::BUS_MASTER | Command::INTX_DISABLE;
         cdev.dev.write(
@@ -710,11 +797,24 @@ where
         let mut bars = [const { PciBar::Empty }; 6];
         let bar_vals = dev_header.bars;
         dev_header.bars = [0; 6];
+        let config_ref = Arc::new(OnceLock::new());
 
         for index in VfioPciRegion::BAR0.raw()..=VfioPciRegion::BAR5.raw() {
             let region_info = cdev.dev.get_region_info(index)?;
             let region_size = region_info.info.size;
+            let bar_mirrors: Vec<_> = config_mirrors
+                .iter()
+                .filter(|mirror| u32::from(mirror.bar) == index)
+                .copied()
+                .collect();
             if region_size == 0 {
+                if let Some(&mirror) = bar_mirrors.first() {
+                    return error::InvalidConfigMirror {
+                        mirror,
+                        detail: "target BAR is empty",
+                    }
+                    .fail();
+                }
                 continue;
             }
             let bar_val = bar_vals[index as usize];
@@ -724,6 +824,13 @@ where
                 None => vec![],
             };
             if is_io {
+                if let Some(&mirror) = bar_mirrors.first() {
+                    return error::InvalidConfigMirror {
+                        mirror,
+                        detail: "target BAR is a port IO BAR",
+                    }
+                    .fail();
+                }
                 if !region_info.mmaps.is_empty() {
                     log::warn!(
                         "{}: BAR {index}: ignoring {} mmap areas of a port IO BAR",
@@ -756,6 +863,8 @@ where
                 msix_cap.as_ref(),
                 msix_table.clone(),
                 msi_sender.clone(),
+                &bar_mirrors,
+                &config_ref,
             )?;
             if let Some(registry) = &notifier_reg
                 && !notifiers.is_empty()
@@ -789,14 +898,16 @@ where
             bars[index as usize] = PciBar::Mem(Arc::new(region));
         }
 
-        Ok(VfioPciDev {
-            config: PciPthConfig {
-                header: EmulatedHeader::new(ConfigHeader::Device(dev_header), bars),
-                extra: extra_areas,
-                dev: cdev,
-            },
-            msix_table,
-        })
+        let config = Arc::new(PciPthConfig {
+            header: EmulatedHeader::new(ConfigHeader::Device(dev_header), bars),
+            extra: extra_areas,
+            dev: cdev,
+        });
+        // The mirrors live in the BARs owned by `config`, so they only get a
+        // weak reference to it to avoid a reference cycle.
+        let _ = config_ref.set(Arc::downgrade(&config));
+
+        Ok(VfioPciDev { config, msix_table })
     }
 
     fn reset(&self) -> Result<()> {
@@ -824,6 +935,7 @@ where
     #[allow(dead_code)]
     pba: Arc<[AtomicU64]>, // TODO
     pba_range: Range<u64>,
+    config_mirrors: Vec<ConfigMirror<D>>,
     cdev: Arc<VfioDev<D>>,
     region: Arc<VfioRegionInfo>,
     region_start: u64,
@@ -835,6 +947,12 @@ where
     M: MsiSender,
     D: Device,
 {
+    fn find_config_mirror(&self, access: &Range<u64>) -> Option<&ConfigMirror<D>> {
+        self.config_mirrors
+            .iter()
+            .find(|mirror| ranges_overlap(access, &mirror.range))
+    }
+
     fn enable_irqfd(&self, index: usize) -> Result<()> {
         let mut entries = self.table.entries.write();
         let Some(entry) = entries.get_mut(index) else {
@@ -899,6 +1017,20 @@ where
         let access = addr..end;
         let name = &self.cdev.name;
 
+        if let Some(mirror) = self.find_config_mirror(&access) {
+            if addr < mirror.range.start || end > mirror.range.end {
+                log::warn!(
+                    "{name}: ignoring read straddling PCI config mirror at {addr:#x}, size={size}",
+                );
+                return Ok(0);
+            }
+            let Some(config) = mirror.config.get().and_then(Weak::upgrade) else {
+                log::error!("{name}: PCI config mirror target is unavailable");
+                return Ok(0);
+            };
+            return config.read(addr - mirror.range.start, size);
+        }
+
         if ranges_overlap(&access, &self.table_range) {
             if addr < self.table_range.start || end > self.table_range.end {
                 log::warn!(
@@ -921,6 +1053,20 @@ where
         let end = addr + u64::from(size);
         let access = addr..end;
         let name = &self.cdev.name;
+
+        if let Some(mirror) = self.find_config_mirror(&access) {
+            if addr < mirror.range.start || end > mirror.range.end {
+                log::warn!(
+                    "{name}: ignoring write straddling PCI config mirror at {addr:#x}, size={size}, val={val:#x}",
+                );
+                return Ok(Action::None);
+            }
+            let Some(config) = mirror.config.get().and_then(Weak::upgrade) else {
+                log::error!("{name}: PCI config mirror target is unavailable");
+                return Ok(Action::None);
+            };
+            return config.write(addr - mirror.range.start, size, val);
+        }
 
         if ranges_overlap(&access, &self.table_range) {
             if addr < self.table_range.start || end > self.table_range.end {
