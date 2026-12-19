@@ -58,6 +58,10 @@ impl Group {
         self.container = None;
         Ok(())
     }
+
+    pub fn container(&self) -> Option<&Container> {
+        self.container.as_deref()
+    }
 }
 
 impl Drop for Group {

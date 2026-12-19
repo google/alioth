@@ -12,7 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::vfio::{VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioUserSpec};
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+use assert_matches::assert_matches;
+
+use crate::vfio::{
+    self, Error, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec,
+    VfioLegacyDeviceSpec, VfioUserSpec,
+};
 
 #[test]
 fn test_vfio_specs_deserialization() {
@@ -45,8 +54,65 @@ fn test_vfio_specs_deserialization() {
         "/dev/vfio/vfio"
     );
 
+    // VfioLegacyDeviceSpec (explicit group and auto-resolved group)
+    let legacy_aco = "device=0000:06:0d.0,group=/dev/vfio/12,container=c0";
+    let legacy_spec: VfioLegacyDeviceSpec = serde_aco::from_arg(legacy_aco).unwrap();
+    assert_eq!(&*legacy_spec.device, "0000:06:0d.0");
+    assert_eq!(
+        legacy_spec.group.as_deref(),
+        Some(Path::new("/dev/vfio/12"))
+    );
+    assert_eq!(legacy_spec.container.as_deref(), Some("c0"));
+
+    let legacy_auto: VfioLegacyDeviceSpec = serde_aco::from_arg("device=0000:06:0e.0").unwrap();
+    assert_eq!(&*legacy_auto.device, "0000:06:0e.0");
+    assert!(legacy_auto.group.is_none());
+    assert!(legacy_auto.container.is_none());
+
     // VfioUserSpec
     let user_aco = "socket=/tmp/vfio-user.sock";
     let user_spec: VfioUserSpec = serde_aco::from_arg(user_aco).unwrap();
     assert_eq!(user_spec.socket.to_str().unwrap(), "/tmp/vfio-user.sock");
+}
+
+#[test]
+fn test_vfio_group_dev_id_resolves_symlinks_and_rejects_regular_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("group_link");
+    symlink("/dev/null", &link).unwrap();
+
+    let direct_id = vfio::vfio_group_dev_id(Path::new("/dev/null")).unwrap();
+    let symlink_id = vfio::vfio_group_dev_id(&link).unwrap();
+    assert_eq!(symlink_id, direct_id);
+
+    let regular = tmp.path().join("not_a_chardev");
+    fs::write(&regular, b"").unwrap();
+    assert_matches!(
+        vfio::vfio_group_dev_id(&regular),
+        Err(Error::AccessDevice { .. })
+    );
+}
+
+#[test]
+fn test_resolve_vfio_group_path_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs_pci = tmp.path().join("pci");
+    let dev_vfio = tmp.path().join("vfio");
+    let groups_dir = tmp.path().join("iommu_groups");
+
+    let dev0 = sysfs_pci.join("0000:06:0d.0");
+    let grp12 = groups_dir.join("12");
+    fs::create_dir_all(&dev0).unwrap();
+    fs::create_dir_all(&grp12).unwrap();
+    symlink(&grp12, dev0.join("iommu_group")).unwrap();
+    assert_eq!(
+        vfio::resolve_vfio_group_path_in(&sysfs_pci, &dev_vfio, "0000:06:0d.0").unwrap(),
+        dev_vfio.join("12")
+    );
+
+    // Missing iommu_group symlink returns System error.
+    assert_matches!(
+        vfio::resolve_vfio_group_path_in(&sysfs_pci, &dev_vfio, "0000:ff:00.0"),
+        Err(Error::System { .. })
+    );
 }

@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 #[cfg(target_os = "linux")]
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::ptr;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -67,7 +69,10 @@ use crate::vfio::user::conn::VfioUserSession;
 #[cfg(target_os = "linux")]
 use crate::vfio::user::device::{UpdateVfioUserMapping, VfioUserDevice};
 #[cfg(target_os = "linux")]
-use crate::vfio::{VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioUserSpec};
+use crate::vfio::{
+    self, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec,
+    VfioUserSpec,
+};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixStream;
 
@@ -110,6 +115,9 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[snafu(display("{name:?} does not exist"))]
     NotExist { name: Box<str> },
+    #[cfg(target_os = "linux")]
+    #[snafu(display("VFIO group {path:?} is already attached to another container"))]
+    VfioGroupContainerMismatch { path: Box<Path> },
     #[snafu(display("Unexpected state: {state:?}, want {want:?}"))]
     UnexpectedState { state: State, want: State },
 }
@@ -130,6 +138,8 @@ where
     pub vfio_ioases: Mutex<HashMap<Box<str>, Arc<Ioas>>>,
     #[cfg(target_os = "linux")]
     pub vfio_containers: Mutex<HashMap<Box<str>, Arc<Container>>>,
+    #[cfg(target_os = "linux")]
+    vfio_groups: Mutex<HashMap<u64, Arc<Group>>>,
 }
 
 pub type VirtioPciDev<H> = VirtioPciDevice<<<H as Hypervisor>::Vm as Vm>::MsiSender>;
@@ -172,6 +182,8 @@ where
             vfio_ioases: Mutex::new(HashMap::new()),
             #[cfg(target_os = "linux")]
             vfio_containers: Mutex::new(HashMap::new()),
+            #[cfg(target_os = "linux")]
+            vfio_groups: Mutex::new(HashMap::new()),
         };
 
         Ok(vm)
@@ -460,12 +472,37 @@ where
         }
     }
 
-    pub fn add_vfio_devs_in_group(&self, name: &str, spec: VfioGroupSpec) -> Result<()> {
-        let container = self.get_container(spec.container.as_deref())?;
-        let mut group = Group::new(&spec.path)?;
+    fn get_vfio_group(&self, path: &Path, container_name: Option<&str>) -> Result<Arc<Group>> {
+        let dev_id = vfio::vfio_group_dev_id(path)?;
+        let container = self.get_container(container_name)?;
+        let mut groups = self.vfio_groups.lock();
+        if let Some(group) = groups.get(&dev_id) {
+            if let Some(attached) = group.container()
+                && !ptr::eq(&*container, attached)
+            {
+                return error::VfioGroupContainerMismatch { path }.fail();
+            }
+            return Ok(group.clone());
+        }
+        let mut group = Group::new(path)?;
         group.attach(container, VfioIommu::TYPE1_V2)?;
-
         let group = Arc::new(group);
+        groups.insert(dev_id, group.clone());
+        Ok(group)
+    }
+
+    pub fn add_vfio_legacy_device(&self, name: Arc<str>, spec: VfioLegacyDeviceSpec) -> Result<()> {
+        let group_path = match spec.group {
+            Some(path) => path,
+            None => vfio::resolve_vfio_group_path(&spec.device)?.into_boxed_path(),
+        };
+        let group = self.get_vfio_group(&group_path, spec.container.as_deref())?;
+        let devfd = DevFd::new(group, &spec.device)?;
+        self.add_vfio_devfd(name, devfd)
+    }
+
+    pub fn add_vfio_devs_in_group(&self, name: &str, spec: VfioGroupSpec) -> Result<()> {
+        let group = self.get_vfio_group(&spec.path, spec.container.as_deref())?;
         for device in spec.devices {
             let devfd = DevFd::new(group.clone(), &device)?;
             let name = format!("{name}-{device}");

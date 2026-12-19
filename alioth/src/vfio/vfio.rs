@@ -21,11 +21,13 @@ pub mod pci;
 #[path = "user/user.rs"]
 pub mod user;
 
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde::Deserialize;
 use serde_aco::Help;
-use snafu::Snafu;
+use snafu::{ResultExt, Snafu};
 
 use crate::errors::{DebugTrace, trace_error};
 use crate::sys::vfio::VfioIommu;
@@ -59,6 +61,47 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Resolves symlinks on a VFIO group character device and returns its device ID (`st_rdev`).
+pub fn vfio_group_dev_id(path: &Path) -> Result<u64> {
+    let resolve = || -> io::Result<u64> {
+        let meta = fs::metadata(path)?;
+        if !meta.file_type().is_char_device() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("VFIO group path {path:?} is not a character device"),
+            ));
+        }
+        Ok(meta.rdev())
+    };
+    resolve().context(error::AccessDevice { path })
+}
+
+fn resolve_vfio_group_path_in(
+    sysfs_pci_dir: &Path,
+    dev_vfio_dir: &Path,
+    device: &str,
+) -> Result<PathBuf> {
+    let iommu_group_link = sysfs_pci_dir.join(device).join("iommu_group");
+    let target = fs::read_link(&iommu_group_link)?;
+    let Some(group_id) = target.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Invalid IOMMU group symlink target {target:?}"),
+        ))?;
+    };
+    Ok(dev_vfio_dir.join(group_id))
+}
+
+/// Resolves `/dev/vfio/<group>` for a host PCI device address from
+/// `/sys/bus/pci/devices/<device>/iommu_group`.
+pub fn resolve_vfio_group_path(device: &str) -> Result<PathBuf> {
+    resolve_vfio_group_path_in(
+        Path::new("/sys/bus/pci/devices"),
+        Path::new("/dev/vfio"),
+        device,
+    )
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]
 pub struct VfioCdevSpec {
     /// Path to a VFIO cdev, e.g. /dev/vfio/devices/vfio0.
@@ -76,6 +119,20 @@ pub struct VfioIoasSpec {
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]
+pub struct VfioLegacyDeviceSpec {
+    /// Host PCI device address, e.g. 0000:06:0d.0.
+    pub device: Box<str>,
+    /// Path to the VFIO group file, e.g. /dev/vfio/12.
+    /// Auto-detected from /sys/bus/pci/devices/<device>/iommu_group if omitted.
+    #[serde(default)]
+    pub group: Option<Box<Path>>,
+    /// Name of the container to which this device should be attached.
+    #[serde(default)]
+    pub container: Option<Box<str>>,
+}
+
+/// DEPRECATED: Use `VfioLegacyDeviceSpec` instead.
+#[derive(Debug, PartialEq, Eq, Deserialize, Help)]
 pub struct VfioGroupSpec {
     /// Path to a VFIO group file, e.g. /dev/vfio/12.
     pub path: Box<Path>,
@@ -83,6 +140,7 @@ pub struct VfioGroupSpec {
     #[serde(default)]
     pub devices: Vec<Box<str>>,
     /// Name of the container to which this device should be attached.
+    #[serde(default)]
     pub container: Option<Box<str>>,
 }
 
