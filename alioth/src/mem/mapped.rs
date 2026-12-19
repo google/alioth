@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_os = "linux")]
-use libc::{MADV_HUGEPAGE, MFD_CLOEXEC};
+use libc::{MADV_DONTDUMP, MADV_HUGEPAGE, MFD_CLOEXEC};
 use libc::{
     MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, MAP_SHARED, MS_ASYNC, PROT_READ, PROT_WRITE, c_void,
     madvise, mmap, msync, munmap,
@@ -101,6 +101,12 @@ impl ArcMemPages {
     #[cfg(target_os = "linux")]
     pub fn madvise_hugepage(&self) -> Result<()> {
         ffi!(unsafe { madvise(self.addr as *mut _, self.size, MADV_HUGEPAGE) })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn madvise_dontdump(&self) -> Result<()> {
+        ffi!(unsafe { madvise(self.addr as *mut _, self.size, MADV_DONTDUMP) })?;
         Ok(())
     }
 
