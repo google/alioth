@@ -280,7 +280,7 @@ bitfield! {
     #[repr(C)]
     pub struct MsixMsgCtrl(pub u16);
     impl Debug;
-    pub table_len, _ : 10, 0;
+    pub table_len, set_table_len: 10, 0;
     pub masked, set_masked: 14;
     pub enabled, set_enabled: 15;
 }
