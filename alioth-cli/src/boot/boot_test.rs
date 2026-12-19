@@ -29,7 +29,10 @@ use alioth::hv::CocoSpec;
 use alioth::loader::{Executable, PayloadSpec};
 use alioth::mem::{MemBackend, MemSpec};
 #[cfg(target_os = "linux")]
-use alioth::vfio::{VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioUserSpec};
+use alioth::vfio::{
+    VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec,
+    VfioUserSpec,
+};
 use alioth::virtio::dev::balloon::BalloonSpec;
 use alioth::virtio::dev::blk::BlkFileSpec;
 use alioth::virtio::dev::entropy::EntropySpec;
@@ -96,6 +99,11 @@ fn test_parse_args() {
         vfio_cdev: vec!["path=/dev/vfio/devices/vfio0,ioas=default".into()],
         #[cfg(target_os = "linux")]
         vfio_ioas: vec!["name=default,dev_iommu=/dev/iommu".into()],
+        #[cfg(target_os = "linux")]
+        vfio_legacy_device: vec![
+            "device=0000:06:0d.0,group=/dev/vfio/26,container=gpu_container".into(),
+            "device=0000:06:0e.0".into(),
+        ],
         #[cfg(target_os = "linux")]
         vfio_group: vec!["path=/dev/vfio/26,container=gpu_container,devices=id_gpus".into()],
         #[cfg(target_os = "linux")]
@@ -226,6 +234,19 @@ fn test_parse_args() {
             name: "gpu_container".into(),
             dev_vfio: Some(Path::new("/dev/vfio/vfio").into()),
         }],
+        #[cfg(target_os = "linux")]
+        vfio_legacy_device: vec![
+            VfioLegacyDeviceSpec {
+                device: "0000:06:0d.0".into(),
+                group: Some(Path::new("/dev/vfio/26").into()),
+                container: Some("gpu_container".into()),
+            },
+            VfioLegacyDeviceSpec {
+                device: "0000:06:0e.0".into(),
+                group: None,
+                container: None,
+            },
+        ],
         #[cfg(target_os = "linux")]
         vfio_group: vec![VfioGroupSpec {
             path: Path::new("/dev/vfio/26").into(),

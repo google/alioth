@@ -33,7 +33,10 @@ use alioth::hv::{CocoSpec, HvSpec, Hypervisor};
 use alioth::loader::{Executable, PayloadSpec};
 use alioth::mem::{MemBackend, MemSpec};
 #[cfg(target_os = "linux")]
-use alioth::vfio::{VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioUserSpec};
+use alioth::vfio::{
+    VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec,
+    VfioUserSpec,
+};
 #[cfg(target_os = "linux")]
 use alioth::virtio::DeviceId;
 use alioth::virtio::dev::balloon::BalloonSpec;
@@ -180,8 +183,14 @@ pub struct BootArgs {
     vfio_ioas: Vec<String>,
 
     #[cfg(target_os = "linux")]
-    #[arg(long, help(help_text::<VfioGroupSpec>(
+    #[arg(long, help(help_text::<VfioLegacyDeviceSpec>(
         "Assign a host PCI device to the guest using legacy VFIO API."
+    )))]
+    vfio_legacy_device: Vec<String>,
+
+    #[cfg(target_os = "linux")]
+    #[arg(long, help(help_text::<VfioGroupSpec>(
+        "DEPRECATED: Use --vfio-legacy-device instead. Assign host PCI devices in a VFIO group."
     )))]
     vfio_group: Vec<String>,
 
@@ -371,9 +380,17 @@ fn parse_args(mut args: BootArgs, objects: HashMap<&str, &str>) -> Result<VmSpec
         spec.vfio_container.push(param);
     }
     #[cfg(target_os = "linux")]
-    for arg in args.vfio_group {
+    for arg in args.vfio_legacy_device {
         let param = serde_aco::from_args(&arg, &objects).context(error::ParseArg { arg })?;
-        spec.vfio_group.push(param);
+        spec.vfio_legacy_device.push(param);
+    }
+    #[cfg(target_os = "linux")]
+    if !args.vfio_group.is_empty() {
+        eprintln!("--vfio-group is deprecated; please use --vfio-legacy-device instead");
+        for arg in args.vfio_group {
+            let param = serde_aco::from_args(&arg, &objects).context(error::ParseArg { arg })?;
+            spec.vfio_group.push(param);
+        }
     }
     #[cfg(target_os = "linux")]
     for arg in args.vfio_user {
@@ -490,6 +507,10 @@ fn create<H: Hypervisor>(hypervisor: &H, spec: VmSpec) -> Result<Machine<H>, ali
     #[cfg(target_os = "linux")]
     for container_spec in spec.vfio_container.into_iter() {
         vm.add_vfio_container(container_spec)?;
+    }
+    #[cfg(target_os = "linux")]
+    for (index, dev_spec) in spec.vfio_legacy_device.into_iter().enumerate() {
+        vm.add_vfio_legacy_device(format!("vfio-legacy-{index}").into(), dev_spec)?;
     }
     #[cfg(target_os = "linux")]
     for (index, group_spec) in spec.vfio_group.into_iter().enumerate() {

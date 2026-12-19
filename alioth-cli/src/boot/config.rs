@@ -20,7 +20,10 @@ use alioth::device::console::ConsoleSpec;
 use alioth::device::fw_cfg::FwCfgItemSpec;
 use alioth::loader::PayloadSpec;
 #[cfg(target_os = "linux")]
-use alioth::vfio::{VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioUserSpec};
+use alioth::vfio::{
+    VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec,
+    VfioUserSpec,
+};
 use alioth::virtio::dev::balloon::BalloonSpec;
 use alioth::virtio::dev::blk::BlkFileSpec;
 use alioth::virtio::dev::entropy::EntropySpec;
@@ -113,6 +116,8 @@ pub struct VmSpec {
     pub vfio_cdev: Vec<VfioCdevSpec>,
     #[cfg(target_os = "linux")]
     pub vfio_ioas: Vec<VfioIoasSpec>,
+    #[cfg(target_os = "linux")]
+    pub vfio_legacy_device: Vec<VfioLegacyDeviceSpec>,
     #[cfg(target_os = "linux")]
     pub vfio_group: Vec<VfioGroupSpec>,
     #[cfg(target_os = "linux")]
