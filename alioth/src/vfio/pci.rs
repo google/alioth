@@ -44,7 +44,7 @@ use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfo, VfioRegionInfoFlag,
 };
 use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
-use crate::vfio::{PciConfigMirrorSpec, Result, VfioPciSpec, error};
+use crate::vfio::{PciConfigMaskSpec, PciConfigMirrorSpec, Result, VfioPciSpec, error};
 use crate::{align_down, align_up, mem, sys};
 
 const PCI_CONFIG_HEADER_LEN: usize = 0x40;
@@ -447,6 +447,7 @@ where
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigBytePolicy {
     Passthrough,
+    ReadOnly,
     Zero,
     Fixed(u8),
 }
@@ -497,9 +498,14 @@ where
                     bytes[i] = b;
                     i += 1;
                 }
-                ConfigBytePolicy::Passthrough => {
+                ConfigBytePolicy::Passthrough | ConfigBytePolicy::ReadOnly => {
                     let run_start = i;
-                    while i < len && slice[i] == ConfigBytePolicy::Passthrough {
+                    while i < len
+                        && matches!(
+                            slice[i],
+                            ConfigBytePolicy::Passthrough | ConfigBytePolicy::ReadOnly
+                        )
+                    {
                         i += 1;
                     }
                     self.dev
@@ -823,6 +829,61 @@ fn filter_ext_caps(
             }
         }
     }
+}
+
+fn apply_config_masks(
+    masks: &[PciConfigMaskSpec],
+    config_size: u64,
+    emulated_caps: &[(u64, Box<dyn PciConfigArea>)],
+    policies: &mut [ConfigBytePolicy],
+) -> Result<()> {
+    for &mask in masks {
+        if usize::from(mask.start) < PCI_CONFIG_HEADER_LEN {
+            return error::InvalidConfigMask {
+                mask,
+                detail: "mask start must be >= 0x40",
+            }
+            .fail();
+        }
+        if mask.size == 0 {
+            return error::InvalidConfigMask {
+                mask,
+                detail: "mask size must be non-zero",
+            }
+            .fail();
+        }
+        let end = u64::from(mask.start)
+            .checked_add(u64::from(mask.size))
+            .filter(|&end| end <= config_size)
+            .ok_or_else(|| {
+                error::InvalidConfigMask {
+                    mask,
+                    detail: "mask range exceeds PCI config space size",
+                }
+                .build()
+            })?;
+        let range = u64::from(mask.start)..end;
+        if emulated_caps
+            .iter()
+            .any(|(off, cap)| ranges_overlap(&range, &(*off..*off + Mmio::size(&**cap))))
+        {
+            return error::InvalidConfigMask {
+                mask,
+                detail: "mask range overlaps emulated capability",
+            }
+            .fail();
+        }
+        for policy in &mut policies[usize::from(mask.start)..end as usize] {
+            if mask.readonly {
+                if *policy == ConfigBytePolicy::Passthrough {
+                    *policy = ConfigBytePolicy::ReadOnly;
+                }
+            } else {
+                *policy = ConfigBytePolicy::Zero;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn push_config_gap<D: Device>(
@@ -1179,6 +1240,13 @@ where
         }
 
         filter_ext_caps(&cdev.name, buf, &opts.pci.hide_ext_caps, &mut policies);
+
+        apply_config_masks(
+            &opts.pci.config_masks,
+            region_config.size,
+            &emulated_caps,
+            &mut policies,
+        )?;
 
         let mut extra_areas: MmioBus<Box<dyn PciConfigArea>> = MmioBus::new();
         emulated_caps.sort_by_key(|(offset, _)| *offset);
