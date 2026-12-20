@@ -20,8 +20,8 @@ use std::path::Path;
 use assert_matches::assert_matches;
 
 use crate::vfio::{
-    self, Error, PciConfigMirrorSpec, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec,
-    VfioLegacyDeviceSpec, VfioUserSpec,
+    self, Error, PciConfigMaskSpec, PciConfigMirrorSpec, VfioCdevSpec, VfioContainerSpec,
+    VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec, VfioUserSpec,
 };
 
 #[test]
@@ -36,11 +36,11 @@ fn test_vfio_specs_deserialization() {
     let objects = HashMap::from([
         (
             "id_pci_cdev",
-            "config_mirrors=id_cms_cdev,hide_caps=id_hc,hide_ext_caps=id_hec",
+            "config_mirrors=id_cms_cdev,hide_caps=id_hc,hide_ext_caps=id_hec,config_masks=id_masks",
         ),
         (
             "id_pci_legacy",
-            "config_mirrors=id_cms_legacy,hide_caps=0x05,hide_ext_caps=0x000b",
+            "config_mirrors=id_cms_legacy,hide_caps=0x05,hide_ext_caps=0x000b,config_masks=id_masks",
         ),
         ("id_cms_cdev", "id_cm_88000"),
         ("id_cms_legacy", "id_cm_1800,id_cm_88000"),
@@ -48,6 +48,9 @@ fn test_vfio_specs_deserialization() {
         ("id_cm_1800", "bar=0,start=0x1800,size=0x100"),
         ("id_hc", "0x01,0x14"),
         ("id_hec", "0x000b,0x0010"),
+        ("id_masks", "id_m1,id_m2"),
+        ("id_m1", "start=0x100,size=0x40"),
+        ("id_m2", "start=0x200,size=0x10,readonly=true"),
     ]);
     let cdev_mirror: VfioCdevSpec =
         serde_aco::from_args("path=/dev/vfio/devices/vfio0,pci=id_pci_cdev", &objects).unwrap();
@@ -61,6 +64,21 @@ fn test_vfio_specs_deserialization() {
     );
     assert_eq!(cdev_mirror.pci.hide_caps, vec![0x01, 0x14]);
     assert_eq!(cdev_mirror.pci.hide_ext_caps, vec![0x000b, 0x0010]);
+    assert_eq!(
+        cdev_mirror.pci.config_masks,
+        vec![
+            PciConfigMaskSpec {
+                start: 0x100,
+                size: 0x40,
+                readonly: false,
+            },
+            PciConfigMaskSpec {
+                start: 0x200,
+                size: 0x10,
+                readonly: true,
+            },
+        ]
+    );
 
     // VfioIoasSpec
     let ioas_aco = "name=ioas0,dev_iommu=/dev/iommu";
@@ -111,6 +129,7 @@ fn test_vfio_specs_deserialization() {
     );
     assert_eq!(legacy_spec.pci.hide_caps, vec![0x05]);
     assert_eq!(legacy_spec.pci.hide_ext_caps, vec![0x000b]);
+    assert_eq!(legacy_spec.pci.config_masks.len(), 2);
 
     let legacy_auto: VfioLegacyDeviceSpec = serde_aco::from_arg("device=0000:06:0e.0").unwrap();
     assert_eq!(&*legacy_auto.device, "0000:06:0e.0");
@@ -119,6 +138,7 @@ fn test_vfio_specs_deserialization() {
     assert!(legacy_auto.pci.config_mirrors.is_empty());
     assert!(legacy_auto.pci.hide_caps.is_empty());
     assert!(legacy_auto.pci.hide_ext_caps.is_empty());
+    assert!(legacy_auto.pci.config_masks.is_empty());
 
     // Help text exposes nested VfioPciSpec and PciConfigMirrorSpec sections.
     let cdev_help = serde_aco::help_text::<VfioCdevSpec>("vfio-cdev");

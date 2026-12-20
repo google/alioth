@@ -62,6 +62,11 @@ pub enum Error {
         mirror: PciConfigMirrorSpec,
         detail: &'static str,
     },
+    #[snafu(display("Invalid PCI config mask {mask:?}: {detail}"))]
+    InvalidConfigMask {
+        mask: PciConfigMaskSpec,
+        detail: &'static str,
+    },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -122,6 +127,17 @@ pub struct PciConfigMirrorSpec {
     pub size: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Help)]
+pub struct PciConfigMaskSpec {
+    /// Starting byte offset in PCI config space (>= 0x40).
+    pub start: u16,
+    /// Number of bytes to mask (> 0).
+    pub size: u16,
+    /// Pass reads through and drop writes instead of zeroing reads. [default: false]
+    #[serde(default)]
+    pub readonly: bool,
+}
+
 #[derive(Debug, Default, PartialEq, Eq, Deserialize, Help)]
 pub struct VfioPciSpec {
     /// BAR regions mirroring PCI config space (e.g. NVIDIA NV_PCFG).
@@ -133,6 +149,9 @@ pub struct VfioPciSpec {
     /// PCIe extended capability IDs (0x0000..=0xffff) to hide from the guest.
     #[serde(default)]
     pub hide_ext_caps: Vec<u16>,
+    /// PCI config space byte ranges to mask (zero or read-only).
+    #[serde(default)]
+    pub config_masks: Vec<PciConfigMaskSpec>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]

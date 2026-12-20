@@ -30,8 +30,8 @@ use alioth::loader::{Executable, PayloadSpec};
 use alioth::mem::{MemBackend, MemSpec};
 #[cfg(target_os = "linux")]
 use alioth::vfio::{
-    PciConfigMirrorSpec, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec,
-    VfioLegacyDeviceSpec, VfioPciSpec, VfioUserSpec,
+    PciConfigMaskSpec, PciConfigMirrorSpec, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec,
+    VfioIoasSpec, VfioLegacyDeviceSpec, VfioPciSpec, VfioUserSpec,
 };
 use alioth::virtio::dev::balloon::BalloonSpec;
 use alioth::virtio::dev::blk::BlkFileSpec;
@@ -120,7 +120,7 @@ fn test_parse_args() {
         #[cfg(target_os = "linux")]
         (
             "id_pci_cdev",
-            "config_mirrors=id_cms_cdev,hide_caps=0x01,hide_ext_caps=0x000b",
+            "config_mirrors=id_cms_cdev,hide_caps=0x01,hide_ext_caps=0x000b,config_masks=id_masks",
         ),
         #[cfg(target_os = "linux")]
         ("id_pci_legacy", "config_mirrors=id_cms_legacy"),
@@ -132,6 +132,10 @@ fn test_parse_args() {
         ("id_cm_88000", "bar=0,start=0x88000"),
         #[cfg(target_os = "linux")]
         ("id_cm_1800", "bar=0,start=0x1800,size=0x100"),
+        #[cfg(target_os = "linux")]
+        ("id_masks", "id_mask0"),
+        #[cfg(target_os = "linux")]
+        ("id_mask0", "start=0x200,size=0x10,readonly=true"),
     ]);
     let spec = parse_args(args, objects).unwrap();
     let want = VmSpec {
@@ -247,6 +251,11 @@ fn test_parse_args() {
                 }],
                 hide_caps: vec![0x01],
                 hide_ext_caps: vec![0x000b],
+                config_masks: vec![PciConfigMaskSpec {
+                    start: 0x200,
+                    size: 0x10,
+                    readonly: true,
+                }],
             },
         }],
         #[cfg(target_os = "linux")]
