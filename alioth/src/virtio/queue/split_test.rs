@@ -66,7 +66,8 @@ impl VirtQueueGuest for SplitQueue {
 
     fn get_used(&mut self, index: u16, _: &HashMap<u16, Vec<u16>>) -> Option<UsedDesc> {
         let used_idx = unsafe { &*self.used_hdr }.idx.load(Ordering::Acquire);
-        if !(index < used_idx || index - used_idx >= !(self.size - 1)) {
+        let delta = used_idx.wrapping_sub(index);
+        if delta == 0 || delta > self.size {
             return None;
         }
         let desc = unsafe { &mut *self.used_ring.offset((index % self.size) as isize) };
@@ -431,4 +432,37 @@ fn desc_out_of_indirect_table() {
         q.get_avail(0, &ram),
         Err(Error::InvalidDescriptor { id: 1, .. })
     );
+}
+
+#[rstest]
+#[case::empty(0, 0, false)]
+#[case::empty_at_max(u16::MAX, u16::MAX, false)]
+#[case::one_entry(0, 1, true)]
+#[case::full_ring(0, 4, true)]
+#[case::wrap_one(u16::MAX, 0, true)]
+#[case::wrap_full(u16::MAX - 1, 2, true)]
+#[case::overflow_no_wrap(0, 5, false)]
+#[case::overflow_max(0, u16::MAX, false)]
+#[case::overflow_wrap(u16::MAX - 1, 3, false)]
+#[case::behind(10, 9, false)]
+fn avail_index_window(#[case] index: u16, #[case] avail: u16, #[case] expected: bool) {
+    let ram_bus = fixture_ram_bus();
+    let queues = fixture_queues(1);
+    let ram = ram_bus.load();
+    let reg = &queues[0];
+    reg.size.store(4, Ordering::Relaxed);
+    let q = SplitQueue::new(reg, &ram, false).unwrap().unwrap();
+
+    *unsafe { &mut *q.desc } = desc(DATA_ADDR, 1, DescFlag::empty(), 0);
+    for slot in 0..4 {
+        *unsafe { &mut *q.avail_ring.add(slot) } = 0;
+    }
+    unsafe { &*q.avail_hdr }.idx.store(avail, Ordering::Release);
+
+    assert_eq!(q.desc_avail(index), expected);
+    if expected {
+        assert_matches!(q.get_avail(index, &ram), Ok(Some(c)) if c.id == 0);
+    } else {
+        assert_matches!(q.get_avail(index, &ram), Ok(None));
+    }
 }

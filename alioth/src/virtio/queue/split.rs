@@ -190,8 +190,8 @@ impl VirtQueue for SplitQueue {
     }
 
     fn desc_avail(&self, index: u16) -> bool {
-        let avail_index = self.avail_index();
-        index < avail_index || index - avail_index >= !(self.size - 1)
+        let delta = self.avail_index().wrapping_sub(index);
+        delta > 0 && delta <= self.size
     }
 
     fn get_avail<'m>(&self, index: Self::Index, ram: &'m Ram) -> Result<Option<DescChain<'m>>> {
