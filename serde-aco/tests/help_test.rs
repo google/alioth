@@ -229,6 +229,124 @@ Outer config
 }
 
 #[test]
+fn test_nested_enum_inlined_struct_variant_help_text() {
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    struct Placement {
+        /// Parent bridge
+        parent: Option<String>,
+        /// Slot number
+        slot: Option<u8>,
+    }
+
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    struct PciTransportSpec {
+        /// Bus placement
+        placement: Placement,
+    }
+
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    struct ExtraOpt {
+        /// Option value
+        val: u32,
+    }
+
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    enum Transport {
+        /// PCI transport
+        #[serde(alias = "pci")]
+        Pci(PciTransportSpec),
+        /// Inline struct variant
+        #[serde(alias = "custom")]
+        Custom {
+            /// Nested option
+            extra: ExtraOpt,
+        },
+    }
+
+    #[derive(Help)]
+    #[allow(dead_code)]
+    struct DeviceSpec {
+        /// Device transport
+        transport: Transport,
+    }
+
+    let expected = "\
+Device config
+* transport=<Transport>
+  - transport\tDevice transport
+# Transport
+  * pci,placement=<Placement>
+    PCI transport
+    - placement\tBus placement
+  * custom,extra=<ExtraOpt>
+    Inline struct variant
+    - extra\tNested option
+# Placement
+  * parent=<string>,slot=<integer>
+    - parent\tParent bridge
+    - slot  \tSlot number
+# ExtraOpt
+  * val=<integer>
+    - val\tOption value";
+    assert_eq!(
+        serde_aco::help_text::<DeviceSpec>("Device config"),
+        expected
+    );
+}
+
+#[test]
+fn test_nested_flattened_enum_extra_help() {
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    struct Endpoint {
+        /// Host address
+        host: String,
+    }
+
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    enum Addr {
+        /// Remote endpoint
+        #[serde(alias = "remote")]
+        Remote(Endpoint),
+        /// Local socket path
+        #[serde(alias = "local")]
+        Local(PathBuf),
+    }
+
+    #[derive(Help)]
+    #[allow(dead_code)]
+    struct Backend {
+        #[serde_aco(flatten)]
+        addr: Addr,
+    }
+
+    #[derive(Help)]
+    #[allow(dead_code)]
+    struct Wrapper {
+        /// Backend config
+        backend: Backend,
+    }
+
+    let expected = "\
+Wrapper config
+* backend=<Backend>
+  - backend\tBackend config
+# Backend
+  * (remote=<Endpoint>|local=<string>)
+    - remote\tRemote endpoint
+    - local \tLocal socket path
+# Endpoint
+  * host=<string>
+    - host\tHost address";
+    assert_eq!(serde_aco::help_text::<Wrapper>("Wrapper config"), expected);
+}
+
+#[test]
 fn test_enum_help_text_variants() {
     #[derive(Deserialize, Help)]
     #[allow(dead_code)]
