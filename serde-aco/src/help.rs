@@ -133,25 +133,44 @@ fn add_value_type(s: &mut String, v: &TypedHelp) {
     s.push_str(type_s);
 }
 
-fn add_extra_help<'a>(extra: &mut ExtraHelp<'a>, v: &'a TypedHelp) {
-    let v = match v {
-        TypedHelp::Array(t) => t,
-        TypedHelp::Option(t) => t,
-        _ => v,
-    };
-    let (TypedHelp::Enum {
-        name,
-        variants: fields,
-    }
-    | TypedHelp::Struct { name, fields }) = v
-    else {
-        return;
-    };
-    if extra.types.insert(name) {
-        extra.helps.push(v);
-        for f in fields.iter() {
-            add_extra_help(extra, &f.ty);
+fn add_field_extra_help<'a>(extra: &mut ExtraHelp<'a>, f: &'a FieldHelp) {
+    if f.ident.is_empty() {
+        let TypedHelp::Enum { variants, .. } = &f.ty else {
+            unreachable!();
+        };
+        for variant in variants.iter() {
+            add_field_extra_help(extra, variant);
         }
+    } else {
+        add_extra_help(extra, &f.ty);
+    }
+}
+
+fn add_extra_help<'a>(extra: &mut ExtraHelp<'a>, mut v: &'a TypedHelp) {
+    while let TypedHelp::Array(t) | TypedHelp::Option(t) = v {
+        v = t;
+    }
+    match v {
+        TypedHelp::Struct { name, fields } if extra.types.insert(name) => {
+            extra.helps.push(v);
+            for f in fields.iter() {
+                add_field_extra_help(extra, f);
+            }
+        }
+        TypedHelp::Enum { name, variants } if extra.types.insert(name) => {
+            extra.helps.push(v);
+            for variant in variants.iter() {
+                match &variant.ty {
+                    TypedHelp::Struct { fields, .. } => {
+                        for f in fields.iter() {
+                            add_field_extra_help(extra, f);
+                        }
+                    }
+                    ty => add_extra_help(extra, ty),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
