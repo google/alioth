@@ -85,9 +85,10 @@ impl VmInner {
     fn update_routing_table(&self, table: &HashMap<u32, KvmMsiEntryData>) -> Result<(), KvmError> {
         let pin_map = self.pin_map.load(Ordering::Acquire);
         #[cfg(target_arch = "x86_64")]
-        let (irqchip, max_pin) = (KVM_IRQCHIP_IOAPIC, 24);
+        let irqchip = KVM_IRQCHIP_IOAPIC;
         #[cfg(target_arch = "aarch64")]
-        let (irqchip, max_pin) = (0, 32);
+        let irqchip = 0;
+        let max_pin = MIN_MSI_GSI;
         let pin_mask = u32::MAX >> (32 - max_pin);
         let num_pins = (pin_map & pin_mask).count_ones() as usize;
         let num_msis = table.values().filter(|e| !e.masked).count();
@@ -336,7 +337,11 @@ impl IrqFd for KvmIrqFd {
     }
 }
 
-const MAX_GSI_ROUTES: usize = 256;
+const MAX_GSI_ROUTES: u32 = 256;
+#[cfg(target_arch = "aarch64")]
+const MIN_MSI_GSI: u32 = 32;
+#[cfg(not(target_arch = "aarch64"))]
+const MIN_MSI_GSI: u32 = 24;
 
 #[derive(Debug)]
 pub struct KvmMsiSender {
@@ -372,10 +377,9 @@ impl MsiSender for KvmMsiSender {
         };
         let mut table = self.vm.msi_table.write();
         let mut allocated_gsi = None;
-        for _ in 0..(MAX_GSI_ROUTES - 24) {
-            let gsi = self.vm.next_msi_gsi.fetch_add(1, Ordering::AcqRel)
-                % (MAX_GSI_ROUTES as u32 - 24)
-                + 24;
+        let gsi_range = MAX_GSI_ROUTES - MIN_MSI_GSI;
+        for _ in 0..gsi_range {
+            let gsi = self.vm.next_msi_gsi.fetch_add(1, Ordering::AcqRel) % gsi_range + MIN_MSI_GSI;
             let new_entry = KvmMsiEntryData {
                 #[cfg(target_arch = "aarch64")]
                 devid: self.devid,
@@ -505,6 +509,9 @@ impl Vm for KvmVm {
     }
 
     fn create_irq_sender(&self, pin: u8) -> Result<Self::IrqSender, Error> {
+        if u32::from(pin) >= MIN_MSI_GSI {
+            return Err(std::io::ErrorKind::InvalidInput.into()).context(error::CreateIrq { pin });
+        }
         let pin_flag = 1 << pin;
         if self.vm.pin_map.fetch_or(pin_flag, Ordering::AcqRel) & pin_flag == pin_flag {
             return Err(std::io::ErrorKind::AlreadyExists.into()).context(error::CreateIrq { pin });
