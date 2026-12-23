@@ -17,8 +17,8 @@ use std::fs::File;
 use std::mem::size_of;
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, OnceLock, Weak};
 
 use libc::{PROT_READ, PROT_WRITE};
 use parking_lot::{Mutex, RwLock};
@@ -43,16 +43,20 @@ use crate::sys::vfio::{
     VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfo, VfioRegionInfoFlag,
 };
 use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
-use crate::vfio::{Result, error};
+use crate::vfio::{PciConfigMirrorSpec, Result, VfioPciSpec, error};
 use crate::{align_down, align_up, mem, sys};
 
-fn round_up_range(range: Range<usize>, page_shift: u32, max_end: usize) -> Range<usize> {
+fn round_up_range(range: &Range<u64>, page_shift: u32, max_end: u64) -> Range<u64> {
     if range.is_empty() {
         return 0..0;
     }
     let start = align_down!(range.start, page_shift).min(max_end);
     let end = align_up!(range.end, page_shift).min(max_end);
     if start < end { start..end } else { 0..0 }
+}
+
+fn ranges_overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+    !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
 }
 
 fn create_mapped_bar_pages(
@@ -115,75 +119,108 @@ where
     MemRange::Emulated(Arc::new(pth))
 }
 
-fn normalize_msix_excluded(
-    table_range: &Range<usize>,
-    pba_range: &Range<usize>,
-    region_size: usize,
-) -> Vec<Range<usize>> {
+fn normalize_excluded_ranges(raw_ranges: &[&Range<u64>], region_size: u64) -> Vec<Range<u64>> {
     let page_shift = sys::host_page_size().trailing_zeros();
-    let mut ranges: Vec<Range<usize>> = [
-        round_up_range(table_range.clone(), page_shift, region_size),
-        round_up_range(pba_range.clone(), page_shift, region_size),
-    ]
-    .into_iter()
-    .filter(|r| !r.is_empty())
-    .collect();
+    let mut ranges: Vec<Range<u64>> = raw_ranges
+        .iter()
+        .map(|r| round_up_range(r, page_shift, region_size))
+        .filter(|r| !r.is_empty())
+        .collect();
     ranges.sort_by_key(|r| r.start);
-    if ranges.len() == 2 && ranges[1].start <= ranges[0].end {
-        let end = max(ranges[0].end, ranges[1].end);
-        ranges[0].end = end;
-        ranges.pop();
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && range.start <= last.end
+        {
+            last.end = max(last.end, range.end);
+        } else {
+            merged.push(range);
+        }
     }
-    ranges
+    merged
 }
 
-fn subtract_excluded_ranges(mmaps: Vec<RegionMmap>, excluded: &[Range<usize>]) -> Vec<RegionMmap> {
-    let mut slices = Vec::with_capacity(mmaps.len());
+enum BarSlice {
+    DevMem(RegionMmap),
+    Trapped(Range<u64>),
+}
+
+impl BarSlice {
+    fn start(&self) -> u64 {
+        match self {
+            BarSlice::DevMem(m) => m.offset,
+            BarSlice::Trapped(r) => r.start,
+        }
+    }
+}
+
+fn split_bar_ranges(mmaps: Vec<RegionMmap>, excluded: Vec<Range<u64>>) -> Vec<BarSlice> {
+    let mut slices = Vec::with_capacity(mmaps.len() + excluded.len());
     for m in mmaps {
         let mut cur_off = m.offset;
         let cur_end = m.offset + m.size;
         let mut cur_fd_off = m.fd_offset;
-        for ex in excluded {
-            let ex_start = ex.start as u64;
-            let ex_end = ex.end as u64;
-            if ex_end <= cur_off {
+        for ex in &excluded {
+            if ex.end <= cur_off {
                 continue;
             }
-            if ex_start >= cur_end {
+            if ex.start >= cur_end {
                 break;
             }
-            if ex_start > cur_off {
-                slices.push(RegionMmap {
+            if ex.start > cur_off {
+                slices.push(BarSlice::DevMem(RegionMmap {
                     offset: cur_off,
-                    size: ex_start - cur_off,
+                    size: ex.start - cur_off,
                     fd_offset: cur_fd_off,
                     fd: m.fd.clone(),
-                });
+                }));
             }
-            if ex_end >= cur_end {
+            if ex.end >= cur_end {
                 cur_off = cur_end;
                 break;
             }
-            cur_fd_off += ex_end - cur_off;
-            cur_off = ex_end;
+            cur_fd_off += ex.end - cur_off;
+            cur_off = ex.end;
         }
         if cur_off < cur_end {
-            slices.push(RegionMmap {
+            slices.push(BarSlice::DevMem(RegionMmap {
                 offset: cur_off,
                 size: cur_end - cur_off,
                 fd_offset: cur_fd_off,
                 fd: m.fd,
-            });
+            }));
         }
     }
+    slices.extend(excluded.into_iter().map(BarSlice::Trapped));
+    slices.sort_by_key(BarSlice::start);
     slices
+}
+
+type ConfigRef<D> = OnceLock<Weak<PciPthConfig<D>>>;
+
+#[derive(Debug)]
+struct ConfigMirror<D> {
+    range: Range<u64>,
+    readonly: bool,
+    config: Arc<ConfigRef<D>>,
+}
+
+impl<D> Clone for ConfigMirror<D> {
+    fn clone(&self) -> Self {
+        ConfigMirror {
+            range: self.range.clone(),
+            readonly: self.readonly,
+            config: self.config.clone(),
+        }
+    }
 }
 
 fn create_splitted_bar_region<I, M, D>(
     dev: Arc<VfioDev<D>>,
     region_info: RegionInfo,
-    table_range: Range<usize>,
-    pba_range: Range<usize>,
+    table_range: Range<u64>,
+    pba_range: Range<u64>,
+    config_mirror: Option<ConfigMirror<D>>,
     msix_table: Arc<MsixTableMmio<I>>,
     msi_sender: Arc<M>,
 ) -> Result<MemRegion>
@@ -193,9 +230,12 @@ where
     D: Device,
 {
     let info = Arc::new(region_info.info);
-    let msix_excluded = normalize_msix_excluded(&table_range, &pba_range, info.size as usize);
-    let dev_mem_slices = subtract_excluded_ranges(region_info.mmaps, &msix_excluded);
-    if dev_mem_slices.is_empty() {
+    let mirror_range = config_mirror
+        .as_ref()
+        .map_or(0..0, |mirror| mirror.range.clone());
+    let excluded = normalize_excluded_ranges(&[&table_range, &pba_range, &mirror_range], info.size);
+    let slices = split_bar_ranges(region_info.mmaps, excluded);
+    if !slices.iter().any(|s| matches!(s, BarSlice::DevMem(_))) {
         log::warn!("{}: region {} is not mappable", dev.name, info.index);
     }
 
@@ -209,54 +249,39 @@ where
     };
 
     let mut pos: u64 = 0;
-    let mut msix_iter = msix_excluded.into_iter().peekable();
-    let mut dev_mem_iter = dev_mem_slices.into_iter().peekable();
-    loop {
-        let next_is_msix = match (msix_iter.peek(), dev_mem_iter.peek()) {
-            (Some(msix), Some(dev_mem)) => (msix.start as u64) < dev_mem.offset,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
-        };
-        if next_is_msix {
-            let ex = msix_iter.next().unwrap();
-            let ex_start = ex.start as u64;
-            let ex_end = ex.end as u64;
-            if ex_start > pos {
-                region.ranges.push(create_emulated_range(
-                    dev.clone(),
-                    info.clone(),
-                    pos,
-                    ex_start - pos,
-                ));
+    for slice in slices {
+        let start = slice.start();
+        if start > pos {
+            region.ranges.push(create_emulated_range(
+                dev.clone(),
+                info.clone(),
+                pos,
+                start - pos,
+            ));
+        }
+        match slice {
+            BarSlice::Trapped(ex) => {
+                region
+                    .ranges
+                    .push(MemRange::Emulated(Arc::new(TrappedBarMmio {
+                        table: msix_table.clone(),
+                        table_range: table_range.clone(),
+                        msi_sender: msi_sender.clone(),
+                        pba: Arc::new([]),
+                        pba_range: pba_range.clone(),
+                        config_mirror: config_mirror.clone(),
+                        cdev: dev.clone(),
+                        region: info.clone(),
+                        region_start: ex.start,
+                        region_size: ex.end - ex.start,
+                    })));
+                pos = ex.end;
             }
-            region.ranges.push(MemRange::Emulated(Arc::new(MsixBarMmio {
-                table: msix_table.clone(),
-                table_range: table_range.clone(),
-                msi_sender: msi_sender.clone(),
-                pba: Arc::new([]),
-                pba_range: pba_range.clone(),
-                cdev: dev.clone(),
-                region: info.clone(),
-                region_start: ex.start,
-                region_size: ex.end - ex.start,
-            })));
-            pos = ex_end;
-        } else {
-            let slice = dev_mem_iter.next().unwrap();
-            if slice.offset > pos {
-                region.ranges.push(create_emulated_range(
-                    dev.clone(),
-                    info.clone(),
-                    pos,
-                    slice.offset - pos,
-                ));
+            BarSlice::DevMem(mmap) => {
+                let end = mmap.offset + mmap.size;
+                region.ranges.push(create_dev_mem_range(&dev, &info, mmap)?);
+                pos = end;
             }
-            let slice_end = slice.offset + slice.size;
-            region
-                .ranges
-                .push(create_dev_mem_range(&dev, &info, slice)?);
-            pos = slice_end;
         }
     }
     if pos < info.size {
@@ -272,44 +297,75 @@ where
 
 fn create_bar_region<I, M, D>(
     cdev: Arc<VfioDev<D>>,
-    index: u32,
     region_info: RegionInfo,
     msix_cap: Option<&MsixCap>,
     msix_table: Arc<MsixTableMmio<I>>,
     msi_sender: Arc<M>,
+    config_mirror: Option<(PciConfigMirrorSpec, Arc<ConfigRef<D>>)>,
 ) -> Result<MemRegion>
 where
     I: IrqFd,
     M: MsiSender<IrqFd = I>,
     D: Device,
 {
-    let (msix_table_offset, msix_pba_offset, msix_control) = if let Some(msix_cap) = msix_cap {
-        (msix_cap.table_offset, msix_cap.pba_offset, msix_cap.control)
+    let index = region_info.info.index;
+    let (table_range, pba_range) = if let Some(msix_cap) = msix_cap {
+        let num_msix_entries = msix_cap.control.table_len() as u64 + 1;
+        let table_offset = (msix_cap.table_offset.0 & !0b111) as u64;
+        let pba_offset = (msix_cap.pba_offset.0 & !0b111) as u64;
+        let table_range = if msix_cap.table_offset.bar() == index {
+            table_offset..(table_offset + size_of::<MsixTableEntry>() as u64 * num_msix_entries)
+        } else {
+            0..0
+        };
+        let pba_range = if msix_cap.pba_offset.bar() == index {
+            pba_offset..(pba_offset + (align_up!(num_msix_entries, 6) >> 3))
+        } else {
+            0..0
+        };
+        (table_range, pba_range)
     } else {
-        return create_splitted_bar_region(cdev, region_info, 0..0, 0..0, msix_table, msi_sender);
+        (0..0, 0..0)
     };
-    let num_msix_entries = msix_control.table_len() as usize + 1;
-    let table_offset = msix_table_offset.0 as usize & !0b111;
-    let pba_offset = msix_pba_offset.0 as usize & !0b111;
-    let table_range = table_offset..(table_offset + size_of::<MsixTableEntry>() * num_msix_entries);
-    let pba_range = pba_offset..(pba_offset + (align_up!(num_msix_entries, 6) >> 3));
 
-    if msix_table_offset.bar() == index && msix_pba_offset.bar() == index {
-        create_splitted_bar_region(
-            cdev,
-            region_info,
-            table_range,
-            pba_range,
-            msix_table,
-            msi_sender,
-        )
-    } else if msix_table_offset.bar() == index {
-        create_splitted_bar_region(cdev, region_info, table_range, 0..0, msix_table, msi_sender)
-    } else if msix_pba_offset.bar() == index {
-        create_splitted_bar_region(cdev, region_info, 0..0, pba_range, msix_table, msi_sender)
+    let config_mirror = if let Some((spec, config)) = config_mirror {
+        let end = spec
+            .start
+            .checked_add(u64::from(spec.size))
+            .filter(|&end| end <= region_info.info.size)
+            .ok_or_else(|| {
+                error::InvalidConfigMirror {
+                    mirror: spec,
+                    detail: "mirror range exceeds BAR size",
+                }
+                .build()
+            })?;
+        let range = spec.start..end;
+        if ranges_overlap(&range, &table_range) || ranges_overlap(&range, &pba_range) {
+            return error::InvalidConfigMirror {
+                mirror: spec,
+                detail: "mirror range overlaps MSI-X table or PBA",
+            }
+            .fail();
+        }
+        Some(ConfigMirror {
+            range,
+            readonly: spec.readonly,
+            config,
+        })
     } else {
-        create_splitted_bar_region(cdev, region_info, 0..0, 0..0, msix_table, msi_sender)
-    }
+        None
+    };
+
+    create_splitted_bar_region(
+        cdev,
+        region_info,
+        table_range,
+        pba_range,
+        config_mirror,
+        msix_table,
+        msi_sender,
+    )
 }
 
 #[derive(Debug)]
@@ -498,12 +554,17 @@ where
     }
 }
 
+#[derive(Debug, Default)]
+pub struct VfioPciDevOptions {
+    pub pci: VfioPciSpec,
+}
+
 #[derive(Debug)]
 pub struct VfioPciDev<M, D>
 where
     M: MsiSender,
 {
-    config: PciPthConfig<D>,
+    config: Arc<PciPthConfig<D>>,
     msix_table: Arc<MsixTableMmio<M::IrqFd>>,
 }
 
@@ -524,7 +585,7 @@ where
     }
 
     fn config(&self) -> &dyn PciConfig {
-        &self.config
+        &*self.config
     }
 
     fn reset(&self) -> pci::Result<()> {
@@ -544,6 +605,7 @@ where
         dev: D,
         msi_sender: M,
         notifier_reg: Option<R>,
+        opts: VfioPciDevOptions,
     ) -> Result<VfioPciDev<M, D>>
     where
         R: NotifierRegistry,
@@ -555,6 +617,37 @@ where
         let msi_sender = Arc::new(msi_sender);
 
         let region_config = Arc::new(cdev.dev.get_region_info(VfioPciRegion::CONFIG.raw())?.info);
+
+        if let Some(mirror) = opts.pci.config_mirror {
+            if mirror.bar >= 6 {
+                return error::InvalidConfigMirror {
+                    mirror,
+                    detail: "BAR index must be 0..6",
+                }
+                .fail();
+            }
+            if mirror.size == 0 {
+                return error::InvalidConfigMirror {
+                    mirror,
+                    detail: "mirror size must be non-zero",
+                }
+                .fail();
+            }
+            if u64::from(mirror.size) > region_config.size {
+                return error::InvalidConfigMirror {
+                    mirror,
+                    detail: "mirror size exceeds PCI config space size",
+                }
+                .fail();
+            }
+            if mirror.start.checked_add(u64::from(mirror.size)).is_none() {
+                return error::InvalidConfigMirror {
+                    mirror,
+                    detail: "mirror range overflows",
+                }
+                .fail();
+            }
+        }
 
         let pci_command = Command::IO | Command::MEM | Command::BUS_MASTER | Command::INTX_DISABLE;
         cdev.dev.write(
@@ -706,11 +799,27 @@ where
         let mut bars = [const { PciBar::Empty }; 6];
         let bar_vals = dev_header.bars;
         dev_header.bars = [0; 6];
+        let mut mirror_config_ref = None;
 
         for index in VfioPciRegion::BAR0.raw()..=VfioPciRegion::BAR5.raw() {
             let region_info = cdev.dev.get_region_info(index)?;
             let region_size = region_info.info.size;
+            let mut bar_mirror = None;
+            if let Some(spec) = opts.pci.config_mirror
+                && spec.bar == index as u8
+            {
+                let config_ref = Arc::new(OnceLock::new());
+                mirror_config_ref = Some(config_ref.clone());
+                bar_mirror = Some((spec, config_ref));
+            }
             if region_size == 0 {
+                if let Some((mirror, _)) = bar_mirror {
+                    return error::InvalidConfigMirror {
+                        mirror,
+                        detail: "target BAR is empty",
+                    }
+                    .fail();
+                }
                 continue;
             }
             let bar_val = bar_vals[index as usize];
@@ -720,6 +829,13 @@ where
                 None => vec![],
             };
             if is_io {
+                if let Some((mirror, _)) = bar_mirror {
+                    return error::InvalidConfigMirror {
+                        mirror,
+                        detail: "target BAR is a port IO BAR",
+                    }
+                    .fail();
+                }
                 if !region_info.mmaps.is_empty() {
                     log::warn!(
                         "{}: BAR {index}: ignoring {} mmap areas of a port IO BAR",
@@ -748,11 +864,11 @@ where
             }
             let mut region = create_bar_region(
                 cdev.clone(),
-                index,
                 region_info,
                 msix_cap.as_ref(),
                 msix_table.clone(),
                 msi_sender.clone(),
+                bar_mirror,
             )?;
             if let Some(registry) = &notifier_reg
                 && !notifiers.is_empty()
@@ -786,14 +902,16 @@ where
             bars[index as usize] = PciBar::Mem(Arc::new(region));
         }
 
-        Ok(VfioPciDev {
-            config: PciPthConfig {
-                header: EmulatedHeader::new(ConfigHeader::Device(dev_header), bars),
-                extra: extra_areas,
-                dev: cdev,
-            },
-            msix_table,
-        })
+        let config = Arc::new(PciPthConfig {
+            header: EmulatedHeader::new(ConfigHeader::Device(dev_header), bars),
+            extra: extra_areas,
+            dev: cdev,
+        });
+        if let Some(config_ref) = mirror_config_ref {
+            let _ = config_ref.set(Arc::downgrade(&config));
+        }
+
+        Ok(VfioPciDev { config, msix_table })
     }
 
     fn reset(&self) -> Result<()> {
@@ -811,23 +929,24 @@ where
 }
 
 #[derive(Debug)]
-struct MsixBarMmio<M, D>
+struct TrappedBarMmio<M, D>
 where
     M: MsiSender,
 {
     table: Arc<MsixTableMmio<M::IrqFd>>,
     msi_sender: Arc<M>,
-    table_range: Range<usize>,
+    table_range: Range<u64>,
     #[allow(dead_code)]
     pba: Arc<[AtomicU64]>, // TODO
-    pba_range: Range<usize>,
+    pba_range: Range<u64>,
+    config_mirror: Option<ConfigMirror<D>>,
     cdev: Arc<VfioDev<D>>,
     region: Arc<VfioRegionInfo>,
-    region_start: usize,
-    region_size: usize,
+    region_start: u64,
+    region_size: u64,
 }
 
-impl<M, D> MsixBarMmio<M, D>
+impl<M, D> TrappedBarMmio<M, D>
 where
     M: MsiSender,
     D: Device,
@@ -881,48 +1000,102 @@ where
     }
 }
 
-impl<M, D> Mmio for MsixBarMmio<M, D>
+impl<M, D> Mmio for TrappedBarMmio<M, D>
 where
     M: MsiSender,
     D: Device,
 {
     fn size(&self) -> u64 {
-        self.region_size as u64
+        self.region_size
     }
 
     fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
-        let offset = self.region_start + offset as usize;
+        let addr = self.region_start + offset;
+        let end = addr + u64::from(size);
+        let access = addr..end;
         let name = &self.cdev.name;
-        if offset < self.table_range.end && offset + size as usize > self.table_range.start {
-            let offset = offset - self.table_range.start;
-            self.table.read(offset as u64, size)
-        } else if self.pba_range.contains(&offset) {
-            log::error!("{name}: reading pba at {offset:#x}, size={size}: unimplemented",);
+
+        if let Some(mirror) = &self.config_mirror
+            && ranges_overlap(&access, &mirror.range)
+        {
+            if addr < mirror.range.start || end > mirror.range.end {
+                log::warn!(
+                    "{name}: ignoring read straddling PCI config mirror at {addr:#x}, size={size}",
+                );
+                return Ok(0);
+            }
+            let Some(config) = mirror.config.get().and_then(Weak::upgrade) else {
+                log::error!("{name}: PCI config mirror target is unavailable");
+                return Ok(0);
+            };
+            return config.read(addr - mirror.range.start, size);
+        }
+
+        if ranges_overlap(&access, &self.table_range) {
+            if addr < self.table_range.start || end > self.table_range.end {
+                log::warn!(
+                    "{name}: ignoring read straddling MSI-X table at {addr:#x}, size={size}",
+                );
+                return Ok(0);
+            }
+            self.table.read(addr - self.table_range.start, size)
+        } else if ranges_overlap(&access, &self.pba_range) {
+            log::error!("{name}: reading pba at {addr:#x}, size={size}: unimplemented",);
             Ok(0)
         } else {
-            log::trace!("{name}: emulated BAR read at {offset:#x}, size={size}",);
-            self.cdev.dev.read(&self.region, offset as u64, size)
+            log::trace!("{name}: emulated BAR read at {addr:#x}, size={size}",);
+            self.cdev.dev.read(&self.region, addr, size)
         }
     }
 
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
-        let offset = self.region_start + offset as usize;
+        let addr = self.region_start + offset;
+        let end = addr + u64::from(size);
+        let access = addr..end;
         let name = &self.cdev.name;
-        if offset < self.table_range.end && offset + size as usize > self.table_range.start {
-            let offset = offset - self.table_range.start;
-            if self.table.write_val(offset as u64, size, val)? {
-                self.enable_irqfd(offset / size_of::<MsixTableEntry>())
+
+        if let Some(mirror) = &self.config_mirror
+            && ranges_overlap(&access, &mirror.range)
+        {
+            if addr < mirror.range.start || end > mirror.range.end {
+                log::warn!(
+                    "{name}: ignoring write straddling PCI config mirror at {addr:#x}, size={size}, val={val:#x}",
+                );
+                return Ok(Action::None);
+            }
+            let cfg_offset = addr - mirror.range.start;
+            if mirror.readonly {
+                log::warn!(
+                    "{name}: ignoring write to read-only PCI config mirror at {addr:#x} (cfg {cfg_offset:#x}), size={size}, val={val:#x}",
+                );
+                return Ok(Action::None);
+            }
+            let Some(config) = mirror.config.get().and_then(Weak::upgrade) else {
+                log::error!("{name}: PCI config mirror target is unavailable");
+                return Ok(Action::None);
+            };
+            return config.write(cfg_offset, size, val);
+        }
+
+        if ranges_overlap(&access, &self.table_range) {
+            if addr < self.table_range.start || end > self.table_range.end {
+                log::warn!(
+                    "{name}: ignoring write straddling MSI-X table at {addr:#x}, size={size}, val={val:#x}",
+                );
+                return Ok(Action::None);
+            }
+            let table_off = addr - self.table_range.start;
+            if self.table.write_val(table_off, size, val)? {
+                self.enable_irqfd(table_off as usize / size_of::<MsixTableEntry>())
                     .box_trace(mem::error::Mmio)?;
             }
-        } else if self.pba_range.contains(&offset) {
+        } else if ranges_overlap(&access, &self.pba_range) {
             log::error!(
-                "{name}: writing pba at {offset:#x}, size={size}, val={val:#x}: unimplemented",
+                "{name}: writing pba at {addr:#x}, size={size}, val={val:#x}: unimplemented",
             );
         } else {
-            log::trace!("{name}: emulated BAR write at {offset:#x}, size={size}, val={val:#x}",);
-            self.cdev
-                .dev
-                .write(&self.region, offset as u64, size, val)?;
+            log::trace!("{name}: emulated BAR write at {addr:#x}, size={size}, val={val:#x}",);
+            self.cdev.dev.write(&self.region, addr, size, val)?;
         }
         Ok(Action::None)
     }

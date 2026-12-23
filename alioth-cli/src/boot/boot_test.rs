@@ -30,8 +30,8 @@ use alioth::loader::{Executable, PayloadSpec};
 use alioth::mem::{MemBackend, MemSpec};
 #[cfg(target_os = "linux")]
 use alioth::vfio::{
-    VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec,
-    VfioUserSpec,
+    PciConfigMirrorSpec, VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec,
+    VfioLegacyDeviceSpec, VfioPciSpec, VfioUserSpec,
 };
 use alioth::virtio::dev::balloon::BalloonSpec;
 use alioth::virtio::dev::blk::BlkFileSpec;
@@ -96,12 +96,13 @@ fn test_parse_args() {
         vsock: Some("uds,cid=3,path=vsock_3.sock".into()),
         balloon: Some("free_page_reporting=true".into()),
         #[cfg(target_os = "linux")]
-        vfio_cdev: vec!["path=/dev/vfio/devices/vfio0,ioas=default".into()],
+        vfio_cdev: vec!["path=/dev/vfio/devices/vfio0,ioas=default,pci=id_pci_cdev".into()],
         #[cfg(target_os = "linux")]
         vfio_ioas: vec!["name=default,dev_iommu=/dev/iommu".into()],
         #[cfg(target_os = "linux")]
         vfio_legacy_device: vec![
-            "device=0000:06:0d.0,group=/dev/vfio/26,container=gpu_container".into(),
+            "device=0000:06:0d.0,group=/dev/vfio/26,container=gpu_container,pci=id_pci_legacy"
+                .into(),
             "device=0000:06:0e.0".into(),
         ],
         #[cfg(target_os = "linux")]
@@ -116,6 +117,14 @@ fn test_parse_args() {
         ("id_topo", "smt=true,sockets=1,cores=8"),
         #[cfg(target_os = "linux")]
         ("id_gpus", "0000:06:0d.0,0000:06:0d.1"),
+        #[cfg(target_os = "linux")]
+        ("id_pci_cdev", "config_mirror=id_cm"),
+        #[cfg(target_os = "linux")]
+        ("id_pci_legacy", "config_mirror=id_cm_ro"),
+        #[cfg(target_os = "linux")]
+        ("id_cm", "bar=0,start=0x88000"),
+        #[cfg(target_os = "linux")]
+        ("id_cm_ro", "bar=0,start=0x88000,size=0x1000,readonly=true"),
     ]);
     let spec = parse_args(args, objects).unwrap();
     let want = VmSpec {
@@ -223,6 +232,14 @@ fn test_parse_args() {
         vfio_cdev: vec![VfioCdevSpec {
             path: Path::new("/dev/vfio/devices/vfio0").into(),
             ioas: Some("default".into()),
+            pci: VfioPciSpec {
+                config_mirror: Some(PciConfigMirrorSpec {
+                    bar: 0,
+                    start: 0x88000,
+                    size: 4096,
+                    readonly: false,
+                }),
+            },
         }],
         #[cfg(target_os = "linux")]
         vfio_ioas: vec![VfioIoasSpec {
@@ -240,11 +257,20 @@ fn test_parse_args() {
                 device: "0000:06:0d.0".into(),
                 group: Some(Path::new("/dev/vfio/26").into()),
                 container: Some("gpu_container".into()),
+                pci: VfioPciSpec {
+                    config_mirror: Some(PciConfigMirrorSpec {
+                        bar: 0,
+                        start: 0x88000,
+                        size: 0x1000,
+                        readonly: true,
+                    }),
+                },
             },
             VfioLegacyDeviceSpec {
                 device: "0000:06:0e.0".into(),
                 group: None,
                 container: None,
+                pci: VfioPciSpec::default(),
             },
         ],
         #[cfg(target_os = "linux")]

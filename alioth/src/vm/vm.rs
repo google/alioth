@@ -63,7 +63,7 @@ use crate::vfio::group::{DevFd, Group};
 #[cfg(target_os = "linux")]
 use crate::vfio::iommu::{Ioas, Iommu, UpdateIommuIoas};
 #[cfg(target_os = "linux")]
-use crate::vfio::pci::VfioPciDev;
+use crate::vfio::pci::{VfioPciDev, VfioPciDevOptions};
 #[cfg(target_os = "linux")]
 use crate::vfio::user::conn::VfioUserSession;
 #[cfg(target_os = "linux")]
@@ -407,7 +407,8 @@ where
             u32::from(bdf.0),
         )?;
         let none = None::<<H::Vm as Vm>::NotifierRegistry>;
-        let dev = VfioPciDev::new(name.clone(), cdev, msi_sender, none)?;
+        let opts = VfioPciDevOptions { pci: spec.pci };
+        let dev = VfioPciDev::new(name.clone(), cdev, msi_sender, none, opts)?;
         self.add_pci_dev(Some(bdf), Arc::new(dev))?;
         Ok(())
     }
@@ -429,7 +430,13 @@ where
             u32::from(bdf.0),
         )?;
         let registry = self.create_notifier_registry(&name)?;
-        let dev = VfioPciDev::new(name.clone(), dev, msi_sender, registry)?;
+        let dev = VfioPciDev::new(
+            name.clone(),
+            dev,
+            msi_sender,
+            registry,
+            VfioPciDevOptions::default(),
+        )?;
         self.add_pci_dev(Some(bdf), Arc::new(dev))?;
 
         let update = Box::new(UpdateVfioUserMapping::new(session.clone()));
@@ -498,7 +505,8 @@ where
         };
         let group = self.get_vfio_group(&group_path, spec.container.as_deref())?;
         let devfd = DevFd::new(group, &spec.device)?;
-        self.add_vfio_devfd(name, devfd)
+        let opts = VfioPciDevOptions { pci: spec.pci };
+        self.add_vfio_devfd(name, devfd, opts)
     }
 
     pub fn add_vfio_devs_in_group(&self, name: &str, spec: VfioGroupSpec) -> Result<()> {
@@ -506,20 +514,20 @@ where
         for device in spec.devices {
             let devfd = DevFd::new(group.clone(), &device)?;
             let name = format!("{name}-{device}");
-            self.add_vfio_devfd(name.into(), devfd)?;
+            self.add_vfio_devfd(name.into(), devfd, VfioPciDevOptions::default())?;
         }
 
         Ok(())
     }
 
-    fn add_vfio_devfd(&self, name: Arc<str>, devfd: DevFd) -> Result<()> {
+    fn add_vfio_devfd(&self, name: Arc<str>, devfd: DevFd, opts: VfioPciDevOptions) -> Result<()> {
         let bdf = self.ctx.board.pci_bus.reserve(None).unwrap();
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
             u32::from(bdf.0),
         )?;
         let none = None::<<H::Vm as Vm>::NotifierRegistry>;
-        let dev = VfioPciDev::new(name.clone(), devfd, msi_sender, none)?;
+        let dev = VfioPciDev::new(name.clone(), devfd, msi_sender, none, opts)?;
         self.add_pci_dev(Some(bdf), Arc::new(dev))
     }
 }
