@@ -42,7 +42,7 @@ pub(in crate::vfio::user) fn send_reply(
         msg_id: req_header.msg_id,
         cmd: req_header.cmd,
         msg_size: (size_of::<VfioUserHeader>() + payload_len) as u32,
-        flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, false),
+        flags: VfioUserHeaderFlag::from_fields(VfioUserMessageType::REPLY, false, false),
         error_no: 0,
     };
     let mut slices = Vec::with_capacity(1 + payload.len());
@@ -60,7 +60,7 @@ pub(in crate::vfio::user) fn send_error_reply(
         msg_id: req_header.msg_id,
         cmd: req_header.cmd,
         msg_size: size_of::<VfioUserHeader>() as u32,
-        flags: VfioUserHeaderFlag::new(VfioUserMessageType::REPLY, false, true),
+        flags: VfioUserHeaderFlag::from_fields(VfioUserMessageType::REPLY, false, true),
         error_no,
     };
     send_msg_with_fds(server, &[IoSlice::new(reply_hdr.as_bytes())], &[]).unwrap();

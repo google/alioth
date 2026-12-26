@@ -68,7 +68,7 @@ fn test_machine() -> Machine<TestHv> {
 #[test]
 fn test_add_pci_dev_slot_errors() {
     let vm = test_machine();
-    let bdf = Bdf::new(0, 1, 0);
+    let bdf = Bdf::from_fields(0, 1, 0);
 
     let slot = vm.ctx.board.pci_bus.reserve(Some(bdf)).unwrap();
     assert_matches!(

@@ -529,9 +529,12 @@ impl Kdev {
     }
 
     pub fn get_dma_buf_fd(&self, index: u32, offset: u64, size: usize) -> Result<OwnedFd> {
+        let mut flags = VfioDeviceFeatureFlag::new();
+        flags.set_index(DeviceFeature::DMA_BUF);
+        flags.set_get(true);
         let req = VfioDeviceFeature {
             argsz: size_of::<VfioDeviceFeature<VfioDeviceFeatureDmaBuf<1>>>() as u32,
-            flags: VfioDeviceFeatureFlag::new(DeviceFeature::DMA_BUF, true, false, false),
+            flags,
             data: VfioDeviceFeatureDmaBuf {
                 region_index: index,
                 open_flags: (libc::O_RDWR | libc::O_CLOEXEC) as u32,

@@ -14,7 +14,7 @@
 
 use std::fmt::{Debug, Formatter, Result};
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout};
 
 use crate::arch::x86_64::msr::{ApicBase, Efer};
@@ -833,14 +833,17 @@ consts! {
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    #[repr(transparent)]
-    pub struct KvmVgicV3RedistRegion(pub u64);
-    impl Debug;
-    pub count, set_count: 63, 52;
-    pub base, set_base: 51, 16;
-    pub index, set_index: 11, 0;
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct KvmVgicV3RedistRegion {
+    #[bits(12)]
+    pub index: u64,
+    #[bits(4)]
+    __: u8,
+    #[bits(36)]
+    pub base: u64,
+    #[bits(12)]
+    pub count: u64,
 }
 
 #[repr(C)]

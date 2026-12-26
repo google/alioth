@@ -179,7 +179,7 @@ impl PciSegment {
     pub fn new() -> Self {
         Self {
             devices: RwLock::new(HashMap::new()),
-            next_bdf: Mutex::new(Bdf::new(0, 0, 0)),
+            next_bdf: Mutex::new(Bdf::from_fields(0, 0, 0)),
         }
     }
 
@@ -216,7 +216,7 @@ impl PciSegment {
                 let init = *next_bdf;
                 loop {
                     let bdf = *next_bdf;
-                    *next_bdf = Bdf(next_bdf.0.wrapping_add(8));
+                    *next_bdf = Bdf::from_bits(next_bdf.into_bits().wrapping_add(8));
                     if let Entry::Vacant(entry) = devices.entry(bdf) {
                         entry.insert(None);
                         break Some(ReservedSlot { segment: self, bdf });
@@ -282,7 +282,7 @@ impl Mmio for PciSegment {
     }
 
     fn read(&self, offset: u64, size: u8) -> Result<u64, mem::Error> {
-        let bdf = Bdf((offset >> 12) as u16);
+        let bdf = Bdf::from_bits((offset >> 12) as u16);
         let devices = self.devices.read();
         if let Some(Some(dev)) = devices.get(&bdf) {
             dev.config().read(offset & 0xfff, size)
@@ -292,7 +292,7 @@ impl Mmio for PciSegment {
     }
 
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
-        let bdf = Bdf((offset >> 12) as u16);
+        let bdf = Bdf::from_bits((offset >> 12) as u16);
         let devices = self.devices.read();
         if let Some(Some(dev)) = devices.get(&bdf) {
             dev.config().write(offset & 0xfff, size, val)

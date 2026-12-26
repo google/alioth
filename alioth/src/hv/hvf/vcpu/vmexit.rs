@@ -29,11 +29,12 @@ impl HvfVcpu {
     pub fn handle_exception(&mut self, exception: &HvVcpuExitException) -> Result<()> {
         let esr = exception.syndrome;
         match esr.ec() {
-            EsrEl2Ec::DATA_ABORT_LOWER => {
-                self.decode_data_abort(EsrEl2DataAbort(esr.iss()), exception.physical_address)
-            }
+            EsrEl2Ec::DATA_ABORT_LOWER => self.decode_data_abort(
+                EsrEl2DataAbort::from_bits(esr.iss()),
+                exception.physical_address,
+            ),
             EsrEl2Ec::HVC_64 => self.handle_hvc(),
-            EsrEl2Ec::SYS_REG_64 => self.handle_sys_reg(EsrEl2SysReg(esr.iss())),
+            EsrEl2Ec::SYS_REG_64 => self.handle_sys_reg(EsrEl2SysReg::from_bits(esr.iss())),
             _ => error::VmExit {
                 msg: format!("Unhandled ESR: {esr:x?}"),
             }
@@ -104,7 +105,7 @@ impl HvfVcpu {
                 let mpidr = self.get_reg(Reg::X1)?;
                 let pc = self.get_reg(Reg::X2)?;
                 let context = self.get_reg(Reg::X3)?;
-                if let Some(vcpu) = self.vcpus.lock().get(&MpidrEl1(mpidr)) {
+                if let Some(vcpu) = self.vcpus.lock().get(&MpidrEl1::from_bits(mpidr)) {
                     vcpu.sender.send(VcpuEvent::PowerOn { pc, context })?;
                     0
                 } else {
@@ -166,7 +167,7 @@ impl HvfVcpu {
         }
         let target_affinity = self.get_reg(Reg::X1)?;
         let vcpus = self.vcpus.lock();
-        let Some(vcpu) = vcpus.get(&MpidrEl1(target_affinity)) else {
+        let Some(vcpu) = vcpus.get(&MpidrEl1::from_bits(target_affinity)) else {
             return Ok(PsciErr::INVALID_PARAMETERS.raw() as u64);
         };
         let info = if vcpu.power_on.load(Ordering::Relaxed) {

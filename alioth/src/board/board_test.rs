@@ -291,7 +291,7 @@ fn test_board_init_devices_fw_cfg_host_bridge_and_common_acpi() {
     board
         .pci_bus
         .segment
-        .add(Bdf::new(0, 1, 0), Arc::new(PvPanic::new()));
+        .add(Bdf::from_fields(0, 1, 0), Arc::new(PvPanic::new()));
     board.init_devices().unwrap();
 
     // Host bridge info reflects the computed 64-bit PCIe MMIO ranges and 32-bit layout.

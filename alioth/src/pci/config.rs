@@ -431,7 +431,7 @@ impl EmulatedHeader {
         let data = Arc::new(RwLock::new(HeaderData {
             header,
             bar_masks,
-            bdf: Bdf(0),
+            bdf: Bdf::default(),
         }));
 
         for (index, bar) in bars.iter().enumerate() {

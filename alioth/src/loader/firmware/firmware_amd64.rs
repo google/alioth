@@ -51,31 +51,31 @@ pub fn load<P: AsRef<Path>>(memory: &Memory, path: P) -> Result<(InitState, ArcM
         selector: 0xf000,
         base: 0xffff0000,
         limit: 0xffff,
-        access: SegAccess(0x9a),
+        access: SegAccess::from_bits(0x9a),
     };
     let boot_ds = SegRegVal {
         selector: 0x0,
         base: 0x0,
         limit: 0xffff,
-        access: SegAccess(0x93),
+        access: SegAccess::from_bits(0x93),
     };
     let boot_ss = SegRegVal {
         selector: 0x0,
         base: 0x0,
         limit: 0xffff,
-        access: SegAccess(0x92),
+        access: SegAccess::from_bits(0x92),
     };
     let boot_tr = SegRegVal {
         selector: 0x0,
         base: 0x0,
         limit: 0xffff,
-        access: SegAccess(0x83),
+        access: SegAccess::from_bits(0x83),
     };
     let boot_ldtr = SegRegVal {
         selector: 0x0,
         base: 0x0,
         limit: 0xffff,
-        access: SegAccess(0x82),
+        access: SegAccess::from_bits(0x82),
     };
     let init = InitState {
         regs: vec![

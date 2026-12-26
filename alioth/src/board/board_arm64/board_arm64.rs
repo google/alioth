@@ -129,7 +129,7 @@ impl<V: Vm> ArchBoard<V> {
 
 fn encode_mpidr(topology: &CpuTopology, index: u16) -> MpidrEl1 {
     let (socket_id, core_id, thread_id) = topology.encode(index);
-    let mut mpidr = MpidrEl1(0);
+    let mut mpidr = MpidrEl1::new();
     mpidr.set_aff0(thread_id);
     mpidr.set_aff1(core_id as u8);
     mpidr.set_aff2(socket_id);
@@ -145,7 +145,7 @@ where
     }
 
     pub fn encode_cpu_identity(&self, index: u16) -> u64 {
-        encode_mpidr(&self.spec.cpu.topology, index).0
+        encode_mpidr(&self.spec.cpu.topology, index).into_bits()
     }
 
     pub fn create_ram(&self) -> Result<()> {

@@ -41,8 +41,8 @@ fn index_wrapping_add(
     #[case] expected: u16,
 ) {
     assert_eq!(
-        WrappedIndex(index).wrapping_add(delta, size),
-        WrappedIndex(expected)
+        WrappedIndex::from_bits(index).wrapping_add(delta, size),
+        WrappedIndex::from_bits(expected)
     );
 }
 
@@ -58,8 +58,8 @@ fn index_wrapping_sub(
     #[case] expected: u16,
 ) {
     assert_eq!(
-        WrappedIndex(index).wrapping_sub(delta, size),
-        WrappedIndex(expected)
+        WrappedIndex::from_bits(index).wrapping_sub(delta, size),
+        WrappedIndex::from_bits(expected)
     );
 }
 
@@ -333,7 +333,7 @@ fn enabled_queue() {
     q.set_used(used_index, chain.id, 0);
     used_index = q.index_add(used_index, chain.delta);
 
-    assert_eq!(avail_index, WrappedIndex(WRAP_COUNTER | 2));
+    assert_eq!(avail_index, WrappedIndex::from_bits(WRAP_COUNTER | 2));
     assert_matches!(q.get_avail(avail_index, &ram), Ok(None));
     let used = guest_q.get_used().unwrap();
     assert_eq!(used.id, id);
@@ -401,8 +401,8 @@ fn set_used_flags(
         .flag
         .store((desc_flag | avail_flag).bits(), Ordering::Release);
 
-    let mut index = WrappedIndex(0);
-    index.set_warp_counter(wrap_counter);
+    let mut index = WrappedIndex::new();
+    index.set_wrap_counter(wrap_counter);
     q.set_used(index, 7, len);
 
     let desc = unsafe { &*q.desc };
@@ -470,7 +470,7 @@ fn is_interrupt_enabled(
     };
 
     assert_eq!(
-        q.interrupt_enabled(WrappedIndex(used_index), delta),
+        q.interrupt_enabled(WrappedIndex::from_bits(used_index), delta),
         expected
     );
 }

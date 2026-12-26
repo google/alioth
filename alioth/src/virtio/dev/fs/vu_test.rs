@@ -123,7 +123,7 @@ fn no_reply() {
     // The backend does not ask for a reply.
     let msg = Message {
         request: VuBackMsg::SHMEM_UNMAP.raw(),
-        flag: MessageFlag(MessageFlag::VERSION_1),
+        flag: MessageFlag::from_fields(1, false, false),
         size: size_of::<VhostUserMmap>() as u32,
     };
     let payload = VhostUserMmap {

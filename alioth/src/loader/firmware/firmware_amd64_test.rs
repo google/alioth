@@ -81,7 +81,7 @@ fn test_load_firmware_amd64() {
             selector: 0xf000,
             base: 0xffff_0000,
             limit: 0xffff,
-            access: SegAccess(0x9a),
+            access: SegAccess::from_bits(0x9a),
         }
     );
     assert_eq!(

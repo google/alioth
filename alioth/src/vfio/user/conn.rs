@@ -80,7 +80,7 @@ impl VfioUserSession {
             msg_id,
             cmd,
             msg_size: total_req_size as u32,
-            flags: VfioUserHeaderFlag::new(VfioUserMessageType::COMMAND, false, false),
+            flags: VfioUserHeaderFlag::from_fields(VfioUserMessageType::COMMAND, false, false),
             error_no: 0,
         };
         let send_slices = [

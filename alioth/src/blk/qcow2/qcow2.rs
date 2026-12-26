@@ -269,7 +269,7 @@ impl Qcow2 {
                     }
                     .fail();
                 }
-                let l1_entry = Qcow2L1(val);
+                let l1_entry = Qcow2L1::from_bits(val);
                 let l2_off = l1_entry.l2_offset();
                 if l2_off == 0 {
                     if l1_entry.rc1() {
@@ -428,7 +428,7 @@ impl Qcow2Inner {
         if l2_offset == 0 {
             return Ok(None);
         }
-        let l2_entry = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
+        let l2_entry = Qcow2L2::from_bits(self.read_l2_entry(l2_offset, l2_idx)?);
         if l2_entry.compressed() {
             return Ok(None);
         }
@@ -485,7 +485,7 @@ impl Qcow2Inner {
             if l2_offset == 0 {
                 self.read_backing(chunk, cur)?;
             } else {
-                let l2_entry = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
+                let l2_entry = Qcow2L2::from_bits(self.read_l2_entry(l2_offset, l2_idx)?);
                 if l2_entry.compressed() {
                     self.decompress_cluster(Qcow2CmprDesc(l2_entry.desc()))?;
                     chunk.copy_from_slice(&self.cluster_buf[in_cluster..in_cluster + chunk_len]);
@@ -570,7 +570,7 @@ impl Qcow2Inner {
     }
 
     fn write_l1_entry(&mut self, l1_idx: usize, val: Qcow2L1) -> io::Result<()> {
-        let raw = Bu64::from(val.0);
+        let raw = Bu64::from(val.into_bits());
         self.file.write_all_at(
             raw.as_bytes(),
             self.l1_table_offset + l1_idx as u64 * size_of::<Bu64>() as u64,
@@ -609,7 +609,7 @@ impl Qcow2Inner {
                         "shared L2 tables require copy-on-write snapshot support",
                     ));
                 }
-                self.write_l1_entry(l1_idx, Qcow2L1(l2_offset | QCOW2_OFLAG_COPIED))?;
+                self.write_l1_entry(l1_idx, Qcow2L1::from_bits(l2_offset | QCOW2_OFLAG_COPIED))?;
             }
             return Ok(l2_offset);
         }
@@ -620,7 +620,10 @@ impl Qcow2Inner {
         self.file.write_all_at(zeroed.as_bytes(), new_l2_offset)?;
         self.l2_cache.insert(new_l2_offset, zeroed);
 
-        self.write_l1_entry(l1_idx, Qcow2L1(new_l2_offset | QCOW2_OFLAG_COPIED))?;
+        self.write_l1_entry(
+            l1_idx,
+            Qcow2L1::from_bits(new_l2_offset | QCOW2_OFLAG_COPIED),
+        )?;
         Ok(new_l2_offset)
     }
 
@@ -635,7 +638,7 @@ impl Qcow2Inner {
         let l1_idx = (guest_cluster / self.l2_entries) as usize;
         let l2_idx = (guest_cluster % self.l2_entries) as usize;
         let l2_offset = self.ensure_l2_table(refcounts, l1_idx)?;
-        let old_l2 = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
+        let old_l2 = Qcow2L2::from_bits(self.read_l2_entry(l2_offset, l2_idx)?);
         let cluster_size = self.cluster_size as usize;
         let is_full_cluster = in_cluster == 0 && chunk.len() == cluster_size;
 
@@ -698,7 +701,7 @@ impl Qcow2Inner {
             if old_l2.compressed() {
                 self.decompress_cluster(Qcow2CmprDesc(old_l2.desc()))?;
             } else {
-                let std_desc = Qcow2StdDesc(old_l2.desc());
+                let std_desc = Qcow2StdDesc::from_bits(old_l2.desc());
                 if std_desc.zero() {
                     self.cluster_buf.fill(0);
                 } else if std_desc.cluster_offset() == 0 {
@@ -740,7 +743,7 @@ impl Qcow2Inner {
                 refcounts.update_refcount(&self.file, c, -1)?;
             }
         } else {
-            let old_offset = Qcow2StdDesc(old_l2.desc()).cluster_offset();
+            let old_offset = Qcow2StdDesc::from_bits(old_l2.desc()).cluster_offset();
             if old_offset != 0 {
                 refcounts.update_refcount(&self.file, old_offset >> self.cluster_bits, -1)?;
             }
@@ -858,13 +861,13 @@ fn parse_backing_format(
 
 #[inline]
 fn validate_std_l2_entry(l2_entry: Qcow2L2, cluster_mask: u64) -> io::Result<(u64, bool)> {
-    if (l2_entry.0 & QCOW2_L2_STD_RESERVED_MASK) != 0 {
+    if (l2_entry.into_bits() & QCOW2_L2_STD_RESERVED_MASK) != 0 {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "reserved bits set in L2 table entry",
         ));
     }
-    let std_desc = Qcow2StdDesc(l2_entry.desc());
+    let std_desc = Qcow2StdDesc::from_bits(l2_entry.desc());
     let cluster_offset = std_desc.cluster_offset();
     if cluster_offset == 0 {
         if l2_entry.rc1() {

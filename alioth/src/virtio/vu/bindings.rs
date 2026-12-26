@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::{bitflags, consts};
@@ -108,27 +108,24 @@ consts! {
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, IntoBytes, FromBytes, Immutable)]
-    #[repr(transparent)]
-    pub struct MessageFlag(pub u32);
-    impl Debug;
-    pub need_reply, set_need_reply: 3;
-    pub reply, set_reply: 2;
-    pub version, set_version: 1, 0;
+#[bitfield(u32, from_fields = true)]
+#[derive(IntoBytes, FromBytes, Immutable)]
+pub struct MessageFlag {
+    #[bits(2)]
+    pub version: u32,
+    pub reply: bool,
+    pub need_reply: bool,
+    #[bits(28)]
+    __: u32,
 }
 
 impl MessageFlag {
-    pub const NEED_REPLY: u32 = 1 << 3;
-    pub const REPLY: u32 = 1 << 2;
-    pub const VERSION_1: u32 = 0x1;
-
     pub const fn sender() -> Self {
-        MessageFlag(MessageFlag::VERSION_1 | MessageFlag::NEED_REPLY)
+        MessageFlag::from_fields(1, false, true)
     }
 
     pub const fn receiver() -> Self {
-        MessageFlag(MessageFlag::VERSION_1 | MessageFlag::REPLY)
+        MessageFlag::from_fields(1, true, false)
     }
 }
 

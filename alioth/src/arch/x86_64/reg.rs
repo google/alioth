@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::bitflags;
 
@@ -148,22 +148,27 @@ bitflags! {
     }
 }
 
-bitfield! {
-    /// Guest segment register access right.
-    ///
-    /// See Intel Architecture Software Developer's Manual, Vol.3, Table 24-2.
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct SegAccess(pub u32);
-    impl Debug;
-    pub seg_type, _ : 3, 0;
-    pub s_code_data, _ : 4;
-    pub priv_level, _ : 6, 5;
-    pub present, _ : 7;
-    pub available, _ : 12;
-    pub l_64bit, _ : 13;
-    pub db_size_32, _: 14;
-    pub granularity, _: 15;
-    pub unusable, _: 16;
+/// Guest segment register access right.
+///
+/// See Intel Architecture Software Developer's Manual, Vol.3, Table 24-2.
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct SegAccess {
+    #[bits(4)]
+    pub seg_type: u32,
+    pub s_code_data: bool,
+    #[bits(2)]
+    pub priv_level: u32,
+    pub present: bool,
+    #[bits(4)]
+    __: u8,
+    pub available: bool,
+    pub l_64bit: bool,
+    pub db_size_32: bool,
+    pub granularity: bool,
+    pub unusable: bool,
+    #[bits(15)]
+    __: u16,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -226,7 +231,7 @@ pub struct SegRegVal {
 impl SegRegVal {
     pub fn to_desc(&self) -> u64 {
         ((self.base & 0xff00_0000) << (56 - 24))
-            | (((self.access.0 as u64) & 0x0000_f0ff) << 40)
+            | (((self.access.into_bits() as u64) & 0x0000_f0ff) << 40)
             | (((self.limit as u64) & 0x000f_0000) << (48 - 16))
             | ((self.base & 0x00ff_ffff) << 16)
             | ((self.limit as u64) & 0x0000_ffff)

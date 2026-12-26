@@ -257,7 +257,7 @@ fn test_vfio_pci_dev_msi_only() {
             id: PciCapId::MSI,
             next: 0,
         },
-        control: MsiMsgCtrl(0),
+        control: MsiMsgCtrl::new(),
     };
     msi_cap.control.set_multi_msg_cap(2); // 4 messages
     config[0x50..0x50 + std::mem::size_of::<MsiCapHdr>()].copy_from_slice(msi_cap.as_bytes());
@@ -309,7 +309,7 @@ fn test_vfio_pci_dev_both_msi_and_msix() {
             id: PciCapId::MSI,
             next: 0x60,
         },
-        control: MsiMsgCtrl(0),
+        control: MsiMsgCtrl::new(),
     };
     config[0x40..0x40 + std::mem::size_of::<MsiCapHdr>()].copy_from_slice(msi_cap.as_bytes());
 
@@ -1341,8 +1341,8 @@ fn test_vfio_pci_config_mirror_validation_errors(
 }
 
 fn write_ext_cap_hdr(config: &mut [u8], offset: usize, id: u16, version: u8, next: u16) {
-    let hdr = PcieExtCapHdr::new(next, version, PcieExtCapId::from(id));
-    config[offset..offset + 4].copy_from_slice(&hdr.0.to_le_bytes());
+    let hdr = PcieExtCapHdr::from_fields(PcieExtCapId::from(id), version, next);
+    config[offset..offset + 4].copy_from_slice(&hdr.into_bits().to_le_bytes());
 }
 
 fn walk_guest_ext_caps(cfg: &dyn Mmio) -> Vec<(u64, PcieExtCapHdr)> {
@@ -1353,7 +1353,7 @@ fn walk_guest_ext_caps(cfg: &dyn Mmio) -> Vec<(u64, PcieExtCapHdr)> {
         if raw == 0 || raw == u32::MAX {
             break;
         }
-        let hdr = PcieExtCapHdr(raw);
+        let hdr = PcieExtCapHdr::from_bits(raw);
         caps.push((off, hdr));
         let next = hdr.next() as u64;
         if next == 0 {
@@ -1586,7 +1586,7 @@ fn test_vfio_pci_hide_std_caps_and_msi_fallback() {
             id: PciCapId::MSI,
             next: 0x80,
         },
-        control: MsiMsgCtrl(0),
+        control: MsiMsgCtrl::new(),
     };
     msi_cap.control.set_multi_msg_cap(1); // 2 vectors
     config[0x60..0x60 + std::mem::size_of::<MsiCapHdr>()].copy_from_slice(msi_cap.as_bytes());
@@ -1935,7 +1935,7 @@ fn test_vfio_pci_max_msix_vectors_caps_guest_and_carves_full_hw_table() {
     )
     .unwrap();
 
-    let ctrl = MsixMsgCtrl(dev.config().read(0x42, 2).unwrap() as u16);
+    let ctrl = MsixMsgCtrl::from_bits(dev.config().read(0x42, 2).unwrap() as u16);
     assert_eq!(ctrl.table_len() + 1, 32);
     assert_eq!(dev.msix_table.entries.read().len(), 32);
 

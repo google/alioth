@@ -324,8 +324,8 @@ where
     let index = region_info.info.index;
     let (table_range, pba_range) = if let Some(msix_cap) = msix_cap {
         let num_msix_entries = msix_cap.control.table_len() as u64 + 1;
-        let table_offset = (msix_cap.table_offset.0 & !0b111) as u64;
-        let pba_offset = (msix_cap.pba_offset.0 & !0b111) as u64;
+        let table_offset = msix_cap.table_offset.offset() as u64;
+        let pba_offset = msix_cap.pba_offset.offset() as u64;
         let table_range = if msix_cap.table_offset.bar() == index {
             table_offset..(table_offset + size_of::<MsixTableEntry>() as u64 * num_msix_entries)
         } else {
@@ -637,7 +637,8 @@ fn walk_ext_caps(buf: &[u8]) -> Vec<ExtCap> {
         let Ok((hdr, _)) = PcieExtCapHdr::read_from_prefix(&buf[offset..]) else {
             break;
         };
-        if hdr.0 == 0 || hdr.0 == u32::MAX {
+        let raw = hdr.into_bits();
+        if raw == 0 || raw == u32::MAX {
             break;
         }
         caps.push(ExtCap { offset, hdr });
@@ -807,10 +808,10 @@ fn filter_ext_caps(
     if let Some(first) = kept_ext.first()
         && first.offset != PCIE_EXT_CAP_START
     {
-        let null_hdr = PcieExtCapHdr::new(first.offset as u16, 0, PcieExtCapId::NULL);
+        let null_hdr = PcieExtCapHdr::from_fields(PcieExtCapId::NULL, 0, first.offset as u16);
         for (dst, byte) in policies[PCIE_EXT_CAP_START..PCIE_EXT_CAP_START + 4]
             .iter_mut()
-            .zip(null_hdr.0.to_le_bytes())
+            .zip(null_hdr.into_bits().to_le_bytes())
         {
             *dst = ConfigBytePolicy::Fixed(byte);
         }
@@ -824,7 +825,7 @@ fn filter_ext_caps(
             patched.set_next(new_next);
             for (dst, byte) in policies[node.offset..node.offset + 4]
                 .iter_mut()
-                .zip(patched.0.to_le_bytes())
+                .zip(patched.into_bits().to_le_bytes())
             {
                 *dst = ConfigBytePolicy::Fixed(byte);
             }

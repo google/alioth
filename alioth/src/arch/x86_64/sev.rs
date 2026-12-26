@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use serde::{Deserialize, Serialize};
 use serde_aco::Help;
 
@@ -48,41 +48,47 @@ consts! {
     }
 }
 
-bitfield! {
-    /// AMD SEV guest policy
-    ///
-    /// From Secure Encrypted Virtualization API Version 0.24, Revision 3.24, Ch.2, Table 2.
-    #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Help)]
-    pub struct SevPolicy(pub u32);
-    impl Debug;
-    pub no_debug, set_no_debug: 0;
-    pub no_ks, set_no_ks: 1;
-    pub es, set_es: 2;
-    pub no_send, set_no_send: 3;
-    pub domain, set_domain: 4;
-    pub sev, set_sev: 5;
-    pub api_major, set_api_major: 23,16;
-    pub api_minor, set_api_minor: 31,24;
+/// AMD SEV guest policy
+///
+/// From Secure Encrypted Virtualization API Version 0.24, Revision 3.24, Ch.2, Table 2.
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Serialize, Deserialize, Help)]
+pub struct SevPolicy {
+    pub no_debug: bool,
+    pub no_ks: bool,
+    pub es: bool,
+    pub no_send: bool,
+    pub domain: bool,
+    pub sev: bool,
+    #[bits(10)]
+    __: u16,
+    #[bits(8)]
+    pub api_major: u32,
+    #[bits(8)]
+    pub api_minor: u32,
 }
 
-bitfield! {
-    /// AMD SEV-SNP guest policy
-    ///
-    /// From SEV SNP Firmware ABI Specification, Revision 1.55, Sec.4.3, Table 9.
-    #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Help)]
-    pub struct SnpPolicy(pub u64);
-    impl Debug;
-    pub api_minor, set_api_minor: 7,0;
-    pub api_major, set_api_major: 15,8;
-    pub smt, set_smt: 16;
-    pub reserved_1, set_reserved_1: 17;
-    pub migrate_ma, set_migrate_ma: 18;
-    pub debug, set_debug: 19;
-    pub single_socket, set_single_socket: 20;
-    pub cxl_allow, set_cxl_allow: 21;
-    pub mem_aes_256_xts, set_mem_aes_256_xts: 22;
-    pub rapl_dis, set_rapl_dis: 23;
-    pub ciphertext_hiding, set_ciphertext_hiding: 24;
+/// AMD SEV-SNP guest policy
+///
+/// From SEV SNP Firmware ABI Specification, Revision 1.55, Sec.4.3, Table 9.
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Serialize, Deserialize, Help)]
+pub struct SnpPolicy {
+    #[bits(8)]
+    pub api_minor: u64,
+    #[bits(8)]
+    pub api_major: u64,
+    pub smt: bool,
+    pub reserved_1: bool,
+    pub migrate_ma: bool,
+    pub debug: bool,
+    pub single_socket: bool,
+    pub cxl_allow: bool,
+    pub mem_aes_256_xts: bool,
+    pub rapl_dis: bool,
+    pub ciphertext_hiding: bool,
+    #[bits(39)]
+    __: u64,
 }
 
 consts! {

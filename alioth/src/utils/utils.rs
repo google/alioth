@@ -153,6 +153,16 @@ macro_rules! consts {
             }
 
             #[allow(dead_code)]
+            pub const fn from_bits(bits: $TyName) -> Self {
+                Self(bits)
+            }
+
+            #[allow(dead_code)]
+            pub const fn into_bits(self) -> $TyName {
+                self.0
+            }
+
+            #[allow(dead_code)]
             pub const fn name(self) -> &'static str {
                 match self {
                     $($EnumName::$VARIANT => stringify!($VARIANT),)*

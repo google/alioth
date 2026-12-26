@@ -226,11 +226,14 @@ fn test_load_bzimage_full_with_e820_cmdline_and_initramfs() {
         init.msrs
             .contains(&(Msr::EFER, (Efer::LMA | Efer::LME).bits()))
     );
-    let mut expected_apic = ApicBase(APIC_START);
+    let mut expected_apic = ApicBase::from_bits(APIC_START);
     expected_apic.set_bsp(true);
     expected_apic.set_xapic(true);
     expected_apic.set_x2apic(true);
-    assert!(init.msrs.contains(&(Msr::APIC_BASE, expected_apic.0)));
+    assert!(
+        init.msrs
+            .contains(&(Msr::APIC_BASE, expected_apic.into_bits()))
+    );
     assert!(init.seg_regs.iter().any(|(r, _)| *r == SegReg::Cs));
 }
 

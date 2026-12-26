@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::consts;
 
@@ -42,32 +42,40 @@ consts! {
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct MsiAddrLo(pub u32);
-    impl Debug;
-    pub u8, from into DestinationMode, mode, set_mode : 2, 2;
-    pub redirection, set_redirection : 3;
-    pub remappable, set_remappable : 4;
-    pub u8, virt_dest_id_hi, set_virt_dest_id_hi : 11, 5;
-    pub u8, dest_id, set_dest_id : 19, 12;
-    pub identifier, _: 31, 20;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct MsiAddrLo {
+    #[bits(2)]
+    __: u8,
+    #[bits(1)]
+    pub mode: DestinationMode,
+    pub redirection: bool,
+    pub remappable: bool,
+    #[bits(7)]
+    pub virt_dest_id_hi: u8,
+    pub dest_id: u8,
+    #[bits(12)]
+    pub identifier: u32,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct MsiAddrHi(pub u32);
-    impl Debug;
-    pub dest_id_hi, set_dest_id_hi : 31, 8;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct MsiAddrHi {
+    __: u8,
+    #[bits(24)]
+    pub dest_id_hi: u32,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct MsiData(pub u32);
-    impl Debug;
-    impl new;
-    pub u8, vector, set_vector : 7, 0;
-    pub u8, from into DeliveryMode, delivery_mode, set_delivery_mode : 10, 8;
-    pub u8, level, set_level : 14;
-    pub u8, from into TriggerMode, trigger_mode, set_trigger_mode : 15, 15;
+#[bitfield(u32, from_fields = true)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct MsiData {
+    pub vector: u8,
+    #[bits(3)]
+    pub delivery_mode: DeliveryMode,
+    #[bits(3)]
+    __: u8,
+    pub level: bool,
+    #[bits(1)]
+    pub trigger_mode: TriggerMode,
+    __: u16,
 }

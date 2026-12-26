@@ -447,7 +447,7 @@ impl Default for TestHv {
                     index: None,
                 },
                 CpuidResult {
-                    eax: CpuidExt8Eax::new(48, 48, 0).0,
+                    eax: CpuidExt8Eax::from_fields(48, 48, 0).into_bits(),
                     ebx: 0,
                     ecx: 0,
                     edx: 0,

@@ -550,14 +550,14 @@ fn test_parse_args_defaults_and_console() {
     assert_eq!(
         spec.board.coco,
         Some(CocoSpec::AmdSev {
-            policy: SevPolicy(0x1),
+            policy: SevPolicy::from_bits(0x1),
         })
     );
 }
 
 #[cfg(target_arch = "x86_64")]
 #[rstest]
-#[case("snp,policy=0x30000", CocoSpec::AmdSnp { policy: SnpPolicy(0x30000) })]
+#[case("snp,policy=0x30000", CocoSpec::AmdSnp { policy: SnpPolicy::from_bits(0x30000) })]
 #[case("tdx,attr=0", CocoSpec::IntelTdx { attr: TdAttr::from_bits_retain(0) })]
 fn test_parse_args_coco(#[case] coco_arg: &str, #[case] want: CocoSpec) {
     let args = BootArgs {

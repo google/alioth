@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::Arc;
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use parking_lot::Mutex;
 
 use crate::device::console::{Console, ConsoleThread, UartRecv};
@@ -55,15 +55,16 @@ bitflags! {
 }
 
 // offset 0x2, write, FIFO Control Register (FCR)
-bitfield! {
-    #[derive(Copy, Clone, Default)]
-    pub struct FifoControl(pub u8);
-    impl Debug;
-    rx_trigger_size_bits, _: 7, 6;
-    dma_mode, _: 3;
-    tx_reset, _: 2;
-    rx_reset, _: 1;
-    fifo_enabled, _: 0;
+#[bitfield(u8)]
+pub struct FifoControl {
+    pub fifo_enabled: bool,
+    pub rx_reset: bool,
+    pub tx_reset: bool,
+    pub dma_mode: bool,
+    #[bits(2)]
+    __: u8,
+    #[bits(2)]
+    pub rx_trigger_size_bits: u8,
 }
 
 impl FifoControl {
@@ -79,75 +80,69 @@ impl FifoControl {
 }
 
 // offset 0x2, read, Interrupt Identification Register
-bitfield! {
-    #[derive(Copy, Clone)]
-    pub struct InterruptIdentification(pub u8);
-    impl Debug;
-    fifo_enabled, _: 7, 6;
-    interrupt_id, set_interrupt_id: 3,1;
-    no_pending, set_no_pending: 0; // Interrupt Pending Bit
+#[bitfield(u8)]
+pub struct InterruptIdentification {
+    /// Interrupt Pending Bit
+    #[bits(1, default = true)]
+    pub no_pending: bool,
+    #[bits(3)]
+    pub interrupt_id: u8,
+    #[bits(2)]
+    __: u8,
+    #[bits(2)]
+    pub fifo_status: u8,
 }
 
 impl InterruptIdentification {
     pub fn set_fifo_enabled(&mut self) {
-        self.0 |= 0b11 << 6;
+        self.set_fifo_status(0b11);
     }
 
     pub fn clear_fifi_enabled(&mut self) {
-        self.0 &= !(0b11 << 6);
+        self.set_fifo_status(0);
     }
 
     pub fn set_rx_data_available(&mut self) {
-        self.0 = (self.0 & !0b1111) | 0b0100;
+        self.set_no_pending(false);
+        self.set_interrupt_id(0b010);
     }
 
     pub fn set_tx_room_empty(&mut self) {
-        self.0 = (self.0 & !0b1111) | 0b0010;
+        self.set_no_pending(false);
+        self.set_interrupt_id(0b001);
     }
 
     pub fn clear_interrupt(&mut self) {
-        self.0 = (self.0 & !0b1111) | 1;
-    }
-}
-
-impl Default for InterruptIdentification {
-    fn default() -> Self {
-        let mut val = InterruptIdentification(0);
-        val.clear_interrupt();
-        val
+        self.set_no_pending(true);
+        self.set_interrupt_id(0);
     }
 }
 
 // offset 0x3, Line Control Register (LCR)
-bitfield! {
-    #[derive(Copy, Clone)]
-    pub struct LineControl(pub u8);
-    impl Debug;
-    divisor_latch_access, _: 7;
-    break_, _: 6;
-    stick_parity, _: 5;
-    even_parity, _: 4;
-    parity_enabled, _: 3;
-    step_bits, _: 2;
-    word_length, _: 1, 0;
-}
-
-impl Default for LineControl {
-    fn default() -> Self {
-        LineControl(0b00000011) // 8 data bits as default
-    }
+#[bitfield(u8)]
+pub struct LineControl {
+    /// 8 data bits as default
+    #[bits(2, default = 0b11)]
+    pub word_length: u8,
+    pub step_bits: bool,
+    pub parity_enabled: bool,
+    pub even_parity: bool,
+    pub stick_parity: bool,
+    pub r#break: bool,
+    pub divisor_latch_access: bool,
 }
 
 // offset 0x4, Modem Control Register
-bitfield! {
-    #[derive(Copy, Clone, Default)]
-    pub struct ModemControl(pub u8);
-    impl Debug;
-    loop_back, _: 4;
-    out_2, _: 3;
-    out_1, _: 2;
-    request_to_send, _: 1;
-    data_terminal_ready, _: 0; // Data Terminal Ready
+#[bitfield(u8)]
+pub struct ModemControl {
+    /// Data Terminal Ready
+    pub data_terminal_ready: bool,
+    pub request_to_send: bool,
+    pub out_1: bool,
+    pub out_2: bool,
+    pub loop_back: bool,
+    #[bits(3)]
+    __: u8,
 }
 
 // offset 0x5, Line Status Register (LSR)
@@ -235,12 +230,12 @@ where
             }
             INTERRUPT_ENABLE_REGISTER => reg.interrupt_enable.bits(),
             INTERRUPT_IDENTIFICATION_REGISTER => {
-                let ret = reg.interrupt_identification.0;
+                let ret = reg.interrupt_identification.into_bits();
                 reg.interrupt_identification.clear_interrupt();
                 ret
             }
-            LINE_CONTROL_REGISTER => reg.line_control.0,
-            MODEM_CONTROL_REGISTER => reg.modem_control.0,
+            LINE_CONTROL_REGISTER => reg.line_control.into_bits(),
+            MODEM_CONTROL_REGISTER => reg.modem_control.into_bits(),
             LINE_STATUS_REGISTER => {
                 let ret = reg.line_status.bits();
                 reg.line_status.remove(LineStatus::OVERRUN_ERROR);
@@ -292,10 +287,10 @@ where
             }
             FIFO_CONTROL_REGISTER => {}
             LINE_CONTROL_REGISTER => {
-                reg.line_control = LineControl(byte);
+                reg.line_control = LineControl::from_bits(byte);
             }
             MODEM_CONTROL_REGISTER => {
-                reg.modem_control = ModemControl(byte);
+                reg.modem_control = ModemControl::from_bits(byte);
             }
             LINE_STATUS_REGISTER => {}
             MODEM_STATUS_REGISTER => {}

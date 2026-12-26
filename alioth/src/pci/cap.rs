@@ -17,7 +17,7 @@ use std::fmt::Debug;
 use std::mem::size_of;
 
 use alioth_macros::Layout;
-use bitfield::bitfield;
+use bitfields::bitfield;
 use parking_lot::RwLock;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
@@ -61,29 +61,31 @@ pub struct PciCapHdr {
     pub next: u8,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-    #[repr(C)]
-    pub struct PcieExtCapHdr(pub u32);
-    impl Debug;
-    impl new;
-    pub u16, next, set_next: 31, 20;
-    pub u8, version, set_version: 19, 16;
-    pub u16, from into PcieExtCapId, id, set_id: 15, 0;
+#[bitfield(u32, from_fields = true)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct PcieExtCapHdr {
+    #[bits(16)]
+    pub id: PcieExtCapId,
+    #[bits(4)]
+    pub version: u8,
+    #[bits(12)]
+    pub next: u16,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-    #[repr(C)]
-    pub struct MsiMsgCtrl(pub u16);
-    impl Debug;
-    pub enable, set_enable: 0;
-    pub multi_msg_cap, set_multi_msg_cap: 3, 1;
-    pub multi_msg, set_multi_msg: 6, 4;
-    pub addr_64_cap, set_addr_64_cap: 7;
-    pub per_vector_masking_cap, set_per_vector_masking_cap: 8;
-    pub ext_msg_data_cap, set_ext_msg_data_cap: 9;
-    pub ext_msg_data, set_ext_msg_data: 10;
+#[bitfield(u16)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct MsiMsgCtrl {
+    pub enable: bool,
+    #[bits(3)]
+    pub multi_msg_cap: u16,
+    #[bits(3)]
+    pub multi_msg: u16,
+    pub addr_64_cap: bool,
+    pub per_vector_masking_cap: bool,
+    pub ext_msg_data_cap: bool,
+    pub ext_msg_data: bool,
+    #[bits(5)]
+    __: u8,
 }
 
 impl MsiMsgCtrl {
@@ -207,7 +209,7 @@ where
         let per_vector_masking_cap = ctrl.per_vector_masking_cap();
         match (offset, size, addr_64_cap, per_vector_masking_cap) {
             (0x2, 2, _, _) | (0x0, 4, _, _) => {
-                let new_ctrl = MsiMsgCtrl((val >> ((2 - offset) << 3)) as u16);
+                let new_ctrl = MsiMsgCtrl::from_bits((val >> ((2 - offset) << 3)) as u16);
 
                 if !ctrl.enable() || !new_ctrl.enable() {
                     let multi_msg = min(ctrl.multi_msg_cap(), new_ctrl.multi_msg());
@@ -275,37 +277,39 @@ where
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
-    #[repr(C)]
-    pub struct MsixMsgCtrl(pub u16);
-    impl Debug;
-    pub table_len, set_table_len: 10, 0;
-    pub masked, set_masked: 14;
-    pub enabled, set_enabled: 15;
+#[bitfield(u16, new = false)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout)]
+pub struct MsixMsgCtrl {
+    #[bits(11)]
+    pub table_len: u16,
+    #[bits(3)]
+    __: u8,
+    pub masked: bool,
+    pub enabled: bool,
 }
 
 impl MsixMsgCtrl {
-    pub fn new(len: u16) -> Self {
-        MsixMsgCtrl(len - 1)
+    pub const fn new(len: u16) -> Self {
+        MsixMsgCtrl::from_bits(len - 1)
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, FromBytes, Immutable, IntoBytes)]
-    #[repr(C)]
-    pub struct MsixCapOffset(pub u32);
-    impl Debug;
-    pub bar, _: 2, 0;
+#[bitfield(u32, new = false)]
+#[derive(FromBytes, Immutable, IntoBytes)]
+pub struct MsixCapOffset {
+    #[bits(3)]
+    pub bar: u32,
+    #[bits(29)]
+    __: u32,
 }
 
 impl MsixCapOffset {
-    pub fn new(offset: u32, bar: u8) -> Self {
-        MsixCapOffset(mask_bits!(offset, bar as u32, 0b111))
+    pub const fn new(offset: u32, bar: u8) -> Self {
+        MsixCapOffset::from_bits(mask_bits!(offset, bar as u32, 0b111))
     }
 
-    pub fn offset(&self) -> u32 {
-        self.0 & !0b111
+    pub const fn offset(&self) -> u32 {
+        self.into_bits() & !0b111
     }
 }
 
@@ -319,12 +323,11 @@ pub struct MsixCap {
 }
 impl_mmio_for_zerocopy!(MsixCap);
 
-bitfield! {
-    #[derive(Copy, Clone, Default)]
-    #[repr(C)]
-    pub struct MsixVectorCtrl(pub u32);
-    impl Debug;
-    pub masked, set_masked: 0;
+#[bitfield(u32, from_fields = true)]
+pub struct MsixVectorCtrl {
+    pub masked: bool,
+    #[bits(31)]
+    __: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -341,7 +344,7 @@ impl Default for MsixTableEntry {
             addr_lo: 0,
             addr_hi: 0,
             data: 0,
-            control: MsixVectorCtrl(1),
+            control: MsixVectorCtrl::from_fields(true),
         }
     }
 }
@@ -463,7 +466,7 @@ impl Mmio for MsixCapMmio {
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
         if offset == 2 && size == 2 {
             let mut cap = self.cap.write();
-            let control = MsixMsgCtrl(val as u16);
+            let control = MsixMsgCtrl::from_bits(val as u16);
             cap.control.set_enabled(control.enabled());
             cap.control.set_masked(control.masked());
         }
@@ -580,7 +583,7 @@ where
             0 => entry.set_addr_lo(val)?,
             4 => entry.set_addr_hi(val)?,
             8 => entry.set_data(val)?,
-            12 => state_changed = entry.set_masked(MsixVectorCtrl(val).masked())?,
+            12 => state_changed = entry.set_masked(MsixVectorCtrl::from_bits(val).masked())?,
             _ => unreachable!(),
         };
         Ok(state_changed)
@@ -601,8 +604,7 @@ where
             let MsixTableMmioEntry::IrqFd(fd) = entry else {
                 continue;
             };
-            let mut control = MsixVectorCtrl(0);
-            control.set_masked(fd.get_masked());
+            let control = MsixVectorCtrl::from_fields(fd.get_masked());
             *entry = MsixTableMmioEntry::Entry(MsixTableEntry {
                 addr_lo: fd.get_addr_lo(),
                 addr_hi: fd.get_addr_hi(),

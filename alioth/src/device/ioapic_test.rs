@@ -52,23 +52,25 @@ fn test_ioapic_read_write() {
 
     // Check redirection table entry
     let regs = io_apic.regs.lock();
-    assert_eq!(regs.redirtbl[0].0, 0xabcdef0012345678);
+    assert_eq!(regs.redirtbl[0].into_bits(), 0xabcdef0012345678);
 }
 
 /// Configure redirection table entry for pin `pin` with `vector` and `dest`.
 /// physical, edge triggered.
 pub(crate) fn enable_pin<M: MsiSender>(io_apci: &IoApic<M>, pin: u8, vector: u8, dest: u8) {
-    let mut redirtbl_entry = RedirectEntry(0);
+    let mut redirtbl_entry = RedirectEntry::new();
     redirtbl_entry.set_vector(vector);
     redirtbl_entry.set_dest_id(dest);
     // IOREDTBL for pin 4 is at registers 0x10 + pin * 2
     let offset = 0x10 + (pin as u64 * 2);
     io_apci.write(IOREGSEL, 4, offset).unwrap();
     io_apci
-        .write(IOWIN, 4, redirtbl_entry.0 & 0xffffffff)
+        .write(IOWIN, 4, redirtbl_entry.into_bits() & 0xffffffff)
         .unwrap();
     io_apci.write(IOREGSEL, 4, offset + 1).unwrap();
-    io_apci.write(IOWIN, 4, redirtbl_entry.0 >> 32).unwrap();
+    io_apci
+        .write(IOWIN, 4, redirtbl_entry.into_bits() >> 32)
+        .unwrap();
 }
 
 #[test]
@@ -98,7 +100,7 @@ fn test_ioapic_id_ver_arb_widths_and_pause() {
 
     // IOAPICVER reports version 0x11 and max_entry = NUM_PINS - 1; writes are ignored.
     io_apic.write(IOREGSEL, 4, IOAPICVER as u64).unwrap();
-    let expected_ver = RegVer::new(IOAPIC_VER, NUM_PINS - 1).0 as u64;
+    let expected_ver = RegVer::from_fields(IOAPIC_VER, NUM_PINS - 1).into_bits() as u64;
     assert_eq!(io_apic.read(IOWIN, 4).unwrap(), expected_ver);
     io_apic.write(IOWIN, 4, 0xffff_ffff).unwrap();
     assert_eq!(io_apic.read(IOWIN, 4).unwrap(), expected_ver);
@@ -131,30 +133,32 @@ fn test_ioapic_service_pin_filtering_and_errors() {
     let write_entry = |pin: u8, entry: RedirectEntry| {
         let sel = 0x10 + (pin as u64 * 2);
         io_apic.write(IOREGSEL, 4, sel).unwrap();
-        io_apic.write(IOWIN, 4, entry.0 & 0xffff_ffff).unwrap();
+        io_apic
+            .write(IOWIN, 4, entry.into_bits() & 0xffff_ffff)
+            .unwrap();
         io_apic.write(IOREGSEL, 4, sel + 1).unwrap();
-        io_apic.write(IOWIN, 4, entry.0 >> 32).unwrap();
+        io_apic.write(IOWIN, 4, entry.into_bits() >> 32).unwrap();
     };
 
     // Out-of-range pin is ignored.
     io_apic.service_pin(NUM_PINS).unwrap();
 
     // Masked pin does not emit an MSI.
-    let mut masked = RedirectEntry(0);
+    let mut masked = RedirectEntry::new();
     masked.set_vector(0x30);
     masked.set_masked(true);
     write_entry(1, masked);
     io_apic.service_pin(1).unwrap();
 
     // Logical destination mode is ignored.
-    let mut logical = RedirectEntry(0);
+    let mut logical = RedirectEntry::new();
     logical.set_vector(0x31);
     logical.set_dest_mode(DestinationMode::LOGICAL);
     write_entry(2, logical);
     io_apic.service_pin(2).unwrap();
 
     // Level-triggered mode is ignored.
-    let mut level = RedirectEntry(0);
+    let mut level = RedirectEntry::new();
     level.set_vector(0x32);
     level.set_trigger_mode(TriggerMode::LEVEL);
     write_entry(3, level);
@@ -162,7 +166,7 @@ fn test_ioapic_service_pin_filtering_and_errors() {
     assert!(messages.lock().is_empty());
 
     // Extended destination ID + non-fixed delivery mode encode into MSI addr/data.
-    let mut ext = RedirectEntry(0);
+    let mut ext = RedirectEntry::new();
     ext.set_vector(0x45);
     ext.set_delivery_mode(DeliveryMode::LOW_PRIORITY);
     ext.set_dest_id(0x03);

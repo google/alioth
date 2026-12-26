@@ -37,7 +37,7 @@ fn test_translate_msi_addr(#[case] addr: u64, #[case] expected: u64) {
 #[case(
     VmSpec {
         coco: Some(CocoSpec::AmdSev {
-            policy: SevPolicy(0x5)
+            policy: SevPolicy::from_bits(0x5)
         })
     },
     KvmVmType::DEFAULT
@@ -45,7 +45,7 @@ fn test_translate_msi_addr(#[case] addr: u64, #[case] expected: u64) {
 #[case(
     VmSpec {
         coco: Some(CocoSpec::AmdSnp {
-            policy: SnpPolicy(0x30000)
+            policy: SnpPolicy::from_bits(0x30000)
         })
     },
     KvmVmType::SNP

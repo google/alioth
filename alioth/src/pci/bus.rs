@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::mem;
 use crate::mem::emulated::{Action, Mmio};
@@ -24,21 +24,22 @@ use crate::pci::host_bridge::HostBridge;
 use crate::pci::segment::{PciSegment, ReservedSlot};
 use crate::pci::{Bdf, Pci, Result};
 
-bitfield! {
-    #[derive(Copy, Clone, Default)]
-    struct Address(u32);
-    impl Debug;
-    impl new;
-    pub bool, enabled, set_enabled: 31;
-    pub u8, bus, set_bus: 23, 16;
-    pub u8, dev, set_dev: 15, 11;
-    pub u8, func, set_func: 10, 8;
-    pub u8, offset, set_offset: 7, 0;
+#[bitfield(u32, from_fields = true)]
+struct Address {
+    pub offset: u8,
+    #[bits(3)]
+    pub func: u8,
+    #[bits(5)]
+    pub dev: u8,
+    pub bus: u8,
+    #[bits(7)]
+    __: u8,
+    pub enabled: bool,
 }
 
 impl Address {
     pub fn to_ecam_addr(self) -> u64 {
-        let v = self.0 as u64;
+        let v = self.into_bits() as u64;
         ((v & 0xff_ff00) << 4) | (v & 0xfc)
     }
 }
@@ -64,7 +65,7 @@ impl Mmio for PciIoBus {
                 }
             }
             4..=7 => {
-                let addr = Address(self.address.load(Ordering::Acquire));
+                let addr = Address::from_bits(self.address.load(Ordering::Acquire));
                 if addr.enabled() {
                     let ecam_addr = addr.to_ecam_addr() | (offset & 0b11);
                     self.segment.read(ecam_addr, size)
@@ -85,7 +86,7 @@ impl Mmio for PciIoBus {
                 Ok(Action::None)
             }
             4..=7 => {
-                let addr = Address(self.address.load(Ordering::Acquire));
+                let addr = Address::from_bits(self.address.load(Ordering::Acquire));
                 if addr.enabled() {
                     let ecam_addr = addr.to_ecam_addr() | (offset & 0b11);
                     self.segment.write(ecam_addr, size, val)
@@ -109,7 +110,7 @@ impl PciBus {
         let segment = Arc::new(PciSegment::new());
 
         #[cfg(target_arch = "x86_64")]
-        segment.add(Bdf::new(0, 0, 0), Arc::new(HostBridge::new()));
+        segment.add(Bdf::from_fields(0, 0, 0), Arc::new(HostBridge::new()));
 
         PciBus {
             io_bus: Arc::new(PciIoBus {

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::arch::x86_64::intr::{DeliveryMode, DestinationMode, TriggerMode};
 
@@ -29,35 +29,44 @@ pub const NUM_PINS: u8 = 24;
 
 pub const IOAPIC_VER: u8 = 0x11;
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct RegId(pub u32);
-    impl Debug;
-    impl new;
-    pub u8, id, set_id : 27, 24;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct RegId {
+    #[bits(24)]
+    __: u32,
+    #[bits(4)]
+    pub id: u8,
+    #[bits(4)]
+    __: u8,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct RegVer(pub u32);
-    impl Debug;
-    impl new;
-    pub u8, version, set_version : 7, 0;
-    pub u8, max_entry, set_max_entry : 23, 16;
+#[bitfield(u32, from_fields = true)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct RegVer {
+    #[bits(8)]
+    pub version: u8,
+    __: u8,
+    #[bits(8)]
+    pub max_entry: u8,
+    __: u8,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct RedirectEntry(pub u64);
-    impl Debug;
-    pub u8,	vector, set_vector : 7, 0;
-    pub u8, from into DeliveryMode, delivery_mode, set_delivery_mode : 10, 8;
-    pub u8, from into DestinationMode, dest_mode, set_dest_mode : 11, 11;
-    pub delivery_status, set_delivery_status : 12;
-    pub riority, set_priority : 13;
-    pub irr, set_irr : 14;
-    pub u8, from into TriggerMode, trigger_mode, set_trigger_mode : 15, 15;
-    pub masked, set_masked : 16;
-    pub u8, virt_dest_id_hi, set_virt_dest_id_hi : 55, 49;
-    pub u8, dest_id, set_dest_id : 63, 56;
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct RedirectEntry {
+    pub vector: u8,
+    #[bits(3)]
+    pub delivery_mode: DeliveryMode,
+    #[bits(1)]
+    pub dest_mode: DestinationMode,
+    pub delivery_status: bool,
+    pub polarity: bool,
+    pub irr: bool,
+    #[bits(1)]
+    pub trigger_mode: TriggerMode,
+    pub masked: bool,
+    __: u32,
+    #[bits(7)]
+    pub virt_dest_id_hi: u8,
+    pub dest_id: u8,
 }

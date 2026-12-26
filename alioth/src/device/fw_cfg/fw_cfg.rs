@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::{cmp, fmt};
 
 use alioth_macros::Layout;
-use bitfield::bitfield;
+use bitfields::bitfield;
 use parking_lot::Mutex;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -242,15 +242,17 @@ struct FwCfgDmaAccess {
     address: Bu64,
 }
 
-bitfield! {
-    struct AccessControl(u32);
-    impl Debug;
-    error, set_error: 0;
-    read, _: 1;
-    skip, _: 2;
-    select, _ : 3;
-    write, _ :4;
-    selector, _: 31, 16;
+#[bitfield(u32)]
+struct AccessControl {
+    pub error: bool,
+    pub read: bool,
+    pub skip: bool,
+    pub select: bool,
+    pub write: bool,
+    #[bits(11)]
+    __: u16,
+    #[bits(16)]
+    pub selector: u32,
 }
 
 #[repr(C)]
@@ -434,7 +436,7 @@ impl FwCfg {
                 return;
             }
         };
-        let control = AccessControl(dma_access.control.into());
+        let control = AccessControl::from_bits(dma_access.control.into());
         if control.select() {
             self.selector = control.selector() as u16;
             self.data_offset = 0;
@@ -453,14 +455,14 @@ impl FwCfg {
         } else {
             Err(ErrorKind::InvalidData.into())
         };
-        let mut access_resp = AccessControl(0);
+        let mut access_resp = AccessControl::new();
         if let Err(e) = ret {
             log::error!("fw_cfg: dma operation {dma_access:x?}: {e:x?}");
             access_resp.set_error(true);
         }
         if let Err(e) = self.memory.write_t(
             dma_address + FwCfgDmaAccess::OFFSET_CONTROL as u64,
-            &Bu32::from(access_resp.0),
+            &Bu32::from(access_resp.into_bits()),
         ) {
             log::error!("fw_cfg: finishing dma: {e:?}")
         }

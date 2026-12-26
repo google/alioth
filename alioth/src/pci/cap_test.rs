@@ -79,13 +79,13 @@ fn test_msi_cap_mmio_32() {
     assert_matches!(msi_cap.write(0x4, 4, 0xc000_d000), Ok(_));
     assert_matches!(msi_cap.read(0x4, 4), Ok(0xc000_d000));
 
-    let mut ctrl = MsiMsgCtrl(0);
+    let mut ctrl = MsiMsgCtrl::new();
     ctrl.set_enable(true);
     ctrl.set_multi_msg(5);
     ctrl.set_ext_msg_data(true);
-    assert_matches!(msi_cap.write(0x2, 2, ctrl.0 as u64), Ok(_));
+    assert_matches!(msi_cap.write(0x2, 2, ctrl.into_bits() as u64), Ok(_));
     assert_matches!(msi_cap.read(2, 2), Ok(v) => {
-        let ctrl = MsiMsgCtrl(v as u16);
+        let ctrl = MsiMsgCtrl::from_bits(v as u16);
         assert!(ctrl.enable());
         assert_eq!(ctrl.multi_msg(), 3);
         assert!(!ctrl.ext_msg_data());
@@ -102,7 +102,7 @@ fn test_msi_cap_mmio_32() {
     }
 
     ctrl.set_enable(false);
-    assert_matches!(msi_cap.write(0x2, 2, ctrl.0 as u64), Ok(_));
+    assert_matches!(msi_cap.write(0x2, 2, ctrl.into_bits() as u64), Ok(_));
     for irqfd in &msi_cap.irqfds {
         assert!(irqfd.get_masked());
     }
@@ -123,13 +123,16 @@ fn test_msi_cap_mmio_32_pvm() {
     assert_matches!(msi_cap.write(0x4, 4, 0xc000_d000), Ok(_));
     assert_matches!(msi_cap.read(0x4, 4), Ok(0xc000_d000));
 
-    let mut ctrl = MsiMsgCtrl(0);
+    let mut ctrl = MsiMsgCtrl::new();
     ctrl.set_enable(true);
     ctrl.set_multi_msg(3);
     ctrl.set_ext_msg_data(false);
-    assert_matches!(msi_cap.write(0x0, 4, (ctrl.0 as u64) << 16), Ok(_));
+    assert_matches!(
+        msi_cap.write(0x0, 4, (ctrl.into_bits() as u64) << 16),
+        Ok(_)
+    );
     assert_matches!(msi_cap.read(2, 2), Ok(v) => {
-        let ctrl = MsiMsgCtrl(v as u16);
+        let ctrl = MsiMsgCtrl::from_bits(v as u16);
         assert!(ctrl.enable());
         assert_eq!(ctrl.multi_msg(), 3);
         assert!(!ctrl.ext_msg_data());
@@ -166,13 +169,13 @@ fn test_msi_cap_mmio_64_pvm() {
     assert_matches!(msi_cap.write(0x4, 4, 0xc000_d000), Ok(_));
     assert_matches!(msi_cap.write(0x8, 4, 0x1), Ok(_));
 
-    let mut ctrl = MsiMsgCtrl(0);
+    let mut ctrl = MsiMsgCtrl::new();
     ctrl.set_enable(true);
     ctrl.set_multi_msg(3);
     ctrl.set_ext_msg_data(true);
-    assert_matches!(msi_cap.write(0x2, 2, ctrl.0 as u64), Ok(_));
+    assert_matches!(msi_cap.write(0x2, 2, ctrl.into_bits() as u64), Ok(_));
     assert_matches!(msi_cap.read(2, 2), Ok(v) => {
-        let ctrl = MsiMsgCtrl(v as u16);
+        let ctrl = MsiMsgCtrl::from_bits(v as u16);
         assert!(ctrl.enable());
         assert_eq!(ctrl.multi_msg(), 3);
         assert!(ctrl.ext_msg_data());
@@ -193,7 +196,7 @@ fn test_msi_cap_mmio_64_pvm() {
     }
 
     assert_matches!(msi_cap.reset(), Ok(_));
-    assert_matches!(msi_cap.read(2, 2), Ok(v) if !MsiMsgCtrl(v as u16).enable());
+    assert_matches!(msi_cap.read(2, 2), Ok(v) if !MsiMsgCtrl::from_bits(v as u16).enable());
     for irqfd in &msi_cap.irqfds {
         assert!(irqfd.get_masked());
     }
@@ -204,7 +207,7 @@ fn test_msi_cap_mmio_64_pvm() {
 #[case(2, 0x1)]
 fn test_msix_msg_ctrl(#[case] len: u16, #[case] val: u16) {
     let ctrl = MsixMsgCtrl::new(len);
-    assert_eq!(ctrl.0, val);
+    assert_eq!(ctrl.into_bits(), val);
 }
 
 #[test]
@@ -323,7 +326,7 @@ fn test_msix_table_release_irqfds() {
             addr_lo: 0xfee0_1000,
             addr_hi: 0,
             data: 0x42,
-            control: MsixVectorCtrl(1),
+            control: MsixVectorCtrl::from_bits(1),
         }),
         MsixTableMmioEntry::IrqFd(irqfd),
     ]);

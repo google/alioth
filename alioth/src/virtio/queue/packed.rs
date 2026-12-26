@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, IntoBytes};
 
 use crate::consts;
@@ -37,16 +37,16 @@ struct Desc {
     pub flag: AtomicU16,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct WrappedIndex(pub u16);
-    impl Debug;
-    pub u16, offset, set_offset : 14, 0;
-    pub wrap_counter, set_warp_counter: 15;
+#[bitfield(u16, from_fields = true)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct WrappedIndex {
+    #[bits(15)]
+    pub offset: u16,
+    pub wrap_counter: bool,
 }
 
 impl WrappedIndex {
-    const INIT: WrappedIndex = WrappedIndex(1 << 15);
+    const INIT: WrappedIndex = WrappedIndex::from_fields(0, true);
 
     fn wrapping_add(&self, delta: u16, size: u16) -> WrappedIndex {
         let mut offset = self.offset() + delta;
@@ -55,9 +55,7 @@ impl WrappedIndex {
             offset -= size;
             wrap_counter = !wrap_counter;
         }
-        let mut r = WrappedIndex(offset);
-        r.set_warp_counter(wrap_counter);
-        r
+        WrappedIndex::from_fields(offset, wrap_counter)
     }
 
     fn wrapping_sub(&self, delta: u16, size: u16) -> WrappedIndex {
@@ -69,9 +67,7 @@ impl WrappedIndex {
             offset += size - delta;
             wrap_counter = !wrap_counter;
         }
-        let mut r = WrappedIndex(offset);
-        r.set_warp_counter(wrap_counter);
-        r
+        WrappedIndex::from_fields(offset, wrap_counter)
     }
 }
 
@@ -124,7 +120,8 @@ impl VirtQueue for PackedQueue {
     // are initialized to 1. For packed rings, vhost and vhost-user
     // SET_VRING_BASE encode the avail index in bits 0..16 and the used
     // index in bits 16..32, each laid out like `WrappedIndex`.
-    const INIT_VHOST_BASE: u32 = (WrappedIndex::INIT.0 as u32) << 16 | WrappedIndex::INIT.0 as u32;
+    const INIT_VHOST_BASE: u32 =
+        (WrappedIndex::INIT.into_bits() as u32) << 16 | WrappedIndex::INIT.into_bits() as u32;
 
     fn new(addrs: &RingAddrs, ram: &Arc<Ram>, event_idx: bool) -> Result<Self> {
         let size = addrs.size;
@@ -248,7 +245,7 @@ impl VirtQueue for PackedQueue {
                 return true;
             }
             let event_index =
-                WrappedIndex(unsafe { &*self.interrupt }.index.load(Ordering::Relaxed));
+                WrappedIndex::from_bits(unsafe { &*self.interrupt }.index.load(Ordering::Relaxed));
             let prev_used_index = index.wrapping_sub(delta, self.size);
             let base = prev_used_index.offset();
             let end = base + delta;

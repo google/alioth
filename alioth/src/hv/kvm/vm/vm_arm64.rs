@@ -126,7 +126,7 @@ impl KvmGicV3 {
             KvmVgicAddrType::DIST_V3.raw(),
             &distributor_base,
         )?;
-        let mut redist_region = KvmVgicV3RedistRegion(redistributor_base);
+        let mut redist_region = KvmVgicV3RedistRegion::from_bits(redistributor_base);
         redist_region.set_count(redistributor_count as u64);
         dev.set_attr(
             KvmDevArmVgicGrp::ADDR.raw(),

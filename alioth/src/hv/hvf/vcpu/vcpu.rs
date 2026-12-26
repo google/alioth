@@ -66,8 +66,8 @@ impl HvfVcpu {
         let ret = unsafe { hv_vcpu_create(&mut vcpu_id, &mut exit, null_mut()) };
         check_ret(ret).context(error::CreateVcpu)?;
 
-        let mpidr = MpidrEl1(identity);
-        let ret = unsafe { hv_vcpu_set_sys_reg(vcpu_id, SReg::MPIDR_EL1, mpidr.0) };
+        let mpidr = MpidrEl1::from_bits(identity);
+        let ret = unsafe { hv_vcpu_set_sys_reg(vcpu_id, SReg::MPIDR_EL1, mpidr.into_bits()) };
         check_ret(ret).context(error::VcpuReg)?;
 
         let (sender, receiver) = flume::unbounded();
