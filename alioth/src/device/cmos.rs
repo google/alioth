@@ -14,7 +14,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
@@ -23,10 +23,11 @@ use crate::device::{MmioDev, Pause, Result};
 use crate::mem::emulated::{Action, Mmio};
 use crate::{bitflags, consts, mem};
 
-bitfield! {
-    pub struct CmosReg(pub u8);
-    pub disable_nmi, set_disable_nmi: 7;
-    pub reg, set_reg: 6, 0;
+#[bitfield(u8)]
+pub struct CmosReg {
+    #[bits(7)]
+    pub reg: u8,
+    pub disable_nmi: bool,
 }
 
 consts! {
@@ -41,18 +42,13 @@ consts! {
     }
 }
 
-bitfield! {
-    pub struct CmosRegA(pub u8);
-    impl new;
-    pub u8, from into CmosIntrFreq, intr_freq, set_intr_freq: 3, 0;
-    pub u8, from into CmosTimeBase, time_base, set_time_base: 6, 4;
-    pub update_in_progress, set_update_in_progress: 7;
-}
-
-impl Default for CmosRegA {
-    fn default() -> Self {
-        CmosRegA::new(CmosIntrFreq::HZ_1024, CmosTimeBase::HZ_32768, false)
-    }
+#[bitfield(u8)]
+pub struct CmosRegA {
+    #[bits(4, default = CmosIntrFreq::HZ_1024)]
+    pub intr_freq: CmosIntrFreq,
+    #[bits(3, default = CmosTimeBase::HZ_32768)]
+    pub time_base: CmosTimeBase,
+    pub update_in_progress: bool,
 }
 
 bitflags! {
@@ -100,7 +96,7 @@ impl<C: Clock> Mmio for Cmos<C> {
         let nanos = self.clock.now().as_nanos();
         let ts = Timestamp::from_nanosecond(nanos as i128).unwrap_or(Timestamp::UNIX_EPOCH);
         let now = TimeZone::UTC.to_datetime(ts);
-        let ret = match CmosReg(reg).reg() {
+        let ret = match CmosReg::from_bits(reg).reg() {
             0x00 => now.second() as u8,
             0x02 => now.minute() as u8,
             0x04 => now.hour() as u8,
@@ -117,7 +113,7 @@ impl<C: Clock> Mmio for Cmos<C> {
                 if now.subsec_nanosecond() < 244140 {
                     r.set_update_in_progress(true);
                 }
-                r.0
+                r.into_bits()
             }
             0x0b => (CmosRegB::HOUR_24 | CmosRegB::BINARY_FORMAT).bits(),
             0x0d => CmosRegD::POWER.bits(),

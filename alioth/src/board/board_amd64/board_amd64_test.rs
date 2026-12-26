@@ -145,7 +145,7 @@ fn make_cpuids(
             index: None,
         },
         CpuidResult {
-            eax: CpuidExt8Eax::new(host_phys_bits, 48, guest_phys_bits).0,
+            eax: CpuidExt8Eax::from_fields(host_phys_bits, 48, guest_phys_bits).into_bits(),
             ebx: 0,
             ecx: 0,
             edx: 0,
@@ -191,7 +191,7 @@ fn make_cpuids(
             },
             CpuidResult {
                 eax: 0,
-                ebx: ebx.0,
+                ebx: ebx.into_bits(),
                 ecx: 0,
                 edx: 0,
             },
@@ -215,15 +215,15 @@ fn make_cpuids(
 #[case(make_cpuids(48, 48, false, true, None), None, false, 40)]
 // AMD SEV-SNP (48-bit PA, C-bit at 47, reduction 1) -> 46-bit.
 #[case(
-    make_cpuids(48, 0, true, true, Some(CpuidExt1fEbx::new(47, 1, 0))),
-    Some(CocoSpec::AmdSnp { policy: SnpPolicy(0) }),
+    make_cpuids(48, 0, true, true, Some(CpuidExt1fEbx::from_fields(47, 1, 0))),
+    Some(CocoSpec::AmdSnp { policy: SnpPolicy::new() }),
     false,
     46
 )]
 // AMD SEV-SNP on 40-bit host with C-bit at 39 -> 39-bit.
 #[case(
-    make_cpuids(40, 0, true, false, Some(CpuidExt1fEbx::new(39, 1, 0))),
-    Some(CocoSpec::AmdSnp { policy: SnpPolicy(0) }),
+    make_cpuids(40, 0, true, false, Some(CpuidExt1fEbx::from_fields(39, 1, 0))),
+    Some(CocoSpec::AmdSnp { policy: SnpPolicy::new() }),
     false,
     39
 )]
@@ -255,14 +255,14 @@ fn make_cpuids(
 // AMD SEV when CPUID leaf 0x8000_001f is absent still caps at 46-bit.
 #[case(
     make_cpuids(48, 0, true, true, None),
-    Some(CocoSpec::AmdSev { policy: SevPolicy(0) }),
+    Some(CocoSpec::AmdSev { policy: SevPolicy::new() }),
     false,
     46
 )]
 // AMD SNP with cbit_pos == 0 applies phys_addr_reduction directly.
 #[case(
-    make_cpuids(40, 0, true, false, Some(CpuidExt1fEbx::new(0, 2, 0))),
-    Some(CocoSpec::AmdSnp { policy: SnpPolicy(0) }),
+    make_cpuids(40, 0, true, false, Some(CpuidExt1fEbx::from_fields(0, 2, 0))),
+    Some(CocoSpec::AmdSnp { policy: SnpPolicy::new() }),
     false,
     38
 )]
@@ -305,12 +305,12 @@ fn test_add_topology_leaf_encoding() {
 
 #[test]
 fn test_sev_and_snp_adjust_cpuid() {
-    let host_cbit = CpuidExt1fEbx(__cpuid(0x8000_001f).ebx).cbit_pos();
+    let host_cbit = CpuidExt1fEbx::from_bits(__cpuid(0x8000_001f).ebx).cbit_pos();
 
     // Missing leaf 0x8000_001f fails with MissingCpuid.
     let mut empty = HashMap::new();
     assert_matches!(
-        sev::adjust_cpuid(&CocoSpec::AmdSev { policy: SevPolicy(0) }, &mut empty),
+        sev::adjust_cpuid(&CocoSpec::AmdSev { policy: SevPolicy::new() }, &mut empty),
         Err(Error::MissingCpuid { leaf, .. }) if leaf == CpuidIn { func: 0x8000_001f, index: None }
     );
 
@@ -405,7 +405,7 @@ fn test_sev_and_snp_adjust_cpuid() {
     let mut cpuids = full_cpuids();
     sev::adjust_cpuid(
         &CocoSpec::AmdSev {
-            policy: SevPolicy(0),
+            policy: SevPolicy::new(),
         },
         &mut cpuids,
     )
@@ -415,7 +415,10 @@ fn test_sev_and_snp_adjust_cpuid() {
         index: None,
     }];
     assert_eq!(ext1f.eax, CpuidExt1fEAx::SEV.bits());
-    assert_eq!(ext1f.ebx, CpuidExt1fEbx::new(host_cbit, 1, 0).0);
+    assert_eq!(
+        ext1f.ebx,
+        CpuidExt1fEbx::from_fields(host_cbit, 1, 0).into_bits()
+    );
     assert_eq!((ext1f.ecx, ext1f.edx), (0, 0));
     assert_ne!(
         cpuids[&CpuidIn {
@@ -432,7 +435,7 @@ fn test_sev_and_snp_adjust_cpuid() {
     }));
 
     // SEV-ES sets SEV | SEV_ES.
-    let mut es_policy = SevPolicy(0);
+    let mut es_policy = SevPolicy::new();
     es_policy.set_es(true);
     let mut cpuids = full_cpuids();
     sev::adjust_cpuid(&CocoSpec::AmdSev { policy: es_policy }, &mut cpuids).unwrap();
@@ -450,7 +453,7 @@ fn test_sev_and_snp_adjust_cpuid() {
     let mut cpuids = full_cpuids();
     sev::adjust_cpuid(
         &CocoSpec::AmdSnp {
-            policy: SnpPolicy(0),
+            policy: SnpPolicy::new(),
         },
         &mut cpuids,
     )
@@ -525,7 +528,7 @@ fn test_sev_and_snp_adjust_cpuid() {
     )]);
     sev::adjust_cpuid(
         &CocoSpec::AmdSnp {
-            policy: SnpPolicy(0),
+            policy: SnpPolicy::new(),
         },
         &mut minimal,
     )
@@ -627,7 +630,7 @@ fn test_arch_board_new_vendors_and_missing_leaves() {
     );
     let mut snp_spec = board_tests::fixture_board_spec(4 << 20, 2, false);
     snp_spec.coco = Some(CocoSpec::AmdSnp {
-        policy: SnpPolicy(0),
+        policy: SnpPolicy::new(),
     });
     let snp = ArchBoard::new(&hv, &vm, &snp_spec).unwrap();
     assert!(!snp.cpuids.contains_key(&CpuidIn {

@@ -36,8 +36,8 @@ pub fn adjust_cpuid(coco: &CocoSpec, cpuids: &mut HashMap<CpuidIn, CpuidResult>)
     let Some(out) = cpuids.get_mut(&in_) else {
         return error::MissingCpuid { leaf: in_ }.fail();
     };
-    let host_ebx = CpuidExt1fEbx(__cpuid(in_.func).ebx);
-    out.ebx = CpuidExt1fEbx::new(host_ebx.cbit_pos(), 1, 0).0;
+    let host_ebx = CpuidExt1fEbx::from_bits(__cpuid(in_.func).ebx);
+    out.ebx = CpuidExt1fEbx::from_fields(host_ebx.cbit_pos(), 1, 0).into_bits();
     out.ecx = 0;
     out.edx = 0;
     if let CocoSpec::AmdSev { policy } = coco {

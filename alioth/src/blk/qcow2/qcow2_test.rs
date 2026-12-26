@@ -214,15 +214,15 @@ fn assert_qemu_img_compare_equal(qcow2_path: &Path, raw_path: &Path) {
 }
 
 #[rstest]
-#[case(Qcow2L1(0xfe002cd | (1 << 63)), 0xfe00200)]
-#[case(Qcow2L1(0xfe003ff | (1 << 63)), 0xfe00200)]
+#[case(Qcow2L1::from_bits(0xfe002cd | (1 << 63)), 0xfe00200)]
+#[case(Qcow2L1::from_bits(0xfe003ff | (1 << 63)), 0xfe00200)]
 fn test_l1entry_l2_offset(#[case] entry: Qcow2L1, #[case] offset: u64) {
     assert_eq!(entry.l2_offset(), offset)
 }
 
 #[rstest]
-#[case(Qcow2StdDesc(0xfe00201), 0xfe00200)]
-#[case(Qcow2StdDesc(0xfe003ff), 0xfe00200)]
+#[case(Qcow2StdDesc::from_bits(0xfe00201), 0xfe00200)]
+#[case(Qcow2StdDesc::from_bits(0xfe003ff), 0xfe00200)]
 fn test_std_desc_cluster_offset(#[case] desc: Qcow2StdDesc, #[case] offset: u64) {
     assert_eq!(desc.cluster_offset(), offset)
 }

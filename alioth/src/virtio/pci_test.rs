@@ -1025,7 +1025,7 @@ fn test_device_reset_keeps_msix_table() {
             addr_lo: 0xfee0_1000,
             addr_hi: 0,
             data: 0x42,
-            control: MsixVectorCtrl(0),
+            control: MsixVectorCtrl::from_bits(0),
         }),
         MsixTableMmioEntry::IrqFd(irqfd),
     ]
@@ -1585,19 +1585,19 @@ fn test_pci_irq_sender_config_and_queue_irq() {
                     addr_lo: 0xfee0_0000,
                     addr_hi: 0,
                     data: 0x20,
-                    control: MsixVectorCtrl(0), // unmasked
+                    control: MsixVectorCtrl::from_bits(0), // unmasked
                 }),
                 MsixTableMmioEntry::Entry(MsixTableEntry {
                     addr_lo: 0xfee0_0000,
                     addr_hi: 0,
                     data: 0x21,
-                    control: MsixVectorCtrl(1), // masked
+                    control: MsixVectorCtrl::from_bits(1), // masked
                 }),
                 MsixTableMmioEntry::Entry(MsixTableEntry {
                     addr_lo: 0xfee0_0000,
                     addr_hi: 0x1,
                     data: 0x22,
-                    control: MsixVectorCtrl(0), // unmasked 64-bit
+                    control: MsixVectorCtrl::from_bits(0), // unmasked 64-bit
                 }),
             ]
             .into_boxed_slice(),
@@ -1674,7 +1674,7 @@ fn test_pci_irq_sender_error_sending() {
                 addr_lo: 0xfee0_0000,
                 addr_hi: 0,
                 data: 0x20,
-                control: MsixVectorCtrl(0),
+                control: MsixVectorCtrl::from_bits(0),
             })]
             .into_boxed_slice(),
         ),
@@ -1703,13 +1703,13 @@ fn test_pci_irq_sender_irqfd() {
                     addr_lo: 0xfee0_0000,
                     addr_hi: 0,
                     data: 0x20,
-                    control: MsixVectorCtrl(0),
+                    control: MsixVectorCtrl::from_bits(0),
                 }),
                 MsixTableMmioEntry::Entry(MsixTableEntry {
                     addr_lo: 0xfee0_1000,
                     addr_hi: 0,
                     data: 0x21,
-                    control: MsixVectorCtrl(0),
+                    control: MsixVectorCtrl::from_bits(0),
                 }),
             ]
             .into_boxed_slice(),
@@ -1997,7 +1997,7 @@ fn test_virtio_pci_device_pci_reset() {
             addr_lo: 0xfee0_0000,
             addr_hi: 0,
             data: 0x41,
-            control: MsixVectorCtrl(0),
+            control: MsixVectorCtrl::from_bits(0),
         });
 
     // A fake worker checks that nothing is cleared before it completes the

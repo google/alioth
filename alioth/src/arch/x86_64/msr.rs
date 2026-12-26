@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::{bitflags, consts};
 
@@ -53,12 +53,17 @@ bitflags! {
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct ApicBase(pub u64);
-    impl Debug;
-    pub bsp, set_bsp : 8;
-    pub x2apic, set_x2apic : 10;
-    pub xapic, set_xapic : 11;
-    pub base, set_base : 35, 12;
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct ApicBase {
+    __: u8,
+    pub bsp: bool,
+    #[bits(1)]
+    __: u8,
+    pub x2apic: bool,
+    pub xapic: bool,
+    #[bits(24)]
+    pub base: u64,
+    #[bits(28)]
+    __: u32,
 }

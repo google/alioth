@@ -69,24 +69,25 @@ impl<M: MsiSender> IoApic<M> {
             return Ok(());
         }
 
-        let mut addr_lo = MsiAddrLo(APIC_START as u32);
+        let mut addr_lo = MsiAddrLo::from_bits(APIC_START as u32);
         addr_lo.set_dest_id(entry.dest_id());
         addr_lo.set_virt_dest_id_hi(entry.virt_dest_id_hi());
 
-        let data = MsiData::new(
+        let data = MsiData::from_fields(
             entry.vector(),
             entry.delivery_mode(),
             false,
             entry.trigger_mode(),
         );
 
-        self.msi_sender.send(addr_lo.0 as u64, data.0)
+        self.msi_sender
+            .send(addr_lo.into_bits() as u64, data.into_bits())
     }
 
     fn read_reg(&self, regs: &IoApicRegs) -> u32 {
         match regs.select {
-            IOAPICID | IOAPICARB => regs.id.0,
-            IOAPICVER => RegVer::new(IOAPIC_VER, NUM_PINS - 1).0,
+            IOAPICID | IOAPICARB => regs.id.into_bits(),
+            IOAPICVER => RegVer::from_fields(IOAPIC_VER, NUM_PINS - 1).into_bits(),
             select @ IOREDTBL_BASE..=IOREDTBL_MAX => {
                 let pin = ((select - IOREDTBL_BASE) >> 1) as usize;
                 let Some(entry) = regs.redirtbl.get(pin) else {
@@ -94,9 +95,9 @@ impl<M: MsiSender> IoApic<M> {
                     return 0;
                 };
                 if select % 2 == 0 {
-                    entry.0 as u32
+                    entry.into_bits() as u32
                 } else {
-                    (entry.0 >> 32) as u32
+                    (entry.into_bits() >> 32) as u32
                 }
             }
             unknown => {
@@ -108,7 +109,7 @@ impl<M: MsiSender> IoApic<M> {
 
     fn write_reg(&self, regs: &mut IoApicRegs, val: u32) {
         match regs.select {
-            IOAPICID => regs.id.set_id(RegId(val).id()),
+            IOAPICID => regs.id.write_bits(val),
             IOAPICVER | IOAPICARB => log::warn!("IOAPIC: IOAPICVER and IOAPICARB are read-only"),
             select @ IOREDTBL_BASE..=IOREDTBL_MAX => {
                 let pin = ((select - IOREDTBL_BASE) >> 1) as usize;
@@ -116,11 +117,12 @@ impl<M: MsiSender> IoApic<M> {
                     log::warn!("IOAPIC: write to unknown pin {pin:#x}");
                     return;
                 };
-                entry.0 = if select % 2 == 0 {
-                    (entry.0 & 0xffffffff00000000) | (val as u64)
+                let bits = if select % 2 == 0 {
+                    (entry.into_bits() & 0xffffffff00000000) | (val as u64)
                 } else {
-                    (entry.0 & 0x00000000ffffffff) | ((val as u64) << 32)
+                    (entry.into_bits() & 0x00000000ffffffff) | ((val as u64) << 32)
                 };
+                *entry = RedirectEntry::from_bits(bits);
             }
             unknown => {
                 log::warn!("IOAPIC: write to unknown register {unknown:#x} with value {val:#x}");

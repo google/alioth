@@ -55,7 +55,7 @@ impl Mmio for FadtSleepControl {
     }
 
     fn write(&self, _offset: u64, _size: u8, val: u64) -> Result<Action> {
-        let val = FadtSleepControlReg(val as u8);
+        let val = FadtSleepControlReg::from_bits(val as u8);
         if val.slp_en() && val.sle_typx() == 5 {
             Ok(Action::Shutdown)
         } else {

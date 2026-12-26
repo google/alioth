@@ -149,7 +149,7 @@ where
                     selector: 0xf000,
                     base: eip as u64 & 0xffff_0000,
                     limit: 0xffff,
-                    access: SegAccess(0x9b),
+                    access: SegAccess::from_bits(0x9b),
                 },
             )],
             &[],

@@ -157,7 +157,7 @@ macro_rules! get_kvm_seg_reg {
             selector: kvm_segment.selector,
             base: kvm_segment.base,
             limit: kvm_segment.limit,
-            access: SegAccess(access),
+            access: SegAccess::from_bits(access),
         }
     }};
 }

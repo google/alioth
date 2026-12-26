@@ -22,7 +22,7 @@ pub mod segment;
 use std::fmt::{Debug, Display, Formatter};
 use std::sync::Arc;
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use snafu::Snafu;
 
 use crate::device::Pause;
@@ -31,14 +31,14 @@ use crate::mem::{IoRegion, MemRegion};
 
 use self::config::PciConfig;
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub struct Bdf(pub u16);
-    impl Debug;
-    impl new;
-    pub u8, bus, set_bus: 15, 8;
-    pub u8, dev, set_dev: 7, 3;
-    pub u8, func, set_func: 2, 0;
+#[bitfield(u16, from_fields = true)]
+#[derive(PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Bdf {
+    #[bits(3)]
+    pub func: u8,
+    #[bits(5)]
+    pub dev: u8,
+    pub bus: u8,
 }
 
 impl Display for Bdf {

@@ -31,15 +31,15 @@ use crate::sys::kvm::{
 };
 
 pub fn translate_msi_addr(addr_lo: u32, addr_hi: u32) -> (u32, u32) {
-    let mut addr_lo = MsiAddrLo(addr_lo);
-    let mut addr_hi = MsiAddrHi(addr_hi);
+    let mut addr_lo = MsiAddrLo::from_bits(addr_lo);
+    let mut addr_hi = MsiAddrHi::from_bits(addr_hi);
     if addr_lo.virt_dest_id_hi() == 0 || addr_lo.remappable() || addr_hi.dest_id_hi() != 0 {
-        return (addr_lo.0, addr_hi.0);
+        return (addr_lo.into_bits(), addr_hi.into_bits());
     }
 
     addr_hi.set_dest_id_hi(addr_lo.virt_dest_id_hi() as u32);
     addr_lo.set_virt_dest_id_hi(0);
-    (addr_lo.0, addr_hi.0)
+    (addr_lo.into_bits(), addr_hi.into_bits())
 }
 
 #[derive(Debug, Default)]

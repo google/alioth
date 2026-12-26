@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::sys::ioctl::ioctl_io;
@@ -302,15 +302,16 @@ pub struct VfioDeviceFeatureDmaBuf<const N: usize> {
     pub dma_ranges: [VfioRegionDmaRange; N],
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct VfioDeviceFeatureFlag(pub u32);
-    impl Debug;
-    impl new;
-    pub u16, from into DeviceFeature, index, set_index: 15, 0;
-    pub get, set_get: 16;
-    pub set, set_set: 17;
-    pub probe, set_probe: 18;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct VfioDeviceFeatureFlag {
+    #[bits(16)]
+    pub index: DeviceFeature,
+    pub get: bool,
+    pub set: bool,
+    pub probe: bool,
+    #[bits(13)]
+    __: u16,
 }
 
 #[repr(C)]

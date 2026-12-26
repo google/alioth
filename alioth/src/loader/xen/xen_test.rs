@@ -254,13 +254,13 @@ fn test_load_pvh_pt_note_cmdline_initramfs_and_memmap() {
         init.sregs,
         vec![(SReg::Cr0, Cr0::PE.bits()), (SReg::Cr4, 0)]
     );
-    let mut expected_apic = ApicBase(APIC_START);
+    let mut expected_apic = ApicBase::from_bits(APIC_START);
     expected_apic.set_bsp(true);
     expected_apic.set_xapic(true);
     expected_apic.set_x2apic(true);
     assert_eq!(
         init.msrs,
-        vec![(Msr::APIC_BASE, expected_apic.0), (Msr::EFER, 0)]
+        vec![(Msr::APIC_BASE, expected_apic.into_bits()), (Msr::EFER, 0)]
     );
     assert!(init.seg_regs.iter().any(|(r, _)| *r == SegReg::Cs));
     let gdtr = init

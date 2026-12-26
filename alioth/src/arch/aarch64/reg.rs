@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::{bitflags, consts};
 
@@ -110,18 +110,21 @@ bitflags! {
     }
 }
 
-bitfield! {
-    /// Exception Syndrome Register (EL2)
-    ///
-    /// https://developer.arm.com/documentation/ddi0595/2020-12/AArch64-Registers/ESR-EL2--Exception-Syndrome-Register--EL2-
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    #[repr(transparent)]
-    pub struct EsrEl2(pub u64);
-    impl Debug;
-    pub iss2, _: 36, 32;
-    pub u8, into EsrEl2Ec, ec, _: 31, 26;
-    pub il, _: 25;
-    pub u32, iss, _: 24, 0;
+/// Exception Syndrome Register (EL2)
+///
+/// https://developer.arm.com/documentation/ddi0595/2020-12/AArch64-Registers/ESR-EL2--Exception-Syndrome-Register--EL2-
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct EsrEl2 {
+    #[bits(25)]
+    pub iss: u32,
+    pub il: bool,
+    #[bits(6)]
+    pub ec: EsrEl2Ec,
+    #[bits(5)]
+    pub iss2: u64,
+    #[bits(27)]
+    __: u32,
 }
 
 consts! {
@@ -133,47 +136,63 @@ consts! {
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct EsrEl2DataAbort(pub u32);
-    impl Debug;
-    pub isv, _: 24;
-    pub sas, _: 23, 22;
-    pub sse, _: 21;
-    pub srt, _: 20, 16;
-    pub sf, _: 15;
-    pub ar, _: 14;
-    pub vncr, _: 13;
-    pub set, _: 12, 11;
-    pub fnv, _: 10;
-    pub ea, _: 9;
-    pub cm, _: 8;
-    pub s1ptw, _: 7;
-    pub wnr, _: 6;
-    pub dfsc, _: 5, 0;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct EsrEl2DataAbort {
+    #[bits(6)]
+    pub dfsc: u32,
+    pub wnr: bool,
+    pub s1ptw: bool,
+    pub cm: bool,
+    pub ea: bool,
+    pub fnv: bool,
+    #[bits(2)]
+    pub set: u32,
+    pub vncr: bool,
+    pub ar: bool,
+    pub sf: bool,
+    #[bits(5)]
+    pub srt: u32,
+    pub sse: bool,
+    #[bits(2)]
+    pub sas: u32,
+    pub isv: bool,
+    #[bits(7)]
+    __: u8,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-     pub struct EsrEl2SysReg(pub u32);
-     impl Debug;
-     pub is_read, _: 0;
-     pub u16, crm, _: 4, 1;
-     pub rt, _: 9, 5;
-     pub u16, crn, _: 13, 10;
-     pub u16, op1, _: 16, 14;
-     pub u16, op2, _: 19, 17;
-     pub u16, op0, _: 21, 20;
+#[bitfield(u32)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct EsrEl2SysReg {
+    pub is_read: bool,
+    #[bits(4)]
+    pub crm: u16,
+    #[bits(5)]
+    pub rt: u32,
+    #[bits(4)]
+    pub crn: u16,
+    #[bits(3)]
+    pub op1: u16,
+    #[bits(3)]
+    pub op2: u16,
+    #[bits(2)]
+    pub op0: u16,
+    #[bits(10)]
+    __: u16,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    pub struct MpidrEl1(pub u64);
-    impl Debug;
-    pub u8, aff3, set_aff3: 39, 32;
-    pub u, set_u: 30;
-    pub mt, set_mt: 24;
-    pub u8, aff2, set_aff2: 23, 16;
-    pub u8, aff1, set_aff1: 15, 8;
-    pub u8, aff0, set_aff0: 7, 0;
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct MpidrEl1 {
+    pub aff0: u8,
+    pub aff1: u8,
+    pub aff2: u8,
+    pub mt: bool,
+    #[bits(5)]
+    __: u8,
+    pub u: bool,
+    __: bool,
+    pub aff3: u8,
+    #[bits(24)]
+    __: u32,
 }

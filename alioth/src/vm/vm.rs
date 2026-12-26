@@ -350,7 +350,7 @@ where
         self.ctx.board.memory.register_update_callback(kick)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(slot.bdf().0),
+            u32::from(slot.bdf().into_bits()),
         )?;
         let dev = VirtioPciDevice::new(virtio_dev, msi_sender, registry)?;
         let dev = Arc::new(dev);
@@ -419,7 +419,7 @@ where
         let slot = self.reserve_pci_slot(None)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(slot.bdf().0),
+            u32::from(slot.bdf().into_bits()),
         )?;
         let none = None::<<H::Vm as Vm>::NotifierRegistry>;
         let opts = VfioPciDevOptions { pci: spec.pci };
@@ -442,7 +442,7 @@ where
         let slot = self.reserve_pci_slot(None)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(slot.bdf().0),
+            u32::from(slot.bdf().into_bits()),
         )?;
         let registry = self.create_notifier_registry(&name)?;
         let dev = VfioPciDev::new(
@@ -539,7 +539,7 @@ where
         let slot = self.reserve_pci_slot(None)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(slot.bdf().0),
+            u32::from(slot.bdf().into_bits()),
         )?;
         let none = None::<<H::Vm as Vm>::NotifierRegistry>;
         let dev = VfioPciDev::new(name.clone(), devfd, msi_sender, none, opts)?;

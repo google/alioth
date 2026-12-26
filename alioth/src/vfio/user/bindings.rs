@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::sys::vfio::{VfioDeviceInfoFlag, VfioInfoCapHeader, VfioIrqSetFlag};
@@ -47,14 +47,15 @@ consts! {
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, IntoBytes, FromBytes, Immutable, KnownLayout)]
-    pub struct VfioUserHeaderFlag(pub u32);
-    impl Debug;
-    impl new;
-    pub u8, from into VfioUserMessageType, ty, set_ty: 3, 0;
-    pub no_reply, set_no_reply: 4;
-    pub error, set_error: 5;
+#[bitfield(u32, from_fields = true)]
+#[derive(IntoBytes, FromBytes, Immutable, KnownLayout)]
+pub struct VfioUserHeaderFlag {
+    #[bits(4)]
+    pub ty: VfioUserMessageType,
+    pub no_reply: bool,
+    pub error: bool,
+    #[bits(26)]
+    __: u32,
 }
 
 #[derive(Debug, Copy, Clone, FromBytes, IntoBytes, Immutable, Default)]

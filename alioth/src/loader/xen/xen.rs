@@ -270,25 +270,25 @@ pub fn load<P: AsRef<Path>>(
         selector: 0x10,
         base: 0,
         limit: 0xfff_ffff,
-        access: SegAccess(0xc09b),
+        access: SegAccess::from_bits(0xc09b),
     };
     let boot_ds = SegRegVal {
         selector: 0x18,
         base: 0,
         limit: 0xfff_ffff,
-        access: SegAccess(0xc093),
+        access: SegAccess::from_bits(0xc093),
     };
     let boot_tr = SegRegVal {
         selector: 0x20,
         base: 0,
         limit: 0x67,
-        access: SegAccess(0x8b),
+        access: SegAccess::from_bits(0x8b),
     };
     let boot_ldtr = SegRegVal {
         selector: 0x28,
         base: 0,
         limit: 0,
-        access: SegAccess(0x82),
+        access: SegAccess::from_bits(0x82),
     };
     let gdt = [
         0,
@@ -306,7 +306,7 @@ pub fn load<P: AsRef<Path>>(
 
     let idtr = DtRegVal { base: 0, limit: 0 };
 
-    let mut apic_base = ApicBase(APIC_START);
+    let mut apic_base = ApicBase::from_bits(APIC_START);
     apic_base.set_bsp(true);
     apic_base.set_xapic(true);
     apic_base.set_x2apic(true);
@@ -329,7 +329,7 @@ pub fn load<P: AsRef<Path>>(
             (SegReg::Ldtr, boot_ldtr),
         ],
         dt_regs: vec![(DtReg::Gdtr, gdtr), (DtReg::Idtr, idtr)],
-        msrs: vec![(Msr::APIC_BASE, apic_base.0), (Msr::EFER, 0)],
+        msrs: vec![(Msr::APIC_BASE, apic_base.into_bits()), (Msr::EFER, 0)],
         initramfs: initramfs_range,
     })
 }

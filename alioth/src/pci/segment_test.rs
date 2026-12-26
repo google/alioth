@@ -29,10 +29,10 @@ use crate::pci::segment::{PciSegment, ReservedSlot};
 use crate::pci::{Bdf, Pci, PciBar, Result};
 
 #[rstest]
-#[case(vec![], None, Some(Bdf::new(0, 0, 0)))]
-#[case(vec![Bdf::new(0, 0, 0), Bdf::new(0, 1, 0)], None, Some(Bdf::new(0, 2, 0)))]
-#[case(vec![Bdf::new(0, 0, 0)], Some(Bdf::new(0, 0, 0)), None)]
-#[case(vec![Bdf::new(0, 0, 0)], Some(Bdf::new(0, 1, 0)), Some(Bdf::new(0, 1, 0)))]
+#[case(vec![], None, Some(Bdf::from_fields(0, 0, 0)))]
+#[case(vec![Bdf::from_fields(0, 0, 0), Bdf::from_fields(0, 1, 0)], None, Some(Bdf::from_fields(0, 2, 0)))]
+#[case(vec![Bdf::from_fields(0, 0, 0)], Some(Bdf::from_fields(0, 0, 0)), None)]
+#[case(vec![Bdf::from_fields(0, 0, 0)], Some(Bdf::from_fields(0, 1, 0)), Some(Bdf::from_fields(0, 1, 0)))]
 fn test_pci_segment_reserve(
     #[case] devices: Vec<Bdf>,
     #[case] reserve_bdf: Option<Bdf>,
@@ -60,8 +60,8 @@ fn test_pci_segment_reserve(
 #[test]
 fn test_pci_segment_reserve_guard() {
     let segment = PciSegment::new();
-    let bdf = Bdf::new(2, 1, 0);
-    let base = u64::from(bdf.0) << 12;
+    let bdf = Bdf::from_fields(0, 1, 2);
+    let base = u64::from(bdf.into_bits()) << 12;
 
     let slot = segment.reserve(Some(bdf)).unwrap();
     assert!(segment.reserve(Some(bdf)).is_none());
@@ -98,7 +98,7 @@ fn test_pci_segment_mmio() {
     let base = 8 * (4 << 10);
     let test_dev = Arc::new(PvPanic::new());
 
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), test_dev), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), test_dev), None);
 
     for (offset, expected) in [
         (CommonHeader::OFFSET_VENDOR, PVPANIC_VENDOR_ID),
@@ -122,16 +122,16 @@ fn test_pci_segment_mmio() {
 fn test_pci_segment_next_bdf_wrapping() {
     let segment = PciSegment::new();
 
-    for bdf in [Bdf::new(0, 0, 0), Bdf::new(255, 31, 0)] {
+    for bdf in [Bdf::from_fields(0, 0, 0), Bdf::from_fields(0, 31, 255)] {
         let test_dev = Arc::new(PvPanic::new());
         assert_matches!(segment.add(bdf, test_dev), None);
     }
 
-    *segment.next_bdf.lock() = Bdf::new(255, 31, 0);
+    *segment.next_bdf.lock() = Bdf::from_fields(0, 31, 255);
 
     assert_eq!(
         segment.reserve(None).map(|slot| slot.bdf()),
-        Some(Bdf::new(0, 1, 0))
+        Some(Bdf::from_fields(0, 1, 0))
     );
 }
 
@@ -209,7 +209,7 @@ fn test_assign_resources_all_bar_types() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), dev1.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), dev1.clone()), None);
 
     // Device 2: IO BAR 0 with bit 2 set (must not be treated as BAR_MEM64)
     // followed by 32-bit non-prefetchable BAR 1.
@@ -224,7 +224,7 @@ fn test_assign_resources_all_bar_types() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 2, 0), dev2.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 2, 0), dev2.clone()), None);
 
     segment
         .assign_resources(|non_pref_64| {
@@ -288,7 +288,7 @@ fn test_mem64_non_prefetchable_huge_bar() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), dev.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), dev.clone()), None);
 
     // Place prefetchable window low and 32 GiB non-prefetchable window at top of 64 TiB.
     let gpa_limit = 64u64 << 40;
@@ -332,7 +332,7 @@ fn test_assign_resources_clears_stale_upper_bar_below_4g() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), dev.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), dev.clone()), None);
 
     segment
         .assign_resources(|_| {
@@ -366,7 +366,7 @@ fn test_assign_resources_out_of_space() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), dev.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), dev.clone()), None);
 
     // 64-bit non-prefetchable window is only 64 KiB: 2 MiB BAR 0 doesn't fit,
     // while 4 KiB BAR 2 still succeeds.
@@ -408,7 +408,10 @@ fn test_assign_resources_fills_alignment_gaps() {
                     PciBar::Empty,
                 ],
             ));
-            assert_matches!(segment.add(Bdf::new(0, slot + 1, 0), dev.clone()), None);
+            assert_matches!(
+                segment.add(Bdf::from_fields(0, slot + 1, 0), dev.clone()),
+                None
+            );
             dev
         })
         .collect();
@@ -423,7 +426,10 @@ fn test_assign_resources_fills_alignment_gaps() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 5, 0), mid_dev.clone()), None);
+    assert_matches!(
+        segment.add(Bdf::from_fields(0, 5, 0), mid_dev.clone()),
+        None
+    );
     let pmem_dev = Arc::new(TestPciDev::new(
         [0, 0, BAR_MEM64 | BAR_PREFETCHABLE, 0, 0, 0],
         [
@@ -435,7 +441,10 @@ fn test_assign_resources_fills_alignment_gaps() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 6, 0), pmem_dev.clone()), None);
+    assert_matches!(
+        segment.add(Bdf::from_fields(0, 6, 0), pmem_dev.clone()),
+        None
+    );
 
     let pref_start = (2 << 40) + (2 << 30); // 2 TiB + 2 GiB
     let pref_end = (64 << 40) - (1 << 30); // 64 TiB - 1 GiB
@@ -483,7 +492,7 @@ fn test_assign_resources_empty_window_and_overflow() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), dev.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), dev.clone()), None);
 
     // Inverted non-pref window and u64-overflowing pref window must not panic.
     segment
@@ -520,7 +529,7 @@ fn test_assign_resources_compute_error() {
             PciBar::Empty,
         ],
     ));
-    assert_matches!(segment.add(Bdf::new(0, 1, 0), dev.clone()), None);
+    assert_matches!(segment.add(Bdf::from_fields(0, 1, 0), dev.clone()), None);
 
     let err = segment.assign_resources(|non_pref_64| {
         assert_eq!(non_pref_64, 0x1_0000);

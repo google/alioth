@@ -36,7 +36,7 @@ fn test_cmos() {
     assert_matches!(cmos.write(0x0, 1, 0xa), Ok(_));
     let reg_a = cmos.read(0x1, 1).unwrap();
     assert!(
-        !CmosRegA(reg_a as u8).update_in_progress(),
+        !CmosRegA::from_bits(reg_a as u8).update_in_progress(),
         "CMOS update should be complete"
     );
 
@@ -76,7 +76,7 @@ fn test_cmos_upgrade_in_progress() {
     assert_matches!(cmos.write(0x0, 1, 0xa), Ok(_));
     let reg_a = cmos.read(0x1, 1).unwrap();
     assert!(
-        CmosRegA(reg_a as u8).update_in_progress(),
+        CmosRegA::from_bits(reg_a as u8).update_in_progress(),
         "CMOS update should be in progress"
     );
 }

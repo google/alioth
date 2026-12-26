@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::{bitflags, consts};
@@ -523,19 +523,20 @@ pub struct AcpiPpttProcessor {
     pub number_of_priv_resources: u32,
 }
 
-bitfield! {
-    /// Sleep Control Register
-    ///
-    /// [Spec Table 4.19](https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/04_ACPI_Hardware_Specification/ACPI_Hardware_Specification.html#sleep-control-and-status-registers)
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
-    #[repr(transparent)]
-    pub struct FadtSleepControlReg(pub u8);
-    impl Debug;
-    pub _reserved2, _:  7, 6;
-    pub slp_en, _: 5;
-    pub sle_typx, _: 4, 2;
-    pub ignore, _: 1;
-    pub _reserved1, _: 0;
+/// Sleep Control Register
+///
+/// [Spec Table 4.19](https://uefi.org/htmlspecs/ACPI_Spec_6_4_html/04_ACPI_Hardware_Specification/ACPI_Hardware_Specification.html#sleep-control-and-status-registers)
+#[bitfield(u8)]
+#[derive(PartialEq, Eq, Hash)]
+pub struct FadtSleepControlReg {
+    #[bits(1)]
+    __: u8,
+    pub ignore: bool,
+    #[bits(3)]
+    pub sle_typx: u8,
+    pub slp_en: bool,
+    #[bits(2)]
+    __: u8,
 }
 
 #[cfg(test)]

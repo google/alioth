@@ -51,7 +51,7 @@ use crate::utils;
 #[case(CpuTopology{smt: true, cores: 8, sockets: 1, thread_contiguous: false}, 8, 1)]
 #[case(CpuTopology{smt: true, cores: 8, sockets: 4, thread_contiguous: false}, 45, (1 << 16) | (5 << 8) | 1)]
 fn test_encode_mpidr(#[case] topology: CpuTopology, #[case] index: u16, #[case] mpidr: u64) {
-    assert_eq!(encode_mpidr(&topology, index), MpidrEl1(mpidr));
+    assert_eq!(encode_mpidr(&topology, index), MpidrEl1::from_bits(mpidr));
 }
 
 #[test]
@@ -294,7 +294,7 @@ fn test_arm64_device_tree_and_firmware_boot(
     board
         .pci_bus
         .segment
-        .add(Bdf::new(0, 1, 0), Arc::new(PvPanic::new()));
+        .add(Bdf::from_fields(0, 1, 0), Arc::new(PvPanic::new()));
     board.init_devices().unwrap();
     board.create_firmware_data(&InitState::default()).unwrap();
 

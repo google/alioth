@@ -77,7 +77,7 @@ fn test_vcpu_regs() {
                 selector: 0x10,
                 base: 0,
                 limit: 0xffff_ffff,
-                access: SegAccess(0xa09b),
+                access: SegAccess::from_bits(0xa09b),
             },
         ),
         (
@@ -86,7 +86,7 @@ fn test_vcpu_regs() {
                 selector: 0x18,
                 base: 0,
                 limit: 0xffff_ffff,
-                access: SegAccess(0xc093),
+                access: SegAccess::from_bits(0xc093),
             },
         ),
         (
@@ -95,7 +95,7 @@ fn test_vcpu_regs() {
                 selector: 0x18,
                 base: 0,
                 limit: 0xffff_ffff,
-                access: SegAccess(0xc093),
+                access: SegAccess::from_bits(0xc093),
             },
         ),
         (
@@ -104,7 +104,7 @@ fn test_vcpu_regs() {
                 selector: 0x18,
                 base: 0,
                 limit: 0xffff_ffff,
-                access: SegAccess(0xc093),
+                access: SegAccess::from_bits(0xc093),
             },
         ),
         (
@@ -113,7 +113,7 @@ fn test_vcpu_regs() {
                 selector: 0x18,
                 base: 0,
                 limit: 0xffff_ffff,
-                access: SegAccess(0xc093),
+                access: SegAccess::from_bits(0xc093),
             },
         ),
         (
@@ -122,7 +122,7 @@ fn test_vcpu_regs() {
                 selector: 0x18,
                 base: 0,
                 limit: 0xffff_ffff,
-                access: SegAccess(0xc093),
+                access: SegAccess::from_bits(0xc093),
             },
         ),
         (
@@ -131,7 +131,7 @@ fn test_vcpu_regs() {
                 selector: 0x20,
                 base: 0,
                 limit: 0xf_ffff,
-                access: SegAccess(0x8b),
+                access: SegAccess::from_bits(0x8b),
             },
         ),
         (
@@ -140,7 +140,7 @@ fn test_vcpu_regs() {
                 selector: 0x28,
                 base: 0,
                 limit: 0xf_ffff,
-                access: SegAccess(0x82),
+                access: SegAccess::from_bits(0x82),
             },
         ),
     ];
@@ -219,7 +219,7 @@ fn test_kick_before_kvm_run() {
         selector: 0,
         base: 0,
         limit: 0xffff,
-        access: SegAccess(0x9b),
+        access: SegAccess::from_bits(0x9b),
     };
     vcpu.set_sregs(&[], &[(SegReg::Cs, cs)], &[]).unwrap();
     vcpu.set_regs(&[(Reg::Rip, 0), (Reg::Rflags, 0x2)]).unwrap();
@@ -307,25 +307,25 @@ fn test_kvm_run() {
         selector: 0x10,
         base: 0,
         limit: 0xffff_ffff,
-        access: SegAccess(0xa09b),
+        access: SegAccess::from_bits(0xa09b),
     };
     let ds = SegRegVal {
         selector: 0x18,
         base: 0,
         limit: 0xffff_ffff,
-        access: SegAccess(0xc093),
+        access: SegAccess::from_bits(0xc093),
     };
     let tr = SegRegVal {
         selector: 0x20,
         base: 0,
         limit: 0,
-        access: SegAccess(0x8b),
+        access: SegAccess::from_bits(0x8b),
     };
     let ldtr = SegRegVal {
         selector: 0x28,
         base: 0,
         limit: 0,
-        access: SegAccess(0x82),
+        access: SegAccess::from_bits(0x82),
     };
     let gdt = [
         0,

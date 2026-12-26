@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use alioth_macros::Layout;
-use bitfield::bitfield;
+use bitfields::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::utils::endian::{Bu32, Bu64};
@@ -140,44 +140,47 @@ pub struct Qcow2ExtHdr {
     pub length: Bu32,
 }
 
-bitfield! {
-    /// QCOW2 L1 Table Entry
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
-    #[repr(transparent)]
-    pub struct Qcow2L1(pub u64);
-    impl Debug;
-    pub rc1, _: 63;
-    pub offset, _: 55, 9;
+/// QCOW2 L1 Table Entry
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
+pub struct Qcow2L1 {
+    #[bits(9)]
+    __: u16,
+    #[bits(47)]
+    pub offset: u64,
+    #[bits(7)]
+    __: u8,
+    pub rc1: bool,
 }
 
 impl Qcow2L1 {
     pub fn l2_offset(&self) -> u64 {
-        self.0 & QCOW2_OFFSET_MASK
+        self.into_bits() & QCOW2_OFFSET_MASK
     }
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
-    #[repr(transparent)]
-    pub struct Qcow2L2(pub u64);
-    impl Debug;
-    pub desc, _: 61, 0;
-    pub compressed, _: 62;
-    pub rc1, _: 63;
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
+pub struct Qcow2L2 {
+    #[bits(62)]
+    pub desc: u64,
+    pub compressed: bool,
+    pub rc1: bool,
 }
 
-bitfield! {
-    #[derive(Copy, Clone, Default, PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
-    #[repr(transparent)]
-    pub struct Qcow2StdDesc(pub u64);
-    impl Debug;
-    pub offset, _: 55, 9;
-    pub zero, _: 0;
+#[bitfield(u64)]
+#[derive(PartialEq, Eq, Hash, KnownLayout, Immutable, FromBytes, IntoBytes)]
+pub struct Qcow2StdDesc {
+    pub zero: bool,
+    __: u8,
+    #[bits(47)]
+    pub offset: u64,
+    __: u8,
 }
 
 impl Qcow2StdDesc {
     pub fn cluster_offset(&self) -> u64 {
-        self.0 & QCOW2_OFFSET_MASK
+        self.into_bits() & QCOW2_OFFSET_MASK
     }
 }
 

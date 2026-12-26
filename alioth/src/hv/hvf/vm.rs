@@ -319,7 +319,7 @@ impl Vm for HvfVm {
     }
 
     fn stop_vcpu<T>(&self, identity: u64, _handle: &JoinHandle<T>) -> Result<()> {
-        let mpidr = MpidrEl1(identity);
+        let mpidr = MpidrEl1::from_bits(identity);
 
         let vcpus = self.vcpus.lock();
         let Some(vcpu) = vcpus.get(&mpidr) else {

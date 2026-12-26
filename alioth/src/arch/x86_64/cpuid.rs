@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use bitfield::bitfield;
+use bitfields::bitfield;
 
 use crate::bitflags;
 
@@ -58,12 +58,12 @@ bitflags! {
     }
 }
 
-bitfield! {
-    pub struct CpuidExt8Eax(pub u32);
-    impl new;
-    pub u8, phys_bits, set_phys_bits : 7, 0;
-    pub u8, virt_bits, set_virt_bits : 15, 8;
-    pub u8, guest_phys_bits, set_guest_phys_bits : 23, 16;
+#[bitfield(u32, from_fields = true)]
+pub struct CpuidExt8Eax {
+    pub phys_bits: u8,
+    pub virt_bits: u8,
+    pub guest_phys_bits: u8,
+    __: u8,
 }
 
 bitflags! {
@@ -80,12 +80,15 @@ bitflags! {
     }
 }
 
-bitfield! {
-    pub struct CpuidExt1fEbx(pub u32);
-    impl new;
-    pub u8, cbit_pos, set_cbit_pos : 5, 0;
-    pub u8, phys_addr_reduction, set_phys_addr_reduction : 11, 6;
-    pub u8, num_vmpl, set_num_vmpl : 15, 12;
+#[bitfield(u32, from_fields = true)]
+pub struct CpuidExt1fEbx {
+    #[bits(6)]
+    pub cbit_pos: u8,
+    #[bits(6)]
+    pub phys_addr_reduction: u8,
+    #[bits(4)]
+    pub num_vmpl: u8,
+    __: u16,
 }
 
 bitflags! {

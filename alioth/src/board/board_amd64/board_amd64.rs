@@ -168,8 +168,8 @@ pub(crate) fn effective_phys_bits(
             func: 0x8000_0008,
             index: None,
         })
-        .map(|out| CpuidExt8Eax(out.eax))
-        .unwrap_or(CpuidExt8Eax(36));
+        .map(|out| CpuidExt8Eax::from_bits(out.eax))
+        .unwrap_or(CpuidExt8Eax::from_bits(36));
     let host_phys_bits = ext8.phys_bits();
     let guest_phys_bits = ext8.guest_phys_bits();
     let mut phys_bits = if host_phys_bits == 0 {
@@ -187,7 +187,7 @@ pub(crate) fn effective_phys_bits(
                 index: None,
             }) =>
         {
-            let ebx = CpuidExt1fEbx(out.ebx);
+            let ebx = CpuidExt1fEbx::from_bits(out.ebx);
             let reduced = phys_bits.saturating_sub(ebx.phys_addr_reduction());
             let cbit_pos = ebx.cbit_pos();
             phys_bits = if cbit_pos > 0 {
