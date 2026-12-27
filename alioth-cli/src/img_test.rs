@@ -336,6 +336,61 @@ fn test_exec_unknown_format(#[case] src: &str, #[case] dst: &str) {
     assert_matches!(img::exec(args), Err(Error::ParseArg { .. }));
 }
 
+#[test]
+fn test_convert_qcow2_many_clusters_and_late_error() {
+    let dir = TempDir::new().unwrap();
+    let input = dir.path().join("input.qcow2");
+    let output = dir.path().join("output.raw");
+
+    // Enough clusters for several workers, the last one being partial.
+    let cluster_size = 512u64;
+    let l2_size = cluster_size / 8;
+    let num_l2 = 8;
+    let num_clusters = num_l2 * l2_size;
+    let l1_offset = cluster_size;
+    let l2_offset = 2 * cluster_size;
+    let data_offset = l2_offset + num_l2 * cluster_size;
+    let virtual_size = num_clusters * cluster_size - 100;
+
+    let mut hdr = qcow2_hdr(9);
+    hdr.size = virtual_size.into();
+    hdr.l1_size = (num_l2 as u32).into();
+    hdr.l1_table_offset = l1_offset.into();
+
+    let f = File::create(&input).unwrap();
+    f.write_all_at(hdr.as_bytes(), 0).unwrap();
+    for i in 0..num_l2 {
+        let l1_entry = Bu64::from((l2_offset + i * cluster_size) | COPIED);
+        f.write_all_at(l1_entry.as_bytes(), l1_offset + i * 8)
+            .unwrap();
+    }
+    let mut expected = vec![0u8; (num_clusters * cluster_size) as usize];
+    // Every third cluster is unallocated.
+    for i in (0..num_clusters).filter(|i| i % 3 != 0) {
+        let offset = data_offset + i * cluster_size;
+        let l2_entry = Bu64::from(offset | COPIED);
+        f.write_all_at(l2_entry.as_bytes(), l2_offset + i * 8)
+            .unwrap();
+        let start = (i * cluster_size) as usize;
+        let data = &mut expected[start..start + cluster_size as usize];
+        data[(i % cluster_size) as usize..].fill(i as u8 | 1);
+        f.write_all_at(data, offset).unwrap();
+    }
+    expected.truncate(virtual_size as usize);
+
+    img::convert_qcow2_to_raw(&input, &output, false).unwrap();
+    assert!(fs::read(&output).unwrap() == expected);
+
+    // An unaligned data offset near the end fails the whole conversion.
+    let bad_entry = Bu64::from((data_offset + 0x200) | 0x100 | COPIED);
+    f.write_all_at(bad_entry.as_bytes(), l2_offset + (num_clusters - 2) * 8)
+        .unwrap();
+    assert_matches!(
+        img::convert_qcow2_to_raw(&input, &output, false),
+        Err(Error::System { error, .. }) if error.kind() == ErrorKind::InvalidData
+    );
+}
+
 #[rstest]
 #[case(0)]
 #[case(512)]
