@@ -35,7 +35,7 @@ use crate::fuse::bindings::{
     FuseForgetIn, FuseGetattrFlag, FuseGetattrIn, FuseInHeader, FuseInitIn, FuseInitOut,
     FuseOpcode, FuseOpenIn, FuseOpenOut, FuseReadIn, FuseReleaseIn, FuseRemovemappingIn,
     FuseRemovemappingOne, FuseRename2In, FuseRenameIn, FuseSetupmappingFlag, FuseSetupmappingIn,
-    FuseSyncfsIn, FuseWriteIn, FuseWriteOut, RenameFlag,
+    FuseSyncfsIn, FuseWriteIn, FuseWriteOut, LinuxOpenFlag, RenameFlag,
 };
 use crate::fuse::{DaxRegion, Fuse, Result, error};
 
@@ -61,6 +61,25 @@ fn fuse_dir_type(e: FileType) -> FuseDirentType {
     }
 }
 
+/// Converts guest open flags without a method in [`OpenOptions`] to host flags.
+#[cfg(target_os = "linux")]
+fn convert_custom_flags(flags: LinuxOpenFlag) -> i32 {
+    flags.bits()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn convert_custom_flags(flags: LinuxOpenFlag) -> i32 {
+    // Other bits are dropped, since they have different meanings on the host.
+    // O_SYNC contains the bit of O_DSYNC on Linux, so check it first.
+    if flags.contains(LinuxOpenFlag::SYNC) {
+        libc::O_SYNC
+    } else if flags.contains(LinuxOpenFlag::DSYNC) {
+        libc::O_DSYNC
+    } else {
+        0
+    }
+}
+
 fn convert_o_flags(flags: i32) -> Result<OpenOptions> {
     let mut opts = OpenOptions::new();
     match flags & libc::O_ACCMODE {
@@ -69,13 +88,15 @@ fn convert_o_flags(flags: i32) -> Result<OpenOptions> {
         libc::O_RDWR => opts.read(true).write(true),
         mode => return error::InvalidAccMode { mode }.fail(),
     };
-    opts.append(flags & libc::O_APPEND == libc::O_APPEND);
-    opts.truncate(flags & libc::O_TRUNC == libc::O_TRUNC);
-    opts.create(flags & libc::O_CREAT == libc::O_CREAT);
-    opts.create_new(flags & (libc::O_CREAT | libc::O_EXCL) == libc::O_CREAT | libc::O_EXCL);
-    let all = libc::O_ACCMODE | libc::O_APPEND | libc::O_TRUNC | libc::O_CREAT | libc::O_EXCL;
+    let flags = LinuxOpenFlag::from_bits_retain(flags & !libc::O_ACCMODE);
+    opts.append(flags.contains(LinuxOpenFlag::APPEND));
+    opts.truncate(flags.contains(LinuxOpenFlag::TRUNC));
+    opts.create(flags.contains(LinuxOpenFlag::CREAT));
+    opts.create_new(flags.contains(LinuxOpenFlag::CREAT | LinuxOpenFlag::EXCL));
+    let all =
+        LinuxOpenFlag::APPEND | LinuxOpenFlag::TRUNC | LinuxOpenFlag::CREAT | LinuxOpenFlag::EXCL;
     // A symbolic link could point to a file outside of the shared directory.
-    opts.custom_flags((flags & !all) | libc::O_NOFOLLOW);
+    opts.custom_flags(convert_custom_flags(flags.difference(all)) | libc::O_NOFOLLOW);
     Ok(opts)
 }
 

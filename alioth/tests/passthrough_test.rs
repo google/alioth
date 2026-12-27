@@ -27,7 +27,7 @@ use alioth::fuse::bindings::{
     FuseDirentType, FuseFlushIn, FuseForgetIn, FuseGetattrFlag, FuseGetattrIn, FuseInHeader,
     FuseInitIn, FuseIoctlIn, FuseOpcode, FuseOpenIn, FusePollIn, FuseReadIn, FuseReleaseIn,
     FuseRemovemappingIn, FuseRemovemappingOne, FuseRename2In, FuseRenameIn, FuseSetupmappingFlag,
-    FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn, LinuxErrno, RenameFlag,
+    FuseSetupmappingIn, FuseSyncfsIn, FuseWriteIn, LinuxErrno, LinuxOpenFlag, RenameFlag,
 };
 use alioth::fuse::passthrough::Passthrough;
 use alioth::fuse::{Error, Fuse};
@@ -155,7 +155,7 @@ fn read_dir_stops_when_buffers_full_test() {
 
 /// Creates a file for reading and writing, truncating it if it exists.
 const CREATE_IN: FuseCreateIn = FuseCreateIn {
-    flags: (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32,
+    flags: (libc::O_RDWR | LinuxOpenFlag::CREAT.bits() | LinuxOpenFlag::TRUNC.bits()) as u32,
     mode: 0o644,
     umask: 0,
     open_flags: 0,
@@ -329,7 +329,7 @@ fn open_test(#[case] symlink: bool) {
         ..hdr(FuseOpcode::OPEN)
     };
     let in_ = FuseOpenIn {
-        flags: (libc::O_RDWR | libc::O_TRUNC) as u32,
+        flags: (libc::O_RDWR | LinuxOpenFlag::TRUNC.bits()) as u32,
         open_flags: 0,
     };
     let ret = fuse.open(&open_hdr, &in_);
@@ -340,6 +340,94 @@ fn open_test(#[case] symlink: bool) {
         assert_eq!(fs::read_to_string(file).unwrap(), "");
     }
     assert_eq!(fs::read_to_string(target).unwrap(), "outside");
+}
+
+#[rstest]
+#[case::create(LinuxOpenFlag::CREAT)]
+#[case::append(LinuxOpenFlag::CREAT | LinuxOpenFlag::APPEND)]
+#[case::exclusive(LinuxOpenFlag::CREAT | LinuxOpenFlag::EXCL)]
+fn create_new_file_test(#[case] flag: LinuxOpenFlag) {
+    let dirs = Dirs::new();
+
+    let mut fuse = dirs.passthrough();
+    let in_ = FuseCreateIn {
+        flags: (libc::O_WRONLY | flag.bits()) as u32,
+        ..CREATE_IN
+    };
+    let ret = fuse.create(&hdr(FuseOpcode::CREATE), &in_, &c_name("file"));
+    assert_matches!(ret, Ok(_));
+    assert!(dirs.share.join("file").is_file());
+}
+
+#[rstest]
+// The value of Linux's O_NONBLOCK is O_EXCL on macOS.
+#[case::nonblock(LinuxOpenFlag::CREAT | LinuxOpenFlag::NONBLOCK, None)]
+#[case::exclusive(LinuxOpenFlag::CREAT | LinuxOpenFlag::EXCL, Some(LinuxErrno::EEXIST.raw()))]
+fn create_existing_file_test(#[case] flag: LinuxOpenFlag, #[case] error: Option<i32>) {
+    let dirs = Dirs::new();
+    let file = dirs.share.join("file");
+    fs::write(&file, "share").unwrap();
+
+    let mut fuse = dirs.passthrough();
+    let in_ = FuseCreateIn {
+        flags: (libc::O_WRONLY | flag.bits()) as u32,
+        ..CREATE_IN
+    };
+    let ret = fuse.create(&hdr(FuseOpcode::CREATE), &in_, &c_name("file"));
+    assert_eq!(ret.err().map(|e| e.error_code()), error);
+    assert_eq!(fs::read_to_string(file).unwrap(), "share");
+}
+
+/// Opens `share/file` for writing, returns its node id and file handle.
+fn open_file(fuse: &mut Passthrough, flag: LinuxOpenFlag) -> (u64, u64) {
+    let entry = fuse
+        .lookup(&hdr(FuseOpcode::LOOKUP), &c_name("file"))
+        .unwrap();
+    let open_hdr = FuseInHeader {
+        nodeid: entry.nodeid,
+        ..hdr(FuseOpcode::OPEN)
+    };
+    let in_ = FuseOpenIn {
+        flags: (libc::O_WRONLY | flag.bits()) as u32,
+        open_flags: 0,
+    };
+    (entry.nodeid, fuse.open(&open_hdr, &in_).unwrap().fh)
+}
+
+#[test]
+fn open_append_test() {
+    let dirs = Dirs::new();
+    let file = dirs.share.join("file");
+    fs::write(&file, "old,").unwrap();
+
+    let mut fuse = dirs.passthrough();
+    let (nodeid, fh) = open_file(&mut fuse, LinuxOpenFlag::APPEND);
+    let write_hdr = FuseInHeader {
+        nodeid,
+        ..hdr(FuseOpcode::WRITE)
+    };
+    let in_ = FuseWriteIn {
+        fh,
+        ..Default::default()
+    };
+    fuse.write(&write_hdr, &in_, &[IoSlice::new(b"new")])
+        .unwrap();
+    assert_eq!(fs::read_to_string(file).unwrap(), "old,new");
+}
+
+#[rstest]
+#[case::dsync(LinuxOpenFlag::DSYNC, libc::O_DSYNC)]
+#[case::sync(LinuxOpenFlag::SYNC, libc::O_SYNC)]
+fn open_sync_test(#[case] flag: LinuxOpenFlag, #[case] expected: i32) {
+    let dirs = Dirs::new();
+    File::create(dirs.share.join("file")).unwrap();
+
+    let mut fuse = dirs.passthrough();
+    let (_, fh) = open_file(&mut fuse, flag);
+    // The file handle of the passthrough is the host file descriptor.
+    let host_flags = unsafe { libc::fcntl(fh as i32, libc::F_GETFL) };
+    assert_ne!(host_flags, -1);
+    assert_eq!(host_flags & (libc::O_SYNC | libc::O_DSYNC), expected);
 }
 
 #[test]

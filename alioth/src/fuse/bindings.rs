@@ -116,6 +116,19 @@ consts! {
     }
 }
 
+// Linux open flags from include/uapi/asm-generic/fcntl.h.
+bitflags! {
+    pub struct LinuxOpenFlag(i32) {
+        CREAT = 1 << 6;
+        EXCL = 1 << 7;
+        TRUNC = 1 << 9;
+        APPEND = 1 << 10;
+        NONBLOCK = 1 << 11;
+        DSYNC = 1 << 12;
+        SYNC = (1 << 20) | (1 << 12);
+    }
+}
+
 bitflags! {
     pub struct FAttrFlag(u32) {
         MODE = 1 << 0;

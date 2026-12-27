@@ -28,7 +28,7 @@ use crate::fuse::bindings::{
     FuseInitIn, FuseInitOut, FuseIoctlIn, FuseOpcode, FuseOpenIn, FuseOpenOut, FuseOutHeader,
     FusePollIn, FuseReadIn, FuseReleaseIn, FuseRemovemappingIn, FuseRemovemappingOne,
     FuseRename2In, FuseRenameIn, FuseSetupmappingFlag, FuseSetupmappingIn, FuseSyncfsIn,
-    FuseWriteIn, FuseWriteOut, LinuxErrno,
+    FuseWriteIn, FuseWriteOut, LinuxErrno, LinuxOpenFlag,
 };
 use crate::fuse::passthrough::Passthrough;
 use crate::fuse::{DaxRegion, Error, Fuse};
@@ -295,7 +295,7 @@ fn test_virtio_fs_worker_end_to_end() {
         let mut create_body = Vec::new();
         create_body.extend_from_slice(
             FuseCreateIn {
-                flags: (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32,
+                flags: (libc::O_RDWR | (LinuxOpenFlag::CREAT | LinuxOpenFlag::TRUNC).bits()) as u32,
                 mode: 0o644,
                 umask: 0,
                 open_flags: 0,

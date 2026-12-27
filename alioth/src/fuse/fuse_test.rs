@@ -14,6 +14,8 @@
 
 use std::io::Error as IoError;
 
+#[cfg(target_os = "linux")]
+use crate::fuse::bindings::LinuxOpenFlag;
 use crate::fuse::bindings::{FuseOpcode, LinuxErrno};
 use crate::fuse::{Error, error};
 
@@ -225,5 +227,21 @@ fn test_linux_errno_constants_match_host() {
         assert_eq!(defined.raw(), expected, "mismatch for {defined:?}");
         let err = Error::from(IoError::from_raw_os_error(expected));
         assert_eq!(err.error_code(), expected, "passthrough for {defined:?}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn test_linux_open_flag_constants_match_host() {
+    for (expected, defined) in [
+        (libc::O_CREAT, LinuxOpenFlag::CREAT),
+        (libc::O_EXCL, LinuxOpenFlag::EXCL),
+        (libc::O_TRUNC, LinuxOpenFlag::TRUNC),
+        (libc::O_APPEND, LinuxOpenFlag::APPEND),
+        (libc::O_NONBLOCK, LinuxOpenFlag::NONBLOCK),
+        (libc::O_DSYNC, LinuxOpenFlag::DSYNC),
+        (libc::O_SYNC, LinuxOpenFlag::SYNC),
+    ] {
+        assert_eq!(defined.bits(), expected, "mismatch for {defined:?}");
     }
 }
