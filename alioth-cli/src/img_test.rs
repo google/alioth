@@ -335,3 +335,18 @@ fn test_exec_unknown_format(#[case] src: &str, #[case] dst: &str) {
     };
     assert_matches!(img::exec(args), Err(Error::ParseArg { .. }));
 }
+
+#[rstest]
+#[case(0)]
+#[case(512)]
+#[case(1024)]
+#[case(1500)]
+fn test_is_zero(#[case] len: usize) {
+    let mut buf = vec![0u8; len];
+    assert!(img::is_zero(&buf));
+    for i in 0..len {
+        buf[i] = 0x80;
+        assert!(!img::is_zero(&buf));
+        buf[i] = 0;
+    }
+}
