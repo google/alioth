@@ -22,6 +22,8 @@ use alioth::errors::{DebugTrace, trace_error};
 use clap::{Args, Subcommand};
 use snafu::{ResultExt, Snafu};
 
+const ZERO_CHECK_BLOCK: usize = 1024;
+
 #[derive(Args, Debug)]
 pub struct ImgArgs {
     #[command(subcommand)]
@@ -113,12 +115,21 @@ fn convert_qcow2_to_raw(input: &Path, output: &Path, backing_files: bool) -> Res
         let len = (virtual_size - offset).min(chunk_size as u64) as usize;
         let slice = &mut buf[..len];
         img.read_at(slice, offset)?;
-        if slice.iter().any(|&b| b != 0) {
+        if !is_zero(slice) {
             output.write_all_at(slice, offset)?;
         }
         offset += len as u64;
     }
     Ok(())
+}
+
+/// Returns `true` if all bytes of `buf` are zero.
+///
+/// It checks a block at a time instead of stopping at the first non-zero byte,
+/// so that the compiler can vectorize the loop.
+fn is_zero(buf: &[u8]) -> bool {
+    buf.chunks(ZERO_CHECK_BLOCK)
+        .all(|block| block.iter().fold(0, |acc, b| acc | b) == 0)
 }
 
 #[cfg(test)]
