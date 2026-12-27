@@ -33,6 +33,7 @@ use crate::fuse::bindings::{
     FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_ROOT_ID, FuseCreateIn, FuseCreateOut,
     FuseInitIn, FuseInitOut, FuseOpcode, FuseOutHeader, FuseReadIn, FuseRemovemappingIn,
     FuseRemovemappingOne, FuseSetupmappingFlag, FuseSetupmappingIn, FuseWriteIn, FuseWriteOut,
+    LinuxOpenFlag,
 };
 use crate::fuse::passthrough::Passthrough;
 use crate::fuse::{self, DaxRegion};
@@ -444,7 +445,7 @@ fn test_vu_fs_end_to_end_with_dax_and_config_variants() {
     let mut create_body = Vec::new();
     create_body.extend_from_slice(
         FuseCreateIn {
-            flags: (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) as u32,
+            flags: (libc::O_RDWR | (LinuxOpenFlag::CREAT | LinuxOpenFlag::TRUNC).bits()) as u32,
             mode: 0o644,
             umask: 0,
             open_flags: 0,
