@@ -919,3 +919,68 @@ fn test_vfio_pci_clears_host_bar_addresses_and_sizes_large_bar64() {
     );
     assert_matches!(cfg.read(config::offset_bar(5) as u64, 4), Ok(0x0000_0180));
 }
+
+#[test]
+fn test_vfio_pci_msix_bar_straddling_access() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+
+    // Table at 0x800 and PBA at 0xc00, both in the middle of page 0 of BAR 0.
+    let msix_cap = MsixCap {
+        header: PciCapHdr {
+            id: PciCapId::MSIX,
+            next: 0,
+        },
+        control: MsixMsgCtrl::new(4),               // 4 entries
+        table_offset: MsixCapOffset::new(0x800, 0), // BAR 0, offset 0x800
+        pba_offset: MsixCapOffset::new(0xc00, 0),   // BAR 0, offset 0xc00
+    };
+    config[0x40..0x40 + std::mem::size_of::<MsixCap>()].copy_from_slice(msix_cap.as_bytes());
+
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-msix-straddle"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+    )
+    .unwrap();
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR for BAR 0");
+    };
+    let MemRange::Emulated(page0) = &bar0.ranges[0] else {
+        panic!("expected Emulated range for page 0");
+    };
+
+    // Entry 0 of the table: addr_lo = 0xfee0_0000.
+    assert_matches!(page0.write(0x800, 4, 0xfee0_0000), Ok(Action::None));
+
+    // Accesses crossing the start (0x800) or the end (0x840) of the table are ignored.
+    assert_matches!(page0.read(0x7fe, 4), Ok(0));
+    assert_matches!(page0.write(0x7fe, 4, 0xaaaa_bbbb), Ok(Action::None));
+    assert_matches!(page0.read(0x7fc, 8), Ok(0));
+    assert_matches!(
+        page0.write(0x7fc, 8, 0x1111_2222_3333_4444),
+        Ok(Action::None)
+    );
+    assert_matches!(page0.read(0x83e, 4), Ok(0));
+    assert_matches!(page0.write(0x83e, 4, 0xcccc_dddd), Ok(Action::None));
+    assert_matches!(page0.read(0x800, 4), Ok(0xfee0_0000));
+
+    // An access reaching into the PBA (0xc00) is handled as a PBA access.
+    assert_matches!(page0.read(0xbfe, 4), Ok(0));
+    assert_matches!(page0.write(0xbfe, 4, 0xeeee_ffff), Ok(Action::None));
+
+    // None of the accesses above reaches the device.
+    let regions = mock.regions.read();
+    let data = &regions[&VfioPciRegion::BAR0.raw()].1;
+    assert!(data[0x7f8..0x848].iter().all(|b| *b == 0));
+    assert!(data[0xbf8..0xc08].iter().all(|b| *b == 0));
+}
