@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::{max, min};
+use std::collections::HashSet;
 use std::fs::File;
 use std::mem::size_of;
 use std::ops::Range;
@@ -32,7 +33,7 @@ use crate::mem::mapped::ArcMemPages;
 use crate::mem::{IoRegion, MemRange, MemRegion, MemRegionCallback, MemRegionEntry, MemRegionType};
 use crate::pci::cap::{
     MsiCapHdr, MsiCapMmio, MsixCap, MsixCapMmio, MsixTableEntry, MsixTableMmio, MsixTableMmioEntry,
-    NullCap, PciCap, PciCapHdr, PciCapId,
+    NullCap, PciCap, PciCapHdr, PciCapId, PcieExtCapHdr, PcieExtCapId,
 };
 use crate::pci::config::{
     BAR_IO, BAR_MEM_MASK, Command, CommonHeader, ConfigHeader, DeviceHeader, EmulatedHeader,
@@ -45,6 +46,10 @@ use crate::sys::vfio::{
 use crate::vfio::device::{Device, RegionInfo, RegionMmap, RegionNotifier};
 use crate::vfio::{PciConfigMirrorSpec, Result, VfioPciSpec, error};
 use crate::{align_down, align_up, mem, sys};
+
+const PCI_CONFIG_HEADER_LEN: usize = 0x40;
+const PCIE_EXT_CAP_START: usize = 0x100;
+const PCIE_CONFIG_LEN: usize = 0x1000;
 
 fn round_up_range(range: &Range<u64>, page_shift: u32, max_end: u64) -> Range<u64> {
     if range.is_empty() {
@@ -439,6 +444,130 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigBytePolicy {
+    Passthrough,
+    Zero,
+    Fixed(u8),
+}
+
+#[derive(Debug)]
+struct MaskedConfigArea<D> {
+    offset: u64,
+    region: Arc<VfioRegionInfo>,
+    dev: Arc<VfioDev<D>>,
+    policies: Box<[ConfigBytePolicy]>,
+}
+
+impl<D> Mmio for MaskedConfigArea<D>
+where
+    D: Device,
+{
+    fn size(&self) -> u64 {
+        self.policies.len() as u64
+    }
+
+    fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
+        let len = usize::from(size);
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(0);
+        };
+        if len == 0 || len > size_of::<u64>() {
+            return Ok(0);
+        }
+        let Some(slice) = start
+            .checked_add(len)
+            .and_then(|end| self.policies.get(start..end))
+        else {
+            log::warn!(
+                "{}: ignoring out-of-bounds config read at {:#x}, size={size}",
+                self.dev.name,
+                self.offset + offset
+            );
+            return Ok(0);
+        };
+        let mut bytes = [0u8; size_of::<u64>()];
+        let mut i = 0;
+        while i < len {
+            match slice[i] {
+                ConfigBytePolicy::Zero => {
+                    i += 1;
+                }
+                ConfigBytePolicy::Fixed(b) => {
+                    bytes[i] = b;
+                    i += 1;
+                }
+                ConfigBytePolicy::Passthrough => {
+                    let run_start = i;
+                    while i < len && slice[i] == ConfigBytePolicy::Passthrough {
+                        i += 1;
+                    }
+                    self.dev
+                        .dev
+                        .read_region(
+                            &self.region,
+                            self.offset + offset + run_start as u64,
+                            &mut bytes[run_start..i],
+                        )
+                        .box_trace(mem::error::Mmio)?;
+                }
+            }
+        }
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
+        let len = usize::from(size);
+        let Ok(start) = usize::try_from(offset) else {
+            return Ok(Action::None);
+        };
+        if len == 0 || len > size_of::<u64>() {
+            return Ok(Action::None);
+        }
+        let Some(slice) = start
+            .checked_add(len)
+            .and_then(|end| self.policies.get(start..end))
+        else {
+            log::warn!(
+                "{}: ignoring out-of-bounds config write at {:#x}, size={size}, val={val:#x}",
+                self.dev.name,
+                self.offset + offset
+            );
+            return Ok(Action::None);
+        };
+        let bytes = val.to_le_bytes();
+        let mut i = 0;
+        while i < len {
+            if slice[i] != ConfigBytePolicy::Passthrough {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < len && slice[i] == ConfigBytePolicy::Passthrough {
+                i += 1;
+            }
+            self.dev
+                .dev
+                .write_region(
+                    &self.region,
+                    self.offset + offset + run_start as u64,
+                    &bytes[run_start..i],
+                )
+                .box_trace(mem::error::Mmio)?;
+        }
+        Ok(Action::None)
+    }
+}
+
+impl<D> PciConfigArea for MaskedConfigArea<D>
+where
+    D: Device,
+{
+    fn reset(&self) -> pci::Result<()> {
+        Ok(())
+    }
+}
+
 /// A capability in the capability list of a device.
 #[derive(Debug, Clone, Copy)]
 struct StdCap {
@@ -470,6 +599,179 @@ fn walk_std_caps(name: &str, buf: &[u8], cap_ptr: u8) -> Vec<StdCap> {
         offset = usize::from(hdr.next & !0b11);
     }
     caps
+}
+
+/// A capability in the PCIe extended capability list of a device.
+#[derive(Debug, Clone, Copy)]
+struct ExtCap {
+    offset: usize,
+    hdr: PcieExtCapHdr,
+}
+
+/// Returns the PCIe extended capabilities of a device in the order of its
+/// extended capability list.
+fn walk_ext_caps(buf: &[u8]) -> Vec<ExtCap> {
+    let mut caps = Vec::new();
+    if buf.len() < PCIE_CONFIG_LEN {
+        return caps;
+    }
+    let mut seen: HashSet<usize> = HashSet::new();
+    let mut offset = PCIE_EXT_CAP_START;
+    while offset >= PCIE_EXT_CAP_START
+        && offset + 4 <= PCIE_CONFIG_LEN
+        && caps.len() < 128
+        && seen.insert(offset)
+    {
+        let Ok((hdr, _)) = PcieExtCapHdr::read_from_prefix(&buf[offset..]) else {
+            break;
+        };
+        if hdr.0 == 0 || hdr.0 == u32::MAX {
+            break;
+        }
+        caps.push(ExtCap { offset, hdr });
+        // The bottom two bits of a next capability offset are reserved.
+        offset = usize::from(hdr.next() & !0b11);
+    }
+    caps
+}
+
+/// Returns the size of a PCIe extended capability, or `None` if it is unknown.
+fn pcie_ext_cap_size(id: PcieExtCapId, cap_buf: &[u8]) -> Option<usize> {
+    match id {
+        PcieExtCapId::ARI | PcieExtCapId::ATS | PcieExtCapId::PASID => Some(8),
+        PcieExtCapId::PRI => Some(0x10),
+        PcieExtCapId::SRIOV => Some(0x40),
+        PcieExtCapId::REBAR | PcieExtCapId::VF_REBAR => {
+            // PCIe Base Spec 7.8.6: Control register at +0x08, bits [7:5] = NumBars (1..=6).
+            let num_bars = usize::from((cap_buf.get(8)? >> 5) & 0x7);
+            (1..=6).contains(&num_bars).then_some(4 + 8 * num_bars)
+        }
+        _ => None,
+    }
+}
+
+fn is_default_hidden_ext_cap(id: PcieExtCapId) -> bool {
+    matches!(
+        id,
+        PcieExtCapId::SRIOV
+            | PcieExtCapId::REBAR
+            | PcieExtCapId::VF_REBAR
+            | PcieExtCapId::ARI
+            | PcieExtCapId::PRI
+            | PcieExtCapId::ATS
+            | PcieExtCapId::PASID
+    )
+}
+
+/// Zeroes the hidden capability at `start` in the guest's view.
+///
+/// A capability of unknown size is masked up to the next capability, or up to
+/// `limit` if no capability follows it.
+fn mask_hidden_cap_range(
+    policies: &mut [ConfigBytePolicy],
+    start: usize,
+    len: Option<usize>,
+    sorted_cap_offsets: &[usize],
+    limit: usize,
+) {
+    let next_cap = sorted_cap_offsets
+        .iter()
+        .copied()
+        .find(|&off| off > start)
+        .unwrap_or(limit);
+    let end = len.map_or(next_cap, |len| min(start.saturating_add(len), next_cap));
+    let end = min(end, min(limit, policies.len()));
+    if start < end {
+        policies[start..end].fill(ConfigBytePolicy::Zero);
+    }
+}
+
+/// Hides the PCIe extended capabilities that are neither emulated nor safe to
+/// pass through from the guest.
+fn filter_ext_caps(name: &str, buf: &[u8], policies: &mut [ConfigBytePolicy]) {
+    let ext_caps = walk_ext_caps(buf);
+    let mut all_ext_offsets: Vec<usize> = ext_caps.iter().map(|c| c.offset).collect();
+    all_ext_offsets.sort_unstable();
+
+    let mut kept_ext: Vec<ExtCap> = Vec::with_capacity(ext_caps.len());
+    for node in ext_caps {
+        let id = node.hdr.id();
+        if is_default_hidden_ext_cap(id) {
+            let len = pcie_ext_cap_size(id, &buf[node.offset..]);
+            log::debug!(
+                "{name}: hiding PCIe ext cap {id:?} at {:#x} (len={len:?})",
+                node.offset,
+            );
+            mask_hidden_cap_range(
+                policies,
+                node.offset,
+                len,
+                &all_ext_offsets,
+                PCIE_CONFIG_LEN,
+            );
+        } else {
+            kept_ext.push(node);
+        }
+    }
+
+    if let Some(first) = kept_ext.first()
+        && first.offset != PCIE_EXT_CAP_START
+    {
+        let null_hdr = PcieExtCapHdr::new(first.offset as u16, 0, PcieExtCapId::NULL);
+        for (dst, byte) in policies[PCIE_EXT_CAP_START..PCIE_EXT_CAP_START + 4]
+            .iter_mut()
+            .zip(null_hdr.0.to_le_bytes())
+        {
+            *dst = ConfigBytePolicy::Fixed(byte);
+        }
+    }
+
+    for i in 0..kept_ext.len() {
+        let new_next = kept_ext.get(i + 1).map_or(0u16, |next| next.offset as u16);
+        let node = &kept_ext[i];
+        if new_next != node.hdr.next() {
+            let mut patched = node.hdr;
+            patched.set_next(new_next);
+            for (dst, byte) in policies[node.offset..node.offset + 4]
+                .iter_mut()
+                .zip(patched.0.to_le_bytes())
+            {
+                *dst = ConfigBytePolicy::Fixed(byte);
+            }
+        }
+    }
+}
+
+fn push_config_gap<D: Device>(
+    extra_areas: &mut MmioBus<Box<dyn PciConfigArea>>,
+    dev: &Arc<VfioDev<D>>,
+    region: &Arc<VfioRegionInfo>,
+    policies: &[ConfigBytePolicy],
+    start: u64,
+    end: u64,
+) -> Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    let slice = &policies[start as usize..end as usize];
+    let area: Box<dyn PciConfigArea> = if slice.iter().all(|p| *p == ConfigBytePolicy::Passthrough)
+    {
+        Box::new(PthConfigArea {
+            offset: start,
+            size: end - start,
+            dev: dev.clone(),
+            region: region.clone(),
+        })
+    } else {
+        Box::new(MaskedConfigArea {
+            offset: start,
+            region: region.clone(),
+            dev: dev.clone(),
+            policies: slice.into(),
+        })
+    };
+    extra_areas.add(start, area)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -703,7 +1005,8 @@ where
         dev_header.expansion_rom = 0;
         dev_header.common.command = Command::empty();
 
-        let mut masked_caps: Vec<(u64, Box<dyn PciConfigArea>)> = vec![];
+        let mut policies = vec![ConfigBytePolicy::Passthrough; region_config.size as usize];
+        let mut emulated_caps: Vec<(u64, Box<dyn PciConfigArea>)> = vec![];
         let mut msix_info = None;
         let mut msi_info = None;
 
@@ -748,13 +1051,13 @@ where
         if let Some((offset, cap)) = msix_info {
             msix_cap = Some(cap.clone());
             let msix_cap_mmio = MsixCapMmio::new(cap);
-            masked_caps.push((offset as u64, Box::new(msix_cap_mmio)));
+            emulated_caps.push((offset as u64, Box::new(msix_cap_mmio)));
             if let Some((offset, hdr)) = msi_info {
                 let null_cap = NullCap {
                     size: hdr.control.cap_size(),
                     next: hdr.header.next,
                 };
-                masked_caps.push((offset as u64, Box::new(null_cap)));
+                emulated_caps.push((offset as u64, Box::new(null_cap)));
             }
         } else if let Some((offset, hdr)) = msi_info {
             let count = 1 << hdr.control.multi_msg_cap();
@@ -771,38 +1074,34 @@ where
 
             let mut msi_cap_mmio = MsiCapMmio::new(hdr.control, irqfds);
             msi_cap_mmio.set_next(hdr.header.next);
-            masked_caps.push((offset as u64, Box::new(msi_cap_mmio)));
+            emulated_caps.push((offset as u64, Box::new(msi_cap_mmio)));
         }
 
+        filter_ext_caps(&cdev.name, buf, &mut policies);
+
         let mut extra_areas: MmioBus<Box<dyn PciConfigArea>> = MmioBus::new();
-        masked_caps.sort_by_key(|(offset, _)| *offset);
-        let mut area_end = 0x40;
-        for (offset, cap) in masked_caps {
-            if area_end < offset {
-                extra_areas.add(
-                    area_end,
-                    Box::new(PthConfigArea {
-                        offset: area_end,
-                        size: offset - area_end,
-                        dev: cdev.clone(),
-                        region: region_config.clone(),
-                    }),
-                )?;
-            }
+        emulated_caps.sort_by_key(|(offset, _)| *offset);
+        let mut area_end = PCI_CONFIG_HEADER_LEN as u64;
+        for (offset, cap) in emulated_caps {
+            push_config_gap(
+                &mut extra_areas,
+                &cdev,
+                &region_config,
+                &policies,
+                area_end,
+                offset,
+            )?;
             area_end = offset + Mmio::size(&*cap);
             extra_areas.add(offset, cap)?;
         }
-        if area_end < region_config.size {
-            extra_areas.add(
-                area_end,
-                Box::new(PthConfigArea {
-                    offset: area_end,
-                    size: region_config.size - area_end,
-                    dev: cdev.clone(),
-                    region: region_config.clone(),
-                }),
-            )?;
-        }
+        push_config_gap(
+            &mut extra_areas,
+            &cdev,
+            &region_config,
+            &policies,
+            area_end,
+            region_config.size,
+        )?;
 
         cdev.reset()?;
 

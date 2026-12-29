@@ -38,6 +38,19 @@ consts! {
     }
 }
 
+consts! {
+    pub struct PcieExtCapId(u16) {
+        NULL = 0x0000;
+        ARI = 0x000e;
+        ATS = 0x000f;
+        SRIOV = 0x0010;
+        PRI = 0x0013;
+        REBAR = 0x0015;
+        PASID = 0x001b;
+        VF_REBAR = 0x0024;
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Default, Clone, FromBytes, Immutable, IntoBytes, KnownLayout, Layout)]
 pub struct PciCapHdr {
@@ -46,13 +59,14 @@ pub struct PciCapHdr {
 }
 
 bitfield! {
-    #[derive(Copy, Clone, Default)]
+    #[derive(Copy, Clone, Default, FromBytes, Immutable, IntoBytes, KnownLayout)]
     #[repr(C)]
     pub struct PcieExtCapHdr(pub u32);
     impl Debug;
-    pub next, _: 31,20;
-    pub version, _: 19,16;
-    pub id, _: 15,0;
+    impl new;
+    pub u16, next, set_next: 31, 20;
+    pub u8, version, set_version: 19, 16;
+    pub u16, from into PcieExtCapId, id, set_id: 15, 0;
 }
 
 bitfield! {
