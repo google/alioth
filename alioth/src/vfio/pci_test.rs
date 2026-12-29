@@ -24,7 +24,8 @@ use crate::hv::tests::{RegisteredAddr, TestMsiSender, TestNotifierRegistry};
 use crate::mem::MemRange;
 use crate::mem::emulated::{Action, Mmio};
 use crate::pci::cap::{
-    MsiCapHdr, MsiMsgCtrl, MsixCap, MsixCapOffset, MsixMsgCtrl, PciCapHdr, PciCapId,
+    MsiCapHdr, MsiMsgCtrl, MsixCap, MsixCapOffset, MsixMsgCtrl, PciCapHdr, PciCapId, PcieExtCapHdr,
+    PcieExtCapId,
 };
 use crate::pci::config::{
     self, BAR_IO, BAR_MEM32, BAR_MEM64, BAR_PREFETCHABLE, Command, CommonHeader, DeviceHeader,
@@ -35,7 +36,9 @@ use crate::sys;
 use crate::sys::vfio::{VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfoFlag};
 use crate::vfio::device::RegionMmap;
 use crate::vfio::device::tests::MockVfioDevice;
-use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev, VfioPciDevOptions, walk_std_caps};
+use crate::vfio::pci::{
+    PthBarRegion, VfioDev, VfioPciDev, VfioPciDevOptions, walk_ext_caps, walk_std_caps,
+};
 use crate::vfio::{Error, PciConfigMirrorSpec, VfioPciSpec};
 
 /// No hypervisor notifier support, i.e. everything is emulated.
@@ -1329,4 +1332,223 @@ fn test_vfio_pci_config_mirror_validation_errors(
         },
     );
     assert_matches!(res, Err(Error::InvalidConfigMirror { detail, .. }) if detail == expected);
+}
+
+fn write_ext_cap_hdr(config: &mut [u8], offset: usize, id: u16, version: u8, next: u16) {
+    let hdr = PcieExtCapHdr::new(next, version, PcieExtCapId::from(id));
+    config[offset..offset + 4].copy_from_slice(&hdr.0.to_le_bytes());
+}
+
+fn walk_guest_ext_caps(cfg: &dyn Mmio) -> Vec<(u64, PcieExtCapHdr)> {
+    let mut caps = Vec::new();
+    let mut off = 0x100u64;
+    for _ in 0..64 {
+        let raw = cfg.read(off, 4).unwrap() as u32;
+        if raw == 0 || raw == u32::MAX {
+            break;
+        }
+        let hdr = PcieExtCapHdr(raw);
+        caps.push((off, hdr));
+        let next = hdr.next() as u64;
+        if next == 0 {
+            break;
+        }
+        off = next;
+    }
+    caps
+}
+
+#[test]
+fn test_vfio_pci_default_ext_cap_filtering() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+
+    // 0x100: AER (0x0001) -> 0x140: REBAR (0x0015, 2 BARs = 20B)
+    // -> 0x180: ARI (0x000e) -> 0x200: SRIOV (0x0010, 64B with VF BARs)
+    // -> 0x280: PRI (0x0013, 16B) -> 0x2c0: ATS (0x000f)
+    // -> 0x2d0: PASID (0x001b) -> 0x300: VSEC (0x000b) -> 0x320: DVSEC (0x0023)
+    // -> 0x340: VF_REBAR (0x0024, 1 BAR = 12B) -> 0
+    write_ext_cap_hdr(&mut config, 0x100, 0x0001, 1, 0x140);
+    config[0x104..0x108].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x140, PcieExtCapId::REBAR.raw(), 1, 0x180);
+    config[0x144..0x148].copy_from_slice(&0xaaaa_bbbbu32.to_le_bytes());
+    config[0x148] = 2 << 5; // NumBars = 2 -> 4 + 8*2 = 20 bytes (0x140..0x154)
+    config[0x150..0x154].copy_from_slice(&0xcccc_ddddu32.to_le_bytes());
+    config[0x154..0x158].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x180, PcieExtCapId::ARI.raw(), 1, 0x200);
+    config[0x184..0x188].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x200, PcieExtCapId::SRIOV.raw(), 1, 0x280);
+    config[0x224..0x228].copy_from_slice(&0x6340_000cu32.to_le_bytes());
+    config[0x23c..0x240].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x280, PcieExtCapId::PRI.raw(), 1, 0x2c0);
+    config[0x28c..0x290].copy_from_slice(&0x0000_0040u32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x2c0, PcieExtCapId::ATS.raw(), 1, 0x2d0);
+    config[0x2c4..0x2c8].copy_from_slice(&0x8000_0001u32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x2d0, PcieExtCapId::PASID.raw(), 1, 0x300);
+    config[0x2d4..0x2d8].copy_from_slice(&0x0001_1400u32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x300, 0x000b, 1, 0x320);
+    config[0x304..0x308].copy_from_slice(&0xfeed_faceu32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x320, 0x0023, 1, 0x340);
+    config[0x324..0x328].copy_from_slice(&0x1357_9bdfu32.to_le_bytes());
+    config[0x33c..0x340].copy_from_slice(&0x0246_8aceu32.to_le_bytes());
+
+    write_ext_cap_hdr(&mut config, 0x340, PcieExtCapId::VF_REBAR.raw(), 1, 0);
+    config[0x348] = 1 << 5; // 1 BAR -> 12 bytes (0x340..0x34c)
+
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-ext-filter"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions::default(),
+    )
+    .unwrap();
+
+    let cfg = dev.config();
+    let chain = walk_guest_ext_caps(cfg);
+    assert_eq!(chain.len(), 3);
+    assert_eq!(
+        (chain[0].0, chain[0].1.id().raw(), chain[0].1.next()),
+        (0x100, 0x0001, 0x300)
+    );
+    assert_eq!(
+        (chain[1].0, chain[1].1.id().raw(), chain[1].1.next()),
+        (0x300, 0x000b, 0x320)
+    );
+    assert_eq!(
+        (chain[2].0, chain[2].1.id().raw(), chain[2].1.next()),
+        (0x320, 0x0023, 0)
+    );
+
+    assert_matches!(cfg.read(0x104, 4), Ok(0x1111_2222));
+    assert_matches!(cfg.read(0x304, 4), Ok(0xfeed_face));
+    assert_matches!(cfg.read(0x154, 4), Ok(0x5566_7788));
+    assert_matches!(cfg.read(0x324, 4), Ok(0x1357_9bdf));
+
+    for off in [
+        0x140u64, 0x144, 0x148, 0x150, 0x180, 0x184, 0x200, 0x224, 0x23c, 0x280, 0x28c, 0x2c0,
+        0x2c4, 0x2d0, 0x2d4, 0x340, 0x348,
+    ] {
+        assert_matches!(cfg.read(off, 4), Ok(0), "offset {off:#x} should read 0");
+    }
+
+    // Writes to hidden SR-IOV registers are dropped without modifying backend.
+    assert_matches!(cfg.write(0x208, 4, 0x0000_0001), Ok(Action::None));
+    let raw_sriov_ctrl = {
+        let regions = mock.regions.read();
+        let data = &regions[&VfioPciRegion::CONFIG.raw()].1;
+        u32::from_le_bytes(data[0x208..0x20c].try_into().unwrap())
+    };
+    assert_eq!(raw_sriov_ctrl, 0);
+}
+
+#[test]
+fn test_vfio_pci_hide_head_ext_cap_inserts_null_header_or_zeros_empty() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    write_ext_cap_hdr(&mut config, 0x100, PcieExtCapId::SRIOV.raw(), 1, 0x180);
+    config[0x124..0x128].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    write_ext_cap_hdr(&mut config, 0x180, 0x000b, 1, 0);
+    config[0x184..0x188].copy_from_slice(&0xabcd_ef01u32.to_le_bytes());
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-head-null"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions::default(),
+    )
+    .unwrap();
+    let cfg = dev.config();
+    let chain = walk_guest_ext_caps(cfg);
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[0].0, 0x100);
+    assert_eq!(chain[0].1.id(), PcieExtCapId::NULL);
+    assert_eq!(chain[0].1.version(), 0);
+    assert_eq!(chain[0].1.next(), 0x180);
+    assert_eq!(chain[1].0, 0x180);
+    assert_eq!(chain[1].1.id().raw(), 0x000b);
+    assert_eq!(chain[1].1.next(), 0);
+    assert_matches!(cfg.read(0x124, 4), Ok(0));
+    assert_matches!(cfg.read(0x184, 4), Ok(0xabcd_ef01));
+
+    let mock2 = Arc::new(MockVfioDevice::default());
+    let mut config2 = create_mock_pci_config_space();
+    write_ext_cap_hdr(&mut config2, 0x100, PcieExtCapId::SRIOV.raw(), 1, 0);
+    mock2.add_config(config2);
+    mock2.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+    let dev2 = VfioPciDev::new(
+        Arc::from("test-all-hidden"),
+        mock2,
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions::default(),
+    )
+    .unwrap();
+    assert_matches!(dev2.config().read(0x100, 4), Ok(0));
+    assert!(walk_guest_ext_caps(dev2.config()).is_empty());
+}
+
+#[test]
+fn test_vfio_pci_ext_cap_list_cycle_and_reserved_pointer_bits() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    // The next pointer of the first capability has its reserved bits set, and
+    // the second capability points back to the first one.
+    write_ext_cap_hdr(&mut config, 0x100, 0x0001, 1, 0x143);
+    write_ext_cap_hdr(&mut config, 0x140, 0x000b, 1, 0x100);
+
+    let caps = walk_ext_caps(&config);
+    let caps: Vec<_> = caps.iter().map(|cap| cap.offset).collect();
+    assert_eq!(caps, [0x100, 0x140]);
+
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+    let dev = VfioPciDev::new(
+        Arc::from("test-ext-cap-cycle"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions::default(),
+    )
+    .unwrap();
+
+    // The guest sees a well-formed list.
+    let chain = walk_guest_ext_caps(dev.config());
+    assert_eq!(chain.len(), 2);
+    assert_eq!((chain[0].0, chain[0].1.next()), (0x100, 0x140));
+    assert_eq!((chain[1].0, chain[1].1.next()), (0x140, 0));
 }
