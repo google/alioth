@@ -243,6 +243,30 @@ fn key_val_pairs<'a>(
     }
 }
 
+fn entry_help(s: &mut String, indent: usize, width: usize, prefix: &str, ident: &str, doc: &str) {
+    next_line(s, indent);
+    let mut lines = doc.lines();
+    let first = lines.next().unwrap_or("");
+    s.push_str(&format!("{prefix}{ident:width$}\t{first}"));
+    for line in lines {
+        next_line(s, indent + prefix.len() + width);
+        s.push('\t');
+        s.push_str(line);
+    }
+}
+
+fn doc_lines(s: &mut String, indent: usize, doc: &str) {
+    let mut lines = doc.lines();
+    next_line(s, indent);
+    if let Some(first) = lines.next() {
+        s.push_str(first);
+    }
+    for line in lines {
+        next_line(s, indent);
+        s.push_str(line);
+    }
+}
+
 fn value_helps(s: &mut String, indent: usize, width: usize, fields: &[FieldHelp]) {
     for f in fields.iter() {
         if f.ident.is_empty() {
@@ -254,18 +278,7 @@ fn value_helps(s: &mut String, indent: usize, width: usize, fields: &[FieldHelp]
         } else if f.doc.is_empty() {
             continue;
         } else {
-            next_line(s, indent);
-            let mut first_line = true;
-            for line in f.doc.lines() {
-                if first_line {
-                    s.push_str(&format!("- {:width$}\t{}", f.ident, line, width = width));
-                    first_line = false;
-                } else {
-                    next_line(s, indent + width + 2);
-                    s.push('\t');
-                    s.push_str(line);
-                }
-            }
+            entry_help(s, indent, width, "- ", f.ident, f.doc);
         }
     }
 }
@@ -314,13 +327,7 @@ fn enum_all_unit_help(s: &mut String, variants: &[FieldHelp], indent: usize) -> 
         return false;
     };
     for variant in variants.iter() {
-        next_line(s, indent);
-        s.push_str(&format!(
-            "* {:width$}\t{}",
-            variant.ident,
-            variant.doc,
-            width = width
-        ));
+        entry_help(s, indent, width, "* ", variant.ident, variant.doc);
     }
     true
 }
@@ -346,14 +353,12 @@ fn enum_help<'a>(
         match &variant.ty {
             TypedHelp::Struct { fields, .. } => {
                 key_val_pairs(s, extra, variant.ident, fields);
-                next_line(s, indent + 2);
-                s.push_str(variant.doc);
+                doc_lines(s, indent + 2, variant.doc);
                 field_helps(s, indent + 2, fields);
             }
             TypedHelp::Unit => {
                 s.push_str(variant.ident);
-                next_line(s, indent + 2);
-                s.push_str(variant.doc);
+                doc_lines(s, indent + 2, variant.doc);
             }
             TypedHelp::String
             | TypedHelp::Int
@@ -364,8 +369,7 @@ fn enum_help<'a>(
                 s.push_str(",<");
                 add_value_type(s, &variant.ty);
                 s.push('>');
-                next_line(s, indent + 2);
-                s.push_str(variant.doc);
+                doc_lines(s, indent + 2, variant.doc);
             }
             _ => todo!("{:?}", variant.ty),
         };
