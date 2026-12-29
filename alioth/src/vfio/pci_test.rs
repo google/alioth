@@ -35,7 +35,7 @@ use crate::sys;
 use crate::sys::vfio::{VfioDeviceInfoFlag, VfioPciIrq, VfioPciRegion, VfioRegionInfoFlag};
 use crate::vfio::device::RegionMmap;
 use crate::vfio::device::tests::MockVfioDevice;
-use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev, VfioPciDevOptions};
+use crate::vfio::pci::{PthBarRegion, VfioDev, VfioPciDev, VfioPciDevOptions, walk_std_caps};
 use crate::vfio::{Error, PciConfigMirrorSpec, VfioPciSpec};
 
 /// No hypervisor notifier support, i.e. everything is emulated.
@@ -513,6 +513,41 @@ fn test_vfio_pci_cap_parsing_malformed(#[case] offset: u8) {
     )
     .unwrap();
     assert_eq!(dev.name(), "test-malformed-cap");
+}
+
+#[test]
+fn test_vfio_pci_cap_list_cycle_and_reserved_pointer_bits() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    // The capabilities pointer and the next pointer of the MSI-X capability
+    // at 0x40 have their reserved bits set, and the vendor specific
+    // capability at 0x50 points back to the MSI-X capability.
+    config[0x34] = 0x43;
+    config[0x41] = 0x52;
+    config[0x50] = PciCapId::VENDOR.raw();
+    config[0x51] = 0x40;
+
+    let caps = walk_std_caps("test-cap-cycle", &config, config[0x34]);
+    let caps: Vec<_> = caps.iter().map(|cap| (cap.offset, cap.id)).collect();
+    assert_eq!(caps, [(0x40, PciCapId::MSIX), (0x50, PciCapId::VENDOR)]);
+
+    // Creating the device does not get stuck in the cycle.
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+    let dev = VfioPciDev::new(
+        Arc::from("test-cap-cycle"),
+        mock,
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(dev.name(), "test-cap-cycle");
 }
 
 #[test]

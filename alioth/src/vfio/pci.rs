@@ -439,6 +439,39 @@ where
     }
 }
 
+/// A capability in the capability list of a device.
+#[derive(Debug, Clone, Copy)]
+struct StdCap {
+    offset: usize,
+    id: PciCapId,
+}
+
+/// Returns the capabilities of a device in the order of its capability list.
+fn walk_std_caps(name: &str, buf: &[u8], cap_ptr: u8) -> Vec<StdCap> {
+    let mut caps = Vec::new();
+    let mut seen = [false; 256];
+    // The bottom two bits of a capability pointer are reserved.
+    let mut offset = usize::from(cap_ptr & !0b11);
+    while offset != 0 {
+        if seen[offset] {
+            log::error!("{name}: cyclic capability list at offset {offset:#x}");
+            break;
+        }
+        seen[offset] = true;
+        let Some(cap_buf) = buf.get(offset..) else {
+            log::error!("{name}: invalid cap offset: {offset:#x}");
+            break;
+        };
+        let Ok((hdr, _)) = PciCapHdr::ref_from_prefix(cap_buf) else {
+            log::error!("{name}: invalid cap header at offset: {offset:#x}");
+            break;
+        };
+        caps.push(StdCap { offset, id: hdr.id });
+        offset = usize::from(hdr.next & !0b11);
+    }
+    caps
+}
+
 #[derive(Debug)]
 pub struct PciPthConfig<D> {
     header: EmulatedHeader,
@@ -674,47 +707,40 @@ where
         let mut msix_info = None;
         let mut msi_info = None;
 
-        if dev_header.common.status.contains(Status::CAP) {
-            let mut cap_offset = dev_header.capability_pointer as usize;
-            while cap_offset != 0 {
-                let Some(cap_buf) = buf.get(cap_offset..) else {
-                    log::error!("{}: invalid cap offset: {cap_offset:#x}", cdev.name);
-                    break;
-                };
-                let Ok((cap_header, _)) = PciCapHdr::ref_from_prefix(cap_buf) else {
+        let std_caps = if dev_header.common.status.contains(Status::CAP) {
+            walk_std_caps(&cdev.name, buf, dev_header.capability_pointer)
+        } else {
+            Vec::new()
+        };
+        for cap in &std_caps {
+            let cap_buf = &buf[cap.offset..];
+            if cap.id == PciCapId::MSIX {
+                if let Ok((mut c, _)) = MsixCap::read_from_prefix(cap_buf) {
+                    c.control.set_enabled(false);
+                    c.control.set_masked(false);
+                    msix_info = Some((cap.offset, c.clone()));
+                } else {
                     log::error!(
-                        "{}: invalid cap header at offset: {cap_offset:#x}",
-                        cdev.name
+                        "{}: MSIX capability is at an invalid offset: {:#x}",
+                        cdev.name,
+                        cap.offset
                     );
-                    break;
-                };
-                if cap_header.id == PciCapId::MSIX {
-                    if let Ok((mut c, _)) = MsixCap::read_from_prefix(cap_buf) {
-                        c.control.set_enabled(false);
-                        c.control.set_masked(false);
-                        msix_info = Some((cap_offset, c.clone()));
-                    } else {
-                        log::error!(
-                            "{}: MSIX capability is at an invalid offset: {cap_offset:#x}",
-                            cdev.name
-                        );
-                    }
-                } else if cap_header.id == PciCapId::MSI {
-                    if let Ok((mut c, _)) = MsiCapHdr::read_from_prefix(cap_buf) {
-                        log::info!("{}: MSI cap header: {c:#x?}", cdev.name);
-                        c.control.set_enable(false);
-                        c.control.set_ext_msg_data_cap(true);
-                        let multi_msg_cap = min(5, c.control.multi_msg_cap());
-                        c.control.set_multi_msg_cap(multi_msg_cap);
-                        msi_info = Some((cap_offset, c));
-                    } else {
-                        log::error!(
-                            "{}: MSI capability is at an invalid offset: {cap_offset:#x}",
-                            cdev.name
-                        );
-                    }
                 }
-                cap_offset = cap_header.next as usize;
+            } else if cap.id == PciCapId::MSI {
+                if let Ok((mut c, _)) = MsiCapHdr::read_from_prefix(cap_buf) {
+                    log::info!("{}: MSI cap header: {c:#x?}", cdev.name);
+                    c.control.set_enable(false);
+                    c.control.set_ext_msg_data_cap(true);
+                    let multi_msg_cap = min(5, c.control.multi_msg_cap());
+                    c.control.set_multi_msg_cap(multi_msg_cap);
+                    msi_info = Some((cap.offset, c));
+                } else {
+                    log::error!(
+                        "{}: MSI capability is at an invalid offset: {:#x}",
+                        cdev.name,
+                        cap.offset
+                    );
+                }
             }
         }
 
