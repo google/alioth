@@ -435,6 +435,58 @@ Mixed choices
 }
 
 #[test]
+fn test_enum_multiline_variant_docs() {
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    enum Mode {
+        /// Short doc.
+        #[serde(alias = "off")]
+        Off,
+        /// First line
+        /// second line.
+        #[serde(alias = "p2p")]
+        P2p,
+        /// Another doc.
+        #[serde(alias = "strict")]
+        Strict,
+    }
+
+    let expected_unit = "\
+Pick mode
+* off   \tShort doc.
+* p2p   \tFirst line
+        \tsecond line.
+* strict\tAnother doc.";
+    assert_eq!(serde_aco::help_text::<Mode>("Pick mode"), expected_unit);
+
+    #[derive(Deserialize, Help)]
+    #[allow(dead_code)]
+    enum MixedMulti {
+        /// Unit line 1
+        /// unit line 2.
+        #[serde(alias = "none")]
+        None,
+        /// Value line 1
+        /// value line 2.
+        #[serde(alias = "val")]
+        Val(u32),
+    }
+
+    let expected_mixed = "\
+Pick mixed
+* none
+  Unit line 1
+  unit line 2.
+* val,<integer>
+  Value line 1
+  value line 2.";
+    assert_eq!(
+        serde_aco::help_text::<MixedMulti>("Pick mixed"),
+        expected_mixed
+    );
+}
+
+#[test]
 fn test_derive_aliases_and_unit_structs() {
     #[derive(Help)]
     struct UnitStruct;
