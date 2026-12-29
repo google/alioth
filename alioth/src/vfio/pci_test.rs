@@ -1078,6 +1078,7 @@ fn test_vfio_pci_config_mirror_carves_mmap_and_routes_rw() {
         VfioPciDevOptions {
             pci: VfioPciSpec {
                 config_mirrors: vec![mirror],
+                ..Default::default()
             },
         },
     )
@@ -1160,6 +1161,7 @@ fn test_vfio_pci_config_mirror_subpage_and_straddling() {
         VfioPciDevOptions {
             pci: VfioPciSpec {
                 config_mirrors: vec![mirror],
+                ..Default::default()
             },
         },
     )
@@ -1234,6 +1236,7 @@ fn test_vfio_pci_config_mirror_multiple() {
         VfioPciDevOptions {
             pci: VfioPciSpec {
                 config_mirrors: vec![mirror_hi, mirror_lo],
+                ..Default::default()
             },
         },
     )
@@ -1328,7 +1331,10 @@ fn test_vfio_pci_config_mirror_validation_errors(
         TestMsiSender::default(),
         no_registry(),
         VfioPciDevOptions {
-            pci: VfioPciSpec { config_mirrors },
+            pci: VfioPciSpec {
+                config_mirrors,
+                ..Default::default()
+            },
         },
     );
     assert_matches!(res, Err(Error::InvalidConfigMirror { detail, .. }) if detail == expected);
@@ -1359,14 +1365,14 @@ fn walk_guest_ext_caps(cfg: &dyn Mmio) -> Vec<(u64, PcieExtCapHdr)> {
 }
 
 #[test]
-fn test_vfio_pci_default_ext_cap_filtering() {
+fn test_vfio_pci_default_ext_cap_filtering_and_user_hide_ext_caps() {
     let mock = Arc::new(MockVfioDevice::default());
     let mut config = create_mock_pci_config_space();
 
     // 0x100: AER (0x0001) -> 0x140: REBAR (0x0015, 2 BARs = 20B)
     // -> 0x180: ARI (0x000e) -> 0x200: SRIOV (0x0010, 64B with VF BARs)
     // -> 0x280: PRI (0x0013, 16B) -> 0x2c0: ATS (0x000f)
-    // -> 0x2d0: PASID (0x001b) -> 0x300: VSEC (0x000b) -> 0x320: DVSEC (0x0023)
+    // -> 0x2d0: PASID (0x001b) -> 0x300: VSEC (0x000b) -> 0x320: DVSEC (0x0023, user-hidden)
     // -> 0x340: VF_REBAR (0x0024, 1 BAR = 12B) -> 0
     write_ext_cap_hdr(&mut config, 0x100, 0x0001, 1, 0x140);
     config[0x104..0x108].copy_from_slice(&0x1111_2222u32.to_le_bytes());
@@ -1416,34 +1422,34 @@ fn test_vfio_pci_default_ext_cap_filtering() {
         mock.clone(),
         TestMsiSender::default(),
         no_registry(),
-        VfioPciDevOptions::default(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                hide_ext_caps: vec![0x0023],
+                ..Default::default()
+            },
+        },
     )
     .unwrap();
 
     let cfg = dev.config();
     let chain = walk_guest_ext_caps(cfg);
-    assert_eq!(chain.len(), 3);
+    assert_eq!(chain.len(), 2);
     assert_eq!(
         (chain[0].0, chain[0].1.id().raw(), chain[0].1.next()),
         (0x100, 0x0001, 0x300)
     );
     assert_eq!(
         (chain[1].0, chain[1].1.id().raw(), chain[1].1.next()),
-        (0x300, 0x000b, 0x320)
-    );
-    assert_eq!(
-        (chain[2].0, chain[2].1.id().raw(), chain[2].1.next()),
-        (0x320, 0x0023, 0)
+        (0x300, 0x000b, 0)
     );
 
     assert_matches!(cfg.read(0x104, 4), Ok(0x1111_2222));
     assert_matches!(cfg.read(0x304, 4), Ok(0xfeed_face));
     assert_matches!(cfg.read(0x154, 4), Ok(0x5566_7788));
-    assert_matches!(cfg.read(0x324, 4), Ok(0x1357_9bdf));
 
     for off in [
         0x140u64, 0x144, 0x148, 0x150, 0x180, 0x184, 0x200, 0x224, 0x23c, 0x280, 0x28c, 0x2c0,
-        0x2c4, 0x2d0, 0x2d4, 0x340, 0x348,
+        0x2c4, 0x2d0, 0x2d4, 0x320, 0x324, 0x33c, 0x340, 0x348,
     ] {
         assert_matches!(cfg.read(off, 4), Ok(0), "offset {off:#x} should read 0");
     }
@@ -1456,6 +1462,16 @@ fn test_vfio_pci_default_ext_cap_filtering() {
         u32::from_le_bytes(data[0x208..0x20c].try_into().unwrap())
     };
     assert_eq!(raw_sriov_ctrl, 0);
+
+    // The registers of a hidden capability of unknown size are masked up to
+    // the next capability.
+    assert_matches!(cfg.write(0x324, 4, 0xffff_ffff), Ok(Action::None));
+    let raw_dvsec = {
+        let regions = mock.regions.read();
+        let data = &regions[&VfioPciRegion::CONFIG.raw()].1;
+        u32::from_le_bytes(data[0x324..0x328].try_into().unwrap())
+    };
+    assert_eq!(raw_dvsec, 0x1357_9bdf);
 }
 
 #[test]
@@ -1551,4 +1567,180 @@ fn test_vfio_pci_ext_cap_list_cycle_and_reserved_pointer_bits() {
     assert_eq!(chain.len(), 2);
     assert_eq!((chain[0].0, chain[0].1.next()), (0x100, 0x140));
     assert_eq!((chain[1].0, chain[1].1.next()), (0x140, 0));
+}
+
+#[test]
+fn test_vfio_pci_hide_std_caps_and_msi_fallback() {
+    let page = sys::host_page_size();
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    config[0x40..0x60].fill(0);
+    config[0x40] = PciCapId::PM.raw(); // PM -> 0x50
+    config[0x41] = 0x50;
+    config[0x42..0x44].copy_from_slice(&0x0003u16.to_le_bytes());
+    config[0x50] = PciCapId::VPD.raw(); // VPD -> 0x60
+    config[0x51] = 0x60;
+    config[0x54..0x58].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    let mut msi_cap = MsiCapHdr {
+        header: PciCapHdr {
+            id: PciCapId::MSI,
+            next: 0x80,
+        },
+        control: MsiMsgCtrl(0),
+    };
+    msi_cap.control.set_multi_msg_cap(1); // 2 vectors
+    config[0x60..0x60 + std::mem::size_of::<MsiCapHdr>()].copy_from_slice(msi_cap.as_bytes());
+    let msix_cap = MsixCap {
+        header: PciCapHdr {
+            id: PciCapId::MSIX,
+            next: 0,
+        },
+        control: MsixMsgCtrl::new(4),
+        table_offset: MsixCapOffset::new(page as u32, 0),
+        pba_offset: MsixCapOffset::new((page + 0x800) as u32, 0),
+    };
+    config[0x80..0x80 + std::mem::size_of::<MsixCap>()].copy_from_slice(msix_cap.as_bytes());
+    mock.add_config(config);
+
+    let tmp_file = tempfile::tempfile().unwrap();
+    tmp_file.set_len(page * 3).unwrap();
+    mock.mmap_fds.write().insert(0, Arc::new(tmp_file));
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page * 3,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE | VfioRegionInfoFlag::MMAP,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-hide-std"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                hide_caps: vec![PciCapId::VPD.raw(), PciCapId::MSIX.raw()],
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+
+    let cfg = dev.config();
+    assert_matches!(cfg.read(0x34, 1), Ok(0x40));
+    assert_matches!(cfg.read(0x40, 4), Ok(0x0003_6001));
+    assert_matches!(cfg.read(0x50, 4), Ok(0));
+    assert_matches!(cfg.read(0x54, 4), Ok(0));
+    assert_matches!(cfg.read(0x80, 4), Ok(0));
+    assert_matches!(cfg.read(0x60, 1), Ok(val) if val == PciCapId::MSI.raw() as u64);
+    assert_matches!(cfg.read(0x61, 1), Ok(0));
+    let events = mock.irq_eventfds.lock().clone();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, VfioPciIrq::MSI.raw());
+    assert_eq!(events[0].2.len(), 2);
+
+    // Hardware MSI-X table/PBA at BAR0 page 1 is STILL carved out of DevMem.
+    let PciBar::Mem(bar0) = &dev.config.header.bars[0] else {
+        panic!("expected Mem BAR for BAR 0");
+    };
+    assert_eq!(bar0.ranges.len(), 3);
+    assert_matches!(&bar0.ranges[0], MemRange::DevMem { pages, .. } if pages.size() == page);
+    assert_matches!(&bar0.ranges[1], MemRange::Emulated(e) if e.size() == page);
+    assert_matches!(&bar0.ranges[2], MemRange::DevMem { pages, .. } if pages.size() == page);
+
+    // Hiding the only cap clears Status::CAP and capability_pointer.
+    let mock2 = Arc::new(MockVfioDevice::default());
+    mock2.add_config(create_mock_pci_config_space());
+    mock2.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        page,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+    let dev2 = VfioPciDev::new(
+        Arc::from("test-hide-all-std"),
+        mock2,
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                hide_caps: vec![PciCapId::MSIX.raw()],
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+    assert_matches!(dev2.config().read(0x34, 1), Ok(0));
+    let status = Status::from_bits_retain(dev2.config().read(0x06, 2).unwrap() as u16);
+    assert!(!status.contains(Status::CAP));
+}
+
+#[test]
+fn test_vfio_pci_hide_caps_of_unknown_size() {
+    let mock = Arc::new(MockVfioDevice::default());
+    let mut config = create_mock_pci_config_space();
+    // 0x40: PM -> 0x60: PCI Express (0x10) -> 0x90: vendor specific, 8 bytes
+    // -> 0xa0: PCI-X (0x07) -> 0
+    config[0x40..0x100].fill(0);
+    config[0x40] = PciCapId::PM.raw();
+    config[0x41] = 0x60;
+    config[0x60] = 0x10;
+    config[0x61] = 0x90;
+    config[0x64..0x68].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    config[0x8c..0x90].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+    config[0x90] = PciCapId::VENDOR.raw();
+    config[0x91] = 0xa0;
+    config[0x92] = 8;
+    config[0x94..0x98].copy_from_slice(&0x99aa_bbccu32.to_le_bytes());
+    config[0x98..0x9c].copy_from_slice(&0xddee_ff00u32.to_le_bytes());
+    config[0xa0] = 0x07;
+    config[0xfc..0x100].copy_from_slice(&0x0bad_cafeu32.to_le_bytes());
+    mock.add_config(config);
+    mock.add_bar(
+        VfioPciRegion::BAR0.raw(),
+        0x10000,
+        VfioRegionInfoFlag::READ | VfioRegionInfoFlag::WRITE,
+        0,
+    );
+
+    let dev = VfioPciDev::new(
+        Arc::from("test-hide-unknown-size"),
+        mock.clone(),
+        TestMsiSender::default(),
+        no_registry(),
+        VfioPciDevOptions {
+            pci: VfioPciSpec {
+                hide_caps: vec![0x10, 0x07],
+                ..Default::default()
+            },
+        },
+    )
+    .unwrap();
+
+    let cfg = dev.config();
+    // The remaining capabilities are linked to each other: PM -> vendor -> 0.
+    assert_matches!(cfg.read(0x41, 1), Ok(0x90));
+    assert_matches!(cfg.read(0x90, 2), Ok(0x0009));
+    assert_matches!(cfg.read(0x94, 4), Ok(0x99aa_bbcc));
+
+    // The PCI Express capability is masked up to the next capability.
+    for off in [0x60u64, 0x64, 0x8c] {
+        assert_matches!(cfg.read(off, 4), Ok(0), "offset {off:#x} should read 0");
+    }
+    assert_matches!(cfg.write(0x64, 4, 0xffff_ffff), Ok(Action::None));
+    let raw_pcie = {
+        let regions = mock.regions.read();
+        let data = &regions[&VfioPciRegion::CONFIG.raw()].1;
+        u32::from_le_bytes(data[0x64..0x68].try_into().unwrap())
+    };
+    assert_eq!(raw_pcie, 0x1122_3344);
+
+    // Registers after the vendor specific capability are still passed through.
+    assert_matches!(cfg.read(0x98, 4), Ok(0xddee_ff00));
+
+    // The PCI-X capability is the last one: it is masked up to the end of the
+    // standard configuration space.
+    for off in [0xa0u64, 0xfc] {
+        assert_matches!(cfg.read(off, 4), Ok(0), "offset {off:#x} should read 0");
+    }
 }

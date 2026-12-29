@@ -573,6 +573,7 @@ where
 struct StdCap {
     offset: usize,
     id: PciCapId,
+    next: u8,
 }
 
 /// Returns the capabilities of a device in the order of its capability list.
@@ -595,7 +596,11 @@ fn walk_std_caps(name: &str, buf: &[u8], cap_ptr: u8) -> Vec<StdCap> {
             log::error!("{name}: invalid cap header at offset: {offset:#x}");
             break;
         };
-        caps.push(StdCap { offset, id: hdr.id });
+        caps.push(StdCap {
+            offset,
+            id: hdr.id,
+            next: hdr.next,
+        });
         offset = usize::from(hdr.next & !0b11);
     }
     caps
@@ -633,6 +638,24 @@ fn walk_ext_caps(buf: &[u8]) -> Vec<ExtCap> {
         offset = usize::from(hdr.next() & !0b11);
     }
     caps
+}
+
+/// Returns the size of a capability, or `None` if it is unknown.
+fn std_cap_size(id: PciCapId, cap_buf: &[u8]) -> Option<usize> {
+    match id {
+        PciCapId::PM | PciCapId::VPD => Some(8),
+        PciCapId::MSI => MsiCapHdr::read_from_prefix(cap_buf)
+            .ok()
+            .map(|(hdr, _)| hdr.control.cap_size() as usize),
+        PciCapId::VENDOR => cap_buf
+            .get(2)
+            .copied()
+            .map(usize::from)
+            .filter(|&len| len >= 3),
+        PciCapId::MSIX => Some(size_of::<MsixCap>()),
+        PciCapId::AF => Some(6),
+        _ => None,
+    }
 }
 
 /// Returns the size of a PCIe extended capability, or `None` if it is unknown.
@@ -686,9 +709,69 @@ fn mask_hidden_cap_range(
     }
 }
 
+/// Hides the capabilities whose IDs are in `hide_caps` from the guest.
+///
+/// Returns the capabilities that stay visible, linked to each other.
+fn filter_std_caps(
+    name: &str,
+    buf: &[u8],
+    caps: Vec<StdCap>,
+    hide_caps: &[u8],
+    header: &mut DeviceHeader,
+    policies: &mut [ConfigBytePolicy],
+) -> Vec<StdCap> {
+    let is_hidden = |cap: &StdCap| hide_caps.contains(&cap.id.raw());
+    if !caps.iter().any(is_hidden) {
+        return caps;
+    }
+
+    let mut all_std_offsets: Vec<usize> = caps.iter().map(|c| c.offset).collect();
+    all_std_offsets.sort_unstable();
+
+    let mut kept = Vec::with_capacity(caps.len());
+    for cap in caps {
+        if is_hidden(&cap) {
+            let len = std_cap_size(cap.id, &buf[cap.offset..]);
+            log::debug!(
+                "{name}: hiding PCI cap {:?} at {:#x} (len={len:?})",
+                cap.id,
+                cap.offset,
+            );
+            mask_hidden_cap_range(
+                policies,
+                cap.offset,
+                len,
+                &all_std_offsets,
+                PCIE_EXT_CAP_START,
+            );
+        } else {
+            kept.push(cap);
+        }
+    }
+
+    header.capability_pointer = kept.first().map_or(0, |cap| cap.offset as u8);
+    if kept.is_empty() {
+        header.common.status.remove(Status::CAP);
+    }
+    for i in 0..kept.len() {
+        let new_next = kept.get(i + 1).map_or(0u8, |next| next.offset as u8);
+        let cap = &mut kept[i];
+        if new_next != cap.next {
+            policies[cap.offset + 1] = ConfigBytePolicy::Fixed(new_next);
+            cap.next = new_next;
+        }
+    }
+    kept
+}
+
 /// Hides the PCIe extended capabilities that are neither emulated nor safe to
-/// pass through from the guest.
-fn filter_ext_caps(name: &str, buf: &[u8], policies: &mut [ConfigBytePolicy]) {
+/// pass through, and those whose IDs are in `hide_ext_caps`, from the guest.
+fn filter_ext_caps(
+    name: &str,
+    buf: &[u8],
+    hide_ext_caps: &[u16],
+    policies: &mut [ConfigBytePolicy],
+) {
     let ext_caps = walk_ext_caps(buf);
     let mut all_ext_offsets: Vec<usize> = ext_caps.iter().map(|c| c.offset).collect();
     all_ext_offsets.sort_unstable();
@@ -696,7 +779,7 @@ fn filter_ext_caps(name: &str, buf: &[u8], policies: &mut [ConfigBytePolicy]) {
     let mut kept_ext: Vec<ExtCap> = Vec::with_capacity(ext_caps.len());
     for node in ext_caps {
         let id = node.hdr.id();
-        if is_default_hidden_ext_cap(id) {
+        if hide_ext_caps.contains(&id.raw()) || is_default_hidden_ext_cap(id) {
             let len = pcie_ext_cap_size(id, &buf[node.offset..]);
             log::debug!(
                 "{name}: hiding PCIe ext cap {id:?} at {:#x} (len={len:?})",
@@ -1007,21 +1090,38 @@ where
 
         let mut policies = vec![ConfigBytePolicy::Passthrough; region_config.size as usize];
         let mut emulated_caps: Vec<(u64, Box<dyn PciConfigArea>)> = vec![];
-        let mut msix_info = None;
-        let mut msi_info = None;
 
         let std_caps = if dev_header.common.status.contains(Status::CAP) {
             walk_std_caps(&cdev.name, buf, dev_header.capability_pointer)
         } else {
             Vec::new()
         };
+        // The hardware MSI-X table and PBA stay trapped in the BARs even if
+        // MSI-X is hidden from the guest.
+        let hw_msix_cap = std_caps
+            .iter()
+            .rfind(|cap| cap.id == PciCapId::MSIX)
+            .and_then(|cap| MsixCap::read_from_prefix(&buf[cap.offset..]).ok())
+            .map(|(cap, _)| cap);
+        let std_caps = filter_std_caps(
+            &cdev.name,
+            buf,
+            std_caps,
+            &opts.pci.hide_caps,
+            &mut dev_header,
+            &mut policies,
+        );
+
+        let mut msix_info: Option<(usize, MsixCap)> = None;
+        let mut msi_info: Option<(usize, MsiCapHdr)> = None;
         for cap in &std_caps {
             let cap_buf = &buf[cap.offset..];
             if cap.id == PciCapId::MSIX {
                 if let Ok((mut c, _)) = MsixCap::read_from_prefix(cap_buf) {
+                    c.header.next = cap.next;
                     c.control.set_enabled(false);
                     c.control.set_masked(false);
-                    msix_info = Some((cap.offset, c.clone()));
+                    msix_info = Some((cap.offset, c));
                 } else {
                     log::error!(
                         "{}: MSIX capability is at an invalid offset: {:#x}",
@@ -1032,6 +1132,7 @@ where
             } else if cap.id == PciCapId::MSI {
                 if let Ok((mut c, _)) = MsiCapHdr::read_from_prefix(cap_buf) {
                     log::info!("{}: MSI cap header: {c:#x?}", cdev.name);
+                    c.header.next = cap.next;
                     c.control.set_enable(false);
                     c.control.set_ext_msg_data_cap(true);
                     let multi_msg_cap = min(5, c.control.multi_msg_cap());
@@ -1047,9 +1148,9 @@ where
             }
         }
 
-        let mut msix_cap = None;
+        let mut guest_msix_count = 0u16;
         if let Some((offset, cap)) = msix_info {
-            msix_cap = Some(cap.clone());
+            guest_msix_count = cap.control.table_len() + 1;
             let msix_cap_mmio = MsixCapMmio::new(cap);
             emulated_caps.push((offset as u64, Box::new(msix_cap_mmio)));
             if let Some((offset, hdr)) = msi_info {
@@ -1077,7 +1178,7 @@ where
             emulated_caps.push((offset as u64, Box::new(msi_cap_mmio)));
         }
 
-        filter_ext_caps(&cdev.name, buf, &mut policies);
+        filter_ext_caps(&cdev.name, buf, &opts.pci.hide_ext_caps, &mut policies);
 
         let mut extra_areas: MmioBus<Box<dyn PciConfigArea>> = MmioBus::new();
         emulated_caps.sort_by_key(|(offset, _)| *offset);
@@ -1105,12 +1206,8 @@ where
 
         cdev.reset()?;
 
-        let msix_count = match &msix_cap {
-            Some(cap) => cap.control.table_len() + 1,
-            None => 0,
-        };
         let msix_entries = RwLock::new(
-            (0..msix_count)
+            (0..guest_msix_count)
                 .map(|_| MsixTableMmioEntry::Entry(MsixTableEntry::default()))
                 .collect(),
         );
@@ -1185,7 +1282,7 @@ where
             let mut region = create_bar_region(
                 cdev.clone(),
                 region_info,
-                msix_cap.as_ref(),
+                hw_msix_cap.as_ref(),
                 msix_table.clone(),
                 msi_sender.clone(),
                 &bar_mirrors,
