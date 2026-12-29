@@ -118,7 +118,10 @@ fn test_parse_args() {
         #[cfg(target_os = "linux")]
         ("id_gpus", "0000:06:0d.0,0000:06:0d.1"),
         #[cfg(target_os = "linux")]
-        ("id_pci_cdev", "config_mirrors=id_cms_cdev"),
+        (
+            "id_pci_cdev",
+            "config_mirrors=id_cms_cdev,hide_caps=0x01,hide_ext_caps=0x000b",
+        ),
         #[cfg(target_os = "linux")]
         ("id_pci_legacy", "config_mirrors=id_cms_legacy"),
         #[cfg(target_os = "linux")]
@@ -242,6 +245,8 @@ fn test_parse_args() {
                     start: 0x88000,
                     size: 4096,
                 }],
+                hide_caps: vec![0x01],
+                hide_ext_caps: vec![0x000b],
             },
         }],
         #[cfg(target_os = "linux")]
@@ -273,6 +278,7 @@ fn test_parse_args() {
                             size: 4096,
                         },
                     ],
+                    ..Default::default()
                 },
             },
             VfioLegacyDeviceSpec {

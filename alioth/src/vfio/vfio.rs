@@ -127,6 +127,12 @@ pub struct VfioPciSpec {
     /// BAR regions mirroring PCI config space (e.g. NVIDIA NV_PCFG).
     #[serde(default)]
     pub config_mirrors: Vec<PciConfigMirrorSpec>,
+    /// Standard PCI capability IDs (0x00..=0xff) to hide from the guest.
+    #[serde(default)]
+    pub hide_caps: Vec<u8>,
+    /// PCIe extended capability IDs (0x0000..=0xffff) to hide from the guest.
+    #[serde(default)]
+    pub hide_ext_caps: Vec<u16>,
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Help)]

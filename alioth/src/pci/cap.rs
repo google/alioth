@@ -32,9 +32,12 @@ use crate::{align_up, consts, impl_mmio_for_zerocopy, mask_bits, mem};
 
 consts! {
     pub struct PciCapId(u8) {
+        PM = 0x01;
+        VPD = 0x03;
         MSI = 0x05;
         VENDOR = 0x09;
         MSIX = 0x11;
+        AF = 0x13;
     }
 }
 
