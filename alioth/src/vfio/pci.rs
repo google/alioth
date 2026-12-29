@@ -55,6 +55,10 @@ fn round_up_range(range: &Range<u64>, page_shift: u32, max_end: u64) -> Range<u6
     if start < end { start..end } else { 0..0 }
 }
 
+fn ranges_overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+    !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
+}
+
 fn create_mapped_bar_pages(
     fd: Arc<File>,
     region_flags: VfioRegionInfoFlag,
@@ -891,10 +895,19 @@ where
 
     fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
         let addr = self.region_start + offset;
+        let end = addr + u64::from(size);
+        let access = addr..end;
         let name = &self.cdev.name;
-        if addr < self.table_range.end && addr + u64::from(size) > self.table_range.start {
+
+        if ranges_overlap(&access, &self.table_range) {
+            if addr < self.table_range.start || end > self.table_range.end {
+                log::warn!(
+                    "{name}: ignoring read straddling MSI-X table at {addr:#x}, size={size}",
+                );
+                return Ok(0);
+            }
             self.table.read(addr - self.table_range.start, size)
-        } else if self.pba_range.contains(&addr) {
+        } else if ranges_overlap(&access, &self.pba_range) {
             log::error!("{name}: reading pba at {addr:#x}, size={size}: unimplemented",);
             Ok(0)
         } else {
@@ -905,14 +918,23 @@ where
 
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
         let addr = self.region_start + offset;
+        let end = addr + u64::from(size);
+        let access = addr..end;
         let name = &self.cdev.name;
-        if addr < self.table_range.end && addr + u64::from(size) > self.table_range.start {
+
+        if ranges_overlap(&access, &self.table_range) {
+            if addr < self.table_range.start || end > self.table_range.end {
+                log::warn!(
+                    "{name}: ignoring write straddling MSI-X table at {addr:#x}, size={size}, val={val:#x}",
+                );
+                return Ok(Action::None);
+            }
             let table_off = addr - self.table_range.start;
             if self.table.write_val(table_off, size, val)? {
                 self.enable_irqfd(table_off as usize / size_of::<MsixTableEntry>())
                     .box_trace(mem::error::Mmio)?;
             }
-        } else if self.pba_range.contains(&addr) {
+        } else if ranges_overlap(&access, &self.pba_range) {
             log::error!(
                 "{name}: writing pba at {addr:#x}, size={size}, val={val:#x}: unimplemented",
             );
