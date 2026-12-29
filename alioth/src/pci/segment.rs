@@ -69,9 +69,10 @@ fn collect_bars<'a>(
             continue;
         }
         let config = dev.config();
-        let header = config.get_header().data.read();
+        let header = config.get_header();
+        let num_bars = header.num_bars();
         let mut index = 0;
-        while index < 6 {
+        while index < num_bars {
             let bar_index = index;
             index += 1;
             let (val, mask) = header.get_bar(bar_index);
@@ -79,7 +80,7 @@ fn collect_bars<'a>(
             let is_mem64 = !is_io && val & BAR_MEM64 == BAR_MEM64;
             let mut mask = mask as u64;
             if is_mem64 {
-                if bar_index + 1 >= 6 {
+                if bar_index + 1 >= num_bars {
                     log::error!("{bdf}: BAR {bar_index} is 64-bit at the last BAR slot");
                     continue;
                 }
@@ -164,7 +165,7 @@ fn place_bars(bar_list: &[BarAlloc<'_>], start: u64, end: u64) {
             }
         }
         let config = bar.dev.config();
-        let mut header = config.get_header().data.write();
+        let header = config.get_header();
         header.set_bar(bar.index, aligned_addr as u32);
         if bar.is_mem64 {
             header.set_bar(bar.index + 1, (aligned_addr >> 32) as u32);

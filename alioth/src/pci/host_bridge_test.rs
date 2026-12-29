@@ -14,7 +14,6 @@
 
 use assert_matches::assert_matches;
 
-use crate::mem::emulated::Mmio;
 use crate::pci::Pci;
 use crate::pci::config::{CommonHeader, DeviceHeader, HeaderType};
 use crate::pci::host_bridge::{HOST_BRIDGE_DEVICE_ID, HOST_BRIDGE_VENDOR_ID, HostBridge};

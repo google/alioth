@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::cmp::max;
+use std::fmt::Debug;
 use std::iter::zip;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -132,7 +133,7 @@ pub struct DeviceHeader {
 impl_mmio_for_zerocopy!(DeviceHeader);
 
 pub const fn offset_bar(index: usize) -> usize {
-    DeviceHeader::OFFSET_BARS + index * size_of::<u32>()
+    size_of::<CommonHeader>() + index * size_of::<u32>()
 }
 
 pub const OFFSET_BAR0: usize = offset_bar(0);
@@ -146,28 +147,65 @@ pub const BAR_IO: u32 = 0b01;
 pub const BAR_IO_MASK: u32 = 0b11;
 pub const BAR_MEM_MASK: u32 = 0b1111;
 
-#[derive(Debug)]
-pub enum ConfigHeader {
-    Device(DeviceHeader),
+/// The registers of a configuration space header that has `N` BARs.
+///
+/// Command, Status and the BARs work the same way in every header layout
+/// and are emulated by [`EmulatedHeader`]. The layout handles the rest of
+/// its registers.
+pub trait HeaderRegs<const N: usize>: Debug + Send + Sync + 'static {
+    fn common(&self) -> &CommonHeader;
+    fn common_mut(&mut self) -> &mut CommonHeader;
+    fn bars(&self) -> &[u32; N];
+    fn bars_mut(&mut self) -> &mut [u32; N];
+    fn read(&self, offset: u64, size: u8) -> mem::Result<u64>;
+    /// Handles a write that does not go to Command, Status or a BAR.
+    fn write_other(&mut self, bdf: Bdf, offset: usize, size: usize, val: u64);
 }
 
-impl ConfigHeader {
-    pub fn bars(&self) -> [u32; 6] {
-        match self {
-            ConfigHeader::Device(header) => header.bars,
+impl HeaderRegs<6> for DeviceHeader {
+    fn common(&self) -> &CommonHeader {
+        &self.common
+    }
+
+    fn common_mut(&mut self) -> &mut CommonHeader {
+        &mut self.common
+    }
+
+    fn bars(&self) -> &[u32; 6] {
+        &self.bars
+    }
+
+    fn bars_mut(&mut self) -> &mut [u32; 6] {
+        &mut self.bars
+    }
+
+    fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
+        Mmio::read(self, offset, size)
+    }
+
+    fn write_other(&mut self, bdf: Bdf, offset: usize, size: usize, val: u64) {
+        match (offset, size) {
+            DeviceHeader::LAYOUT_EXPANSION_ROM => {
+                log::info!("{bdf}: write {val:#010x} to expansion_rom: ignored");
+            }
+            _ => {
+                log::warn!(
+                    "{bdf}: unknown write: offset = {offset:#x}, size = {size}, val = {val:#x}"
+                );
+            }
         }
     }
 }
 
 #[derive(Debug)]
-struct UpdateCommandCallback {
-    pci_bars: [PciBar; 6],
-    bars: [u32; 6],
+struct UpdateCommandCallback<const N: usize> {
+    pci_bars: [PciBar; N],
+    bars: [u32; N],
     changed: Command,
     current: Command,
 }
 
-impl ChangeLayout for UpdateCommandCallback {
+impl<const N: usize> ChangeLayout for UpdateCommandCallback<N> {
     fn change(&self, memory: &mem::Memory) -> mem::Result<()> {
         for (i, (pci_bar, bar)) in zip(&self.pci_bars, self.bars).enumerate() {
             match pci_bar {
@@ -234,156 +272,132 @@ impl ChangeLayout for MoveBarCallback {
 }
 
 #[derive(Debug)]
-pub struct HeaderData {
-    header: ConfigHeader,
-    bar_masks: [u32; 6],
+pub struct HeaderData<H, const N: usize> {
+    header: H,
+    bar_masks: [u32; N],
     bdf: Bdf,
 }
 
-impl HeaderData {
+impl<H: HeaderRegs<N>, const N: usize> HeaderData<H, N> {
     pub fn set_bar(&mut self, index: usize, val: u32) -> (u32, u32) {
-        match &mut self.header {
-            ConfigHeader::Device(header) => {
-                let mask = self.bar_masks[index];
-                let old_val = header.bars[index];
-                let masked_val = mask_bits!(old_val, val, mask);
-                header.bars[index] = masked_val;
-                log::info!(
-                    "{}: bar {index}: set to {val:#010x}, update: {old_val:#010x} -> {masked_val:#010x}",
-                    self.bdf
-                );
-                (old_val, masked_val)
-            }
-        }
+        let mask = self.bar_masks[index];
+        let old_val = self.header.bars()[index];
+        let masked_val = mask_bits!(old_val, val, mask);
+        self.header.bars_mut()[index] = masked_val;
+        log::info!(
+            "{}: bar {index}: set to {val:#010x}, update: {old_val:#010x} -> {masked_val:#010x}",
+            self.bdf
+        );
+        (old_val, masked_val)
     }
 
     pub fn get_bar(&self, index: usize) -> (u32, u32) {
-        match &self.header {
-            ConfigHeader::Device(header) => (header.bars[index], self.bar_masks[index]),
-        }
+        (self.header.bars()[index], self.bar_masks[index])
     }
 
     pub fn set_command(&mut self, command: Command) {
-        match &mut self.header {
-            ConfigHeader::Device(header) => header.common.command = command,
+        self.header.common_mut().command = command;
+    }
+
+    fn write_command(&mut self, val: u16, pci_bars: &[PciBar; N]) -> Option<Box<dyn ChangeLayout>> {
+        let bdf = self.bdf;
+        let val = Command::from_bits_retain(val);
+        let common = self.header.common_mut();
+        let old = common.command;
+        assign_bits!(common.command, val, Command::WRITABLE_BITS);
+        let current = common.command;
+        log::trace!("{bdf}: write command: {val:x?}\n   {old:x?}\n-> {current:x?}",);
+        let changed = old ^ current;
+        if !(changed & (Command::MEM | Command::IO)).is_empty() {
+            Some(Box::new(UpdateCommandCallback {
+                pci_bars: pci_bars.clone(),
+                bars: *self.header.bars(),
+                changed,
+                current,
+            }))
+        } else {
+            None
         }
     }
 
-    fn write_header(
+    fn write_status(&mut self, val: u16) {
+        let bdf = self.bdf;
+        let val = Status::from_bits_retain(val);
+        let common = self.header.common_mut();
+        let old = common.status;
+        common.status &= !(val & Status::RW1C_BITS);
+        log::trace!(
+            "{bdf}: write status: {val:x?}\n   {old:x?}\n-> {:x?}",
+            common.status,
+        );
+    }
+
+    fn write_bar(
         &mut self,
-        offset: u64,
-        size: u8,
-        val: u64,
-        pci_bars: &[PciBar; 6],
+        bar_index: usize,
+        val: u32,
+        pci_bars: &[PciBar; N],
     ) -> Option<Box<dyn ChangeLayout>> {
         let bdf = self.bdf;
-        let offset = offset as usize;
-        match &mut self.header {
-            ConfigHeader::Device(header) => match (offset, size as usize) {
-                CommonHeader::LAYOUT_COMMAND => {
-                    let val = Command::from_bits_retain(val as u16);
-                    let old = header.common.command;
-                    assign_bits!(header.common.command, val, Command::WRITABLE_BITS);
-                    let current = header.common.command;
-                    log::trace!("{bdf}: write command: {val:x?}\n   {old:x?}\n-> {current:x?}",);
-                    let changed = old ^ current;
-                    if !(changed & (Command::MEM | Command::IO)).is_empty() {
-                        Some(Box::new(UpdateCommandCallback {
-                            pci_bars: pci_bars.clone(),
-                            bars: header.bars,
-                            changed,
-                            current,
-                        }))
-                    } else {
-                        None
-                    }
-                }
-                CommonHeader::LAYOUT_STATUS => {
-                    let val = Status::from_bits_retain(val as u16);
-                    let old = header.common.status;
-                    header.common.status &= !(val & Status::RW1C_BITS);
-                    log::trace!(
-                        "{bdf}: write status: {val:x?}\n   {old:x?}\n-> {:x?}",
-                        header.common.status,
-                    );
-                    None
-                }
-                (OFFSET_BAR0..=OFFSET_BAR5, 4) => {
-                    let bar_index = (offset - OFFSET_BAR0) >> 2;
-
-                    let mask = self.bar_masks[bar_index];
-                    let old_val = header.bars[bar_index];
-                    let masked_val = mask_bits!(old_val, val as u32, mask);
-                    if old_val == masked_val {
-                        return None;
-                    }
-                    log::info!(
-                        "{bdf}: updating bar {bar_index}: {old_val:#010x} -> {masked_val:#010x}, mask={mask:#010x}",
-                    );
-                    let command = header.common.command;
-                    match &pci_bars[bar_index] {
-                        PciBar::Io(_) if command.contains(Command::IO) => {
-                            Some(Box::new(MoveBarCallback {
-                                bdf,
-                                src: old_val as u64,
-                                dst: masked_val as u64,
-                            }))
-                        }
-                        PciBar::Mem(_) if command.contains(Command::MEM) => {
-                            let hi_32 = if old_val & BAR_MEM64 == BAR_MEM64 {
-                                (header.bars[bar_index + 1] as u64) << 32
-                            } else {
-                                0
-                            };
-                            Some(Box::new(MoveBarCallback {
-                                bdf,
-                                src: old_val as u64 | hi_32,
-                                dst: masked_val as u64 | hi_32,
-                            }))
-                        }
-                        PciBar::Empty
-                            if command.contains(Command::MEM)
-                                && bar_index > 0
-                                && header.bars[bar_index - 1] & BAR_MEM64 == BAR_MEM64 =>
-                        {
-                            let lo_32 = header.bars[bar_index - 1] as u64;
-                            Some(Box::new(MoveBarCallback {
-                                bdf,
-                                src: lo_32 | ((old_val as u64) << 32),
-                                dst: lo_32 | ((masked_val as u64) << 32),
-                            }))
-                        }
-                        _ => {
-                            header.bars[bar_index] = masked_val;
-                            log::info!(
-                                "{bdf}: bar {bar_index}: write {val:#010x}, update: {old_val:#010x} -> {masked_val:#010x}"
-                            );
-                            None
-                        }
-                    }
-                }
-                DeviceHeader::LAYOUT_EXPANSION_ROM => {
-                    log::info!("{bdf}: write {val:#010x} to expansion_rom: ignored");
-                    None
-                }
-                _ => {
-                    log::warn!(
-                        "{bdf}: unknown write: offset = {offset:#x}, size = {size}, val = {val:#x}"
-                    );
-                    None
-                }
-            },
+        let bars = self.header.bars();
+        let mask = self.bar_masks[bar_index];
+        let old_val = bars[bar_index];
+        let masked_val = mask_bits!(old_val, val, mask);
+        if old_val == masked_val {
+            return None;
+        }
+        log::info!(
+            "{bdf}: updating bar {bar_index}: {old_val:#010x} -> {masked_val:#010x}, mask={mask:#010x}",
+        );
+        let command = self.header.common().command;
+        match &pci_bars[bar_index] {
+            PciBar::Io(_) if command.contains(Command::IO) => Some(Box::new(MoveBarCallback {
+                bdf,
+                src: old_val as u64,
+                dst: masked_val as u64,
+            })),
+            PciBar::Mem(_) if command.contains(Command::MEM) => {
+                let hi_32 = if old_val & BAR_MEM64 == BAR_MEM64 {
+                    (bars[bar_index + 1] as u64) << 32
+                } else {
+                    0
+                };
+                Some(Box::new(MoveBarCallback {
+                    bdf,
+                    src: old_val as u64 | hi_32,
+                    dst: masked_val as u64 | hi_32,
+                }))
+            }
+            PciBar::Empty
+                if command.contains(Command::MEM)
+                    && bar_index > 0
+                    && bars[bar_index - 1] & BAR_MEM64 == BAR_MEM64 =>
+            {
+                let lo_32 = bars[bar_index - 1] as u64;
+                Some(Box::new(MoveBarCallback {
+                    bdf,
+                    src: lo_32 | ((old_val as u64) << 32),
+                    dst: lo_32 | ((masked_val as u64) << 32),
+                }))
+            }
+            _ => {
+                self.header.bars_mut()[bar_index] = masked_val;
+                log::info!(
+                    "{bdf}: bar {bar_index}: write {val:#010x}, update: {old_val:#010x} -> {masked_val:#010x}"
+                );
+                None
+            }
         }
     }
 }
 
 #[derive(Debug)]
-struct BarCallback {
+struct BarCallback<H, const N: usize> {
     index: u8,
-    header: Arc<RwLock<HeaderData>>,
+    header: Arc<RwLock<HeaderData<H, N>>>,
 }
 
-impl MemRegionCallback for BarCallback {
+impl<H: HeaderRegs<N>, const N: usize> MemRegionCallback for BarCallback<H, N> {
     fn mapped(&self, addr: u64) -> mem::Result<()> {
         let mut header = self.header.write();
         let (old, _) = header.get_bar(self.index as usize);
@@ -395,17 +409,30 @@ impl MemRegionCallback for BarCallback {
     }
 }
 
-#[derive(Debug)]
-pub struct EmulatedHeader {
-    pub data: Arc<RwLock<HeaderData>>,
-    pub bars: [PciBar; 6],
+pub trait PciConfigHeader: PciConfigArea {
+    fn set_bdf(&self, bdf: Bdf);
+    fn num_bars(&self) -> usize;
+    /// Returns the value and the writable mask of a BAR.
+    fn get_bar(&self, index: usize) -> (u32, u32);
+    /// Writes a BAR and returns its old and its new value.
+    fn set_bar(&self, index: usize, val: u32) -> (u32, u32);
 }
 
-impl EmulatedHeader {
-    pub fn new(header: ConfigHeader, bars: [PciBar; 6]) -> Self {
-        let mut bar_masks = [0u32; 6];
+/// An emulated configuration space header with the registers `H` and `N`
+/// BARs.
+#[derive(Debug)]
+pub struct EmulatedHeader<H, const N: usize> {
+    pub data: Arc<RwLock<HeaderData<H, N>>>,
+    pub bars: [PciBar; N],
+}
+
+pub type EmulatedDeviceHeader = EmulatedHeader<DeviceHeader, 6>;
+
+impl<H: HeaderRegs<N>, const N: usize> EmulatedHeader<H, N> {
+    pub fn new(header: H, bars: [PciBar; N]) -> Self {
+        let mut bar_masks = [0u32; N];
         let mut mask_hi = 0;
-        for ((bar, val), mask) in bars.iter().zip(header.bars()).zip(&mut bar_masks) {
+        for ((bar, &val), mask) in bars.iter().zip(header.bars()).zip(&mut bar_masks) {
             match bar {
                 PciBar::Empty => {
                     *mask = mask_hi;
@@ -459,21 +486,35 @@ impl EmulatedHeader {
     }
 }
 
-impl Mmio for EmulatedHeader {
+impl<H: HeaderRegs<N>, const N: usize> Mmio for EmulatedHeader<H, N> {
     fn size(&self) -> u64 {
         0x40
     }
 
     fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
         let data = self.data.read();
-        match &data.header {
-            ConfigHeader::Device(header) => Mmio::read(header, offset, size),
-        }
+        data.header.read(offset, size)
     }
 
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
         let mut data = self.data.write();
-        if let Some(callback) = data.write_header(offset, size, val, &self.bars) {
+        let callback = match (offset as usize, size as usize) {
+            CommonHeader::LAYOUT_COMMAND => data.write_command(val as u16, &self.bars),
+            CommonHeader::LAYOUT_STATUS => {
+                data.write_status(val as u16);
+                None
+            }
+            (offset, 4) if (OFFSET_BAR0..=offset_bar(N - 1)).contains(&offset) => {
+                let bar_index = (offset - OFFSET_BAR0) >> 2;
+                data.write_bar(bar_index, val as u32, &self.bars)
+            }
+            (offset, size) => {
+                let bdf = data.bdf;
+                data.header.write_other(bdf, offset, size, val);
+                None
+            }
+        };
+        if let Some(callback) = callback {
             Ok(Action::ChangeLayout { callback })
         } else {
             Ok(Action::None)
@@ -481,7 +522,7 @@ impl Mmio for EmulatedHeader {
     }
 }
 
-impl PciConfigArea for EmulatedHeader {
+impl<H: HeaderRegs<N>, const N: usize> PciConfigArea for EmulatedHeader<H, N> {
     fn reset(&self) -> Result<()> {
         let mut header = self.data.write();
         header.set_command(Command::empty());
@@ -489,20 +530,38 @@ impl PciConfigArea for EmulatedHeader {
     }
 }
 
+impl<H: HeaderRegs<N>, const N: usize> PciConfigHeader for EmulatedHeader<H, N> {
+    fn set_bdf(&self, bdf: Bdf) {
+        self.data.write().bdf = bdf
+    }
+
+    fn num_bars(&self) -> usize {
+        N
+    }
+
+    fn get_bar(&self, index: usize) -> (u32, u32) {
+        self.data.read().get_bar(index)
+    }
+
+    fn set_bar(&self, index: usize, val: u32) -> (u32, u32) {
+        self.data.write().set_bar(index, val)
+    }
+}
+
 pub trait PciConfig: Mmio {
-    fn get_header(&self) -> &EmulatedHeader;
+    fn get_header(&self) -> &dyn PciConfigHeader;
     fn reset(&self) -> Result<()>;
 }
 
 #[derive(Debug)]
-pub struct EmulatedConfig {
-    pub header: EmulatedHeader,
+pub struct EmulatedConfig<H = EmulatedDeviceHeader> {
+    pub header: H,
     pub caps: PciCapList,
 }
 
-impl Mmio for EmulatedConfig {
+impl<H: PciConfigHeader> Mmio for EmulatedConfig<H> {
     fn read(&self, offset: u64, size: u8) -> mem::Result<u64> {
-        if offset < size_of::<DeviceHeader>() as u64 {
+        if offset < self.header.size() {
             self.header.read(offset, size)
         } else {
             self.caps.read(offset, size)
@@ -510,7 +569,7 @@ impl Mmio for EmulatedConfig {
     }
 
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
-        if offset < size_of::<DeviceHeader>() as u64 {
+        if offset < self.header.size() {
             self.header.write(offset, size, val)
         } else {
             self.caps.write(offset, size, val)
@@ -533,14 +592,14 @@ impl EmulatedConfig {
             header.capability_pointer = size_of::<DeviceHeader>() as u8;
         }
         EmulatedConfig {
-            header: EmulatedHeader::new(ConfigHeader::Device(header), bars),
+            header: EmulatedDeviceHeader::new(header, bars),
             caps,
         }
     }
 }
 
-impl PciConfig for EmulatedConfig {
-    fn get_header(&self) -> &EmulatedHeader {
+impl<H: PciConfigHeader> PciConfig for EmulatedConfig<H> {
+    fn get_header(&self) -> &dyn PciConfigHeader {
         &self.header
     }
 

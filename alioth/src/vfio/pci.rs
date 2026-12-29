@@ -36,8 +36,8 @@ use crate::pci::cap::{
     NullCap, PciCap, PciCapHdr, PciCapId, PcieExtCapHdr, PcieExtCapId,
 };
 use crate::pci::config::{
-    BAR_IO, BAR_MEM_MASK, Command, CommonHeader, ConfigHeader, DeviceHeader, EmulatedHeader,
-    HeaderType, PciConfig, PciConfigArea, Status,
+    BAR_IO, BAR_MEM_MASK, Command, CommonHeader, DeviceHeader, EmulatedDeviceHeader, HeaderType,
+    PciConfig, PciConfigArea, PciConfigHeader, Status,
 };
 use crate::pci::{self, Pci, PciBar};
 use crate::sys::vfio::{
@@ -921,7 +921,7 @@ fn push_config_gap<D: Device>(
 
 #[derive(Debug)]
 pub struct PciPthConfig<D> {
-    header: EmulatedHeader,
+    header: EmulatedDeviceHeader,
     extra: MmioBus<Box<dyn PciConfigArea>>,
     dev: Arc<VfioDev<D>>,
 }
@@ -955,7 +955,7 @@ impl<D> PciConfig for PciPthConfig<D>
 where
     D: Device,
 {
-    fn get_header(&self) -> &EmulatedHeader {
+    fn get_header(&self) -> &dyn PciConfigHeader {
         &self.header
     }
 
@@ -1401,7 +1401,7 @@ where
         }
 
         let config = Arc::new(PciPthConfig {
-            header: EmulatedHeader::new(ConfigHeader::Device(dev_header), bars),
+            header: EmulatedDeviceHeader::new(dev_header, bars),
             extra: extra_areas,
             dev: cdev,
         });
