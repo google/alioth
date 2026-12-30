@@ -59,9 +59,15 @@ struct BarAlloc<'a> {
     size: u64,
 }
 
-fn collect_bars(devices: &HashMap<Bdf, Arc<dyn Pci>>) -> [Vec<BarAlloc<'_>>; 5] {
+fn collect_bars<'a>(
+    devices: &'a HashMap<Bdf, Arc<dyn Pci>>,
+    placeholder: &Arc<dyn Pci>,
+) -> [Vec<BarAlloc<'a>>; 5] {
     let mut bar_lists = [const { vec![] }; 5];
     for (bdf, dev) in devices.iter() {
+        if Arc::ptr_eq(dev, placeholder) {
+            continue;
+        }
         let config = dev.config();
         let header = config.get_header().data.read();
         let mut index = 0;
@@ -182,6 +188,17 @@ impl PciSegment {
         }
     }
 
+    /// Returns the device at the address `bdf`. An address that is reserved
+    /// has no device until one is added there.
+    fn device<'a>(
+        &self,
+        devices: &'a HashMap<Bdf, Arc<dyn Pci>>,
+        bdf: Bdf,
+    ) -> Option<&'a Arc<dyn Pci>> {
+        let dev = devices.get(&bdf)?;
+        (!Arc::ptr_eq(dev, &self.placeholder)).then_some(dev)
+    }
+
     pub fn max_bus(&self) -> Option<u8> {
         let devices = self.devices.read();
         devices.keys().map(|bdf| bdf.bus()).max()
@@ -245,7 +262,7 @@ impl PciSegment {
         compute_resources: impl FnOnce(u64) -> Result<[(u64, u64); 5], E>,
     ) -> Result<[(u64, u64); 5], E> {
         let devices = self.devices.read();
-        let bar_lists = collect_bars(&devices);
+        let bar_lists = collect_bars(&devices, &self.placeholder);
         let non_pref_64 = bar_lists[3]
             .iter()
             .fold(0u64, |acc, bar| acc.saturating_add(bar.size));
@@ -259,6 +276,9 @@ impl PciSegment {
     pub fn reset(&self) -> Result<()> {
         let devices = self.devices.read();
         for dev in devices.values() {
+            if Arc::ptr_eq(dev, &self.placeholder) {
+                continue;
+            }
             dev.reset()?;
             dev.config().reset()?;
         }
@@ -281,7 +301,7 @@ impl Mmio for PciSegment {
     fn read(&self, offset: u64, size: u8) -> Result<u64, mem::Error> {
         let bdf = Bdf((offset >> 12) as u16);
         let devices = self.devices.read();
-        if let Some(dev) = devices.get(&bdf) {
+        if let Some(dev) = self.device(&devices, bdf) {
             dev.config().read(offset & 0xfff, size)
         } else {
             Ok(u64::MAX)
@@ -291,7 +311,7 @@ impl Mmio for PciSegment {
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
         let bdf = Bdf((offset >> 12) as u16);
         let devices = self.devices.read();
-        if let Some(dev) = devices.get(&bdf) {
+        if let Some(dev) = self.device(&devices, bdf) {
             dev.config().write(offset & 0xfff, size, val)
         } else {
             Ok(Action::None)
