@@ -16,9 +16,8 @@ mod config;
 
 use std::collections::HashMap;
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use alioth::blk::ImageFormat;
 #[cfg(target_arch = "aarch64")]
 use alioth::board::PlatformSpec;
 use alioth::board::{BoardSpec, CpuSpec};
@@ -31,7 +30,7 @@ use alioth::hv::Hvf;
 use alioth::hv::Kvm;
 use alioth::hv::{CocoSpec, HvSpec, Hypervisor};
 use alioth::loader::{Executable, PayloadSpec};
-use alioth::mem::{MemBackend, MemSpec};
+use alioth::mem::MemSpec;
 #[cfg(target_os = "linux")]
 use alioth::vfio::{
     VfioCdevSpec, VfioContainerSpec, VfioGroupSpec, VfioIoasSpec, VfioLegacyDeviceSpec,
@@ -40,11 +39,9 @@ use alioth::vfio::{
 #[cfg(target_os = "linux")]
 use alioth::virtio::DeviceId;
 use alioth::virtio::dev::balloon::BalloonSpec;
-use alioth::virtio::dev::blk::BlkFileSpec;
 use alioth::virtio::dev::entropy::EntropySpec;
 #[cfg(target_os = "linux")]
 use alioth::virtio::vu::frontend::VuFrontendSpec;
-use alioth::virtio::worker::WorkerApi;
 use alioth::vm::Machine;
 use clap::Args;
 use serde_aco::help_text;
@@ -105,18 +102,10 @@ pub struct BootArgs {
     #[arg(short, long, value_name = "PATH")]
     initramfs: Option<Box<Path>>,
 
-    /// DEPRECATED: Use --cpu instead.
-    #[arg(long, default_value_t = 1)]
-    num_cpu: u16,
-
     #[arg(short('p'), long, help(
         help_text::<CpuSpec>("Configure the VCPUs of the guest.")
     ))]
     cpu: Option<Box<str>>,
-
-    /// DEPRECATED: Use --memory instead.
-    #[arg(long, default_value = "1G")]
-    mem_size: String,
 
     #[arg(short, long, help(
         help_text::<MemSpec>("Specify the memory of the guest.")
@@ -210,73 +199,16 @@ pub struct BootArgs {
     objects: Vec<String>,
 }
 
-fn parse_net_arg(arg: &str, objects: &HashMap<&str, &str>) -> serde_aco::Result<NetSpec> {
-    #[cfg(target_os = "linux")]
-    if let Ok(param) = serde_aco::from_args(arg, objects) {
-        Ok(param)
-    } else {
-        let param = serde_aco::from_args(arg, objects)?;
-        Ok(NetSpec::Tap(param))
-    }
-
-    #[cfg(target_os = "macos")]
-    serde_aco::from_args(arg, objects)
+fn parse_mem_arg(arg: Option<String>, objects: &HashMap<&str, &str>) -> Result<MemSpec, Error> {
+    // Without the option, every setting has its default value.
+    let arg = arg.unwrap_or_default();
+    serde_aco::from_args(&arg, objects).context(error::ParseArg { arg })
 }
 
-fn parse_blk_arg(arg: &str, objects: &HashMap<&str, &str>) -> BlkSpec {
-    if let Ok(param) = serde_aco::from_args(arg, objects) {
-        param
-    } else if let Ok(param) = serde_aco::from_args(arg, objects) {
-        BlkSpec::File(param)
-    } else {
-        eprintln!("Please update the cmd line to --blk file,path={arg}");
-        BlkSpec::File(BlkFileSpec {
-            path: PathBuf::from(arg).into(),
-            format: ImageFormat::Raw,
-            readonly: false,
-            backing_files: false,
-            api: WorkerApi::Mio,
-        })
-    }
-}
-
-fn parse_mem_arg(
-    arg: Option<String>,
-    mem_size: String,
-    objects: &HashMap<&str, &str>,
-) -> Result<MemSpec, Error> {
-    let spec = if let Some(arg) = arg {
-        serde_aco::from_args(&arg, objects).context(error::ParseArg { arg })?
-    } else {
-        #[cfg(target_os = "linux")]
-        eprintln!("Please update the cmd line to --memory size={mem_size},backend=memfd");
-        MemSpec {
-            size: serde_aco::from_args(&mem_size, objects)
-                .context(error::ParseArg { arg: mem_size })?,
-            #[cfg(target_os = "linux")]
-            backend: MemBackend::Memfd,
-            #[cfg(not(target_os = "linux"))]
-            backend: MemBackend::Anonymous,
-            ..Default::default()
-        }
-    };
-    Ok(spec)
-}
-
-fn parse_cpu_arg(
-    arg: Option<Box<str>>,
-    num_cpu: u16,
-    objects: &HashMap<&str, &str>,
-) -> Result<CpuSpec, Error> {
-    let mut spec = if let Some(arg) = arg {
-        serde_aco::from_args(&arg, objects).context(error::ParseArg { arg })?
-    } else {
-        eprintln!("Please update the cmd line to --cpu count={num_cpu}");
-        CpuSpec {
-            count: num_cpu,
-            ..Default::default()
-        }
-    };
+fn parse_cpu_arg(arg: Option<Box<str>>, objects: &HashMap<&str, &str>) -> Result<CpuSpec, Error> {
+    // Without the option, every setting has its default value.
+    let arg = arg.unwrap_or_default();
+    let mut spec: CpuSpec = serde_aco::from_args(&arg, objects).context(error::ParseArg { arg })?;
     if spec.topology.sockets == 0 {
         spec.topology.sockets = 1;
     }
@@ -310,8 +242,8 @@ fn parse_args(mut args: BootArgs, objects: HashMap<&str, &str>) -> Result<VmSpec
         let param = serde_aco::from_args(&arg, &objects).context(error::ParseArg { arg })?;
         board_spec.coco = Some(param);
     };
-    board_spec.mem = parse_mem_arg(args.memory, args.mem_size, &objects)?;
-    board_spec.cpu = parse_cpu_arg(args.cpu, args.num_cpu, &objects)?;
+    board_spec.mem = parse_mem_arg(args.memory, &objects)?;
+    board_spec.cpu = parse_cpu_arg(args.cpu, &objects)?;
     #[cfg(target_arch = "aarch64")]
     if let Some(arg) = args.platform {
         board_spec.platform =
@@ -335,12 +267,12 @@ fn parse_args(mut args: BootArgs, objects: HashMap<&str, &str>) -> Result<VmSpec
     }
 
     for arg in args.net {
-        let param = parse_net_arg(&arg, &objects).context(error::ParseArg { arg })?;
+        let param = serde_aco::from_args(&arg, &objects).context(error::ParseArg { arg })?;
         spec.net.push(param);
     }
 
     for arg in args.blk {
-        let param = parse_blk_arg(&arg, &objects);
+        let param = serde_aco::from_args(&arg, &objects).context(error::ParseArg { arg })?;
         spec.blk.push(param);
     }
 
