@@ -50,10 +50,7 @@ use clap::{CommandFactory, Parser};
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
-use crate::boot::{
-    BootArgs, Error, parse_args, parse_blk_arg, parse_cpu_arg, parse_mem_arg, parse_net_arg,
-    parse_payload_arg,
-};
+use crate::boot::{BootArgs, Error, parse_args, parse_cpu_arg, parse_mem_arg, parse_payload_arg};
 use crate::{Cli, Command};
 
 use super::{BlkSpec, FsSpec, NetSpec, VmSpec, VsockSpec};
@@ -77,9 +74,9 @@ fn test_parse_args() {
         entropy: true,
         net: vec![
             #[cfg(target_os = "linux")]
-            "tap=/dev/tap86,mac=02:32:10:d0:00:01,mtu=1500".into(),
+            "tap,tap=/dev/tap86,mac=02:32:10:d0:00:01,mtu=1500".into(),
             #[cfg(target_os = "linux")]
-            "if=tap1,mac=ea:c2:14:80:10:01,mtu=1500,queue_pairs=2,api=mio".into(),
+            "tap,if=tap1,mac=ea:c2:14:80:10:01,mtu=1500,queue_pairs=2,api=mio".into(),
             #[cfg(target_os = "macos")]
             "vmnet,mac=a0:d0:ea:8a:d3:37".into(),
         ],
@@ -328,7 +325,7 @@ fn test_parse_args() {
     }),
 ))]
 #[cfg_attr(target_os = "linux", case(
-    "if=tap0,mac=02:32:10:d0:00:02",
+    "tap,if=tap0,mac=02:32:10:d0:00:02",
     NetSpec::Tap(TapNetSpec {
         mac: MacAddr([0x02, 0x32, 0x10, 0xd0, 0x00, 0x02]),
         mtu: 0,
@@ -338,13 +335,26 @@ fn test_parse_args() {
 ))]
 fn test_parse_net_arg(#[case] arg: &str, #[case] want: NetSpec) {
     let objects = HashMap::new();
-    assert_eq!(parse_net_arg(arg, &objects).unwrap(), want);
+    assert_eq!(
+        serde_aco::from_args::<NetSpec>(arg, &objects).unwrap(),
+        want
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case("tap,tap=/dev/tap86,mut=1500", "Ignored(\"mut\")")]
+#[case("tap,if=tap0,api=id_api", "IdNotFound(\"id_api\")")]
+#[case("vu,sock=net.sock", "Ignored(\"sock\")")]
+#[case("if=tap0,mac=02:32:10:d0:00:02", "unknown variant `if=tap0`")]
+fn test_parse_net_arg_error(#[case] arg: &str, #[case] want: &str) {
+    let err = serde_aco::from_args::<NetSpec>(arg, &HashMap::new()).unwrap_err();
+    assert!(err.to_string().contains(want), "{err}");
 }
 
 #[rstest]
 #[case(
     Some("count=16,topology=id_topo".into()),
-    0,
     HashMap::from([("id_topo", "cores=8,sockets=2,smt=false")]),
     CpuSpec {
         count: 16,
@@ -353,38 +363,30 @@ fn test_parse_net_arg(#[case] arg: &str, #[case] want: NetSpec) {
 )]
 #[case(
     None,
-    16,
     HashMap::new(),
     CpuSpec {
-        count: 16,
-        topology: CpuTopology { smt: false, cores: 16, sockets: 1, thread_contiguous: false }
+        count: 1,
+        topology: CpuTopology { smt: false, cores: 1, sockets: 1, thread_contiguous: false }
     }
 )]
 fn test_parse_cpu_arg(
     #[case] arg: Option<Box<str>>,
-    #[case] num_cpu: u16,
     #[case] objects: HashMap<&str, &str>,
     #[case] want: CpuSpec,
 ) {
-    assert_eq!(parse_cpu_arg(arg, num_cpu, &objects).unwrap(), want,);
+    assert_eq!(parse_cpu_arg(arg, &objects).unwrap(), want,);
 }
 
 #[rstest]
 #[case(
     None,
-    "32G",
     MemSpec {
-        size: 32 << 30,
-        #[cfg(target_os = "linux")]
-        backend: MemBackend::Memfd,
-        #[cfg(target_os = "macos")]
-        backend: MemBackend::Anonymous,
+        size: 1 << 30,
         ..Default::default()
     }
 )]
 #[cfg_attr(target_os = "linux", case(
     Some("size=32g,backend=memfd,shared=true,thp=true".into()),
-    "",
     MemSpec {
         size: 32 << 30,
         backend: MemBackend::Memfd,
@@ -392,9 +394,9 @@ fn test_parse_cpu_arg(
         transparent_hugepage: true
     }
 ))]
-fn test_parse_mem_arg(#[case] arg: Option<String>, #[case] mem_size: &str, #[case] want: MemSpec) {
+fn test_parse_mem_arg(#[case] arg: Option<String>, #[case] want: MemSpec) {
     let objects = HashMap::new();
-    let spec = parse_mem_arg(arg, mem_size.to_owned(), &objects).unwrap();
+    let spec = parse_mem_arg(arg, &objects).unwrap();
     assert_eq!(spec, want);
 }
 
@@ -463,21 +465,11 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
     })
 )]
 #[case(
-    "path=cloudinit.img,readonly=true",
+    "file,path=cloudinit.img,readonly=true",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("cloudinit.img").into(),
         format: ImageFormat::Raw,
         readonly: true,
-        backing_files: false,
-        api: WorkerApi::Mio
-    })
-)]
-#[case(
-    "ubuntu-25.04-server-cloudimg.raw",
-    BlkSpec::File(BlkFileSpec {
-        path: Path::new("ubuntu-25.04-server-cloudimg.raw").into(),
-        format: ImageFormat::Raw,
-        readonly: false,
         backing_files: false,
         api: WorkerApi::Mio
     })
@@ -493,7 +485,7 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
     })
 ))]
 #[cfg_attr(target_os = "linux", case(
-    "path=disk.qcow2,format=qcow2,readonly=true,api=io_uring",
+    "file,path=disk.qcow2,format=qcow2,readonly=true,api=io_uring",
     BlkSpec::File(BlkFileSpec {
         path: Path::new("disk.qcow2").into(),
         format: ImageFormat::Qcow2,
@@ -504,14 +496,37 @@ fn test_parse_payload_arg(#[case] mut args: BootArgs, #[case] want: PayloadSpec)
 ))]
 fn test_parse_blk_arg(#[case] arg: &str, #[case] want: BlkSpec) {
     let objects = HashMap::new();
-    assert_eq!(parse_blk_arg(arg, &objects), want);
+    assert_eq!(
+        serde_aco::from_args::<BlkSpec>(arg, &objects).unwrap(),
+        want
+    );
+}
+
+#[rstest]
+#[case("file,path=disk.img,readonyl=true", "Ignored(\"readonyl\")")]
+#[case("file,path=disk.img,api=id_api", "IdNotFound(\"id_api\")")]
+#[case("file,readonly=true", "Message(\"missing field `path`\")")]
+#[case("disk.img", "unknown variant `disk.img`")]
+#[case("path=disk.img,readonly=true", "unknown variant `path=disk.img`")]
+#[cfg_attr(target_os = "linux", case("vu,sock=blk.sock", "Ignored(\"sock\")"))]
+fn test_parse_blk_arg_error(#[case] arg: &str, #[case] want: &str) {
+    let err = serde_aco::from_args::<BlkSpec>(arg, &HashMap::new()).unwrap_err();
+    assert!(err.to_string().contains(want), "{err}");
+
+    let args = BootArgs {
+        blk: vec![arg.into()],
+        ..Default::default()
+    };
+    assert_matches!(
+        parse_args(args, HashMap::new()),
+        Err(Error::ParseArg { arg: failed, .. }) if failed == arg
+    );
 }
 
 #[test]
 fn test_parse_args_defaults_and_console() {
     let args = BootArgs {
-        mem_size: "1G".to_owned(),
-        num_cpu: 2,
+        cpu: Some("count=2".into()),
         console: Some("log,path=/tmp/vm.log,append=true".into()),
         #[cfg(target_arch = "x86_64")]
         coco: Some("sev,policy=0x1".into()),
@@ -546,8 +561,6 @@ fn test_parse_args_defaults_and_console() {
 #[case("tdx,attr=0", CocoSpec::IntelTdx { attr: TdAttr::from_bits_retain(0) })]
 fn test_parse_args_coco(#[case] coco_arg: &str, #[case] want: CocoSpec) {
     let args = BootArgs {
-        mem_size: "1G".to_owned(),
-        num_cpu: 1,
         coco: Some(coco_arg.into()),
         ..Default::default()
     };
@@ -558,7 +571,7 @@ fn test_parse_args_coco(#[case] coco_arg: &str, #[case] want: CocoSpec) {
 #[test]
 fn test_parse_cpu_arg_auto_topology_and_error() {
     let objects = HashMap::from([("id_topo", "smt=true,sockets=2")]);
-    let spec = parse_cpu_arg(Some("count=8,topology=id_topo".into()), 1, &objects).unwrap();
+    let spec = parse_cpu_arg(Some("count=8,topology=id_topo".into()), &objects).unwrap();
     assert_eq!(
         spec,
         CpuSpec {
@@ -573,7 +586,7 @@ fn test_parse_cpu_arg_auto_topology_and_error() {
     );
 
     assert_matches!(
-        parse_cpu_arg(Some("invalid=1".into()), 1, &HashMap::new()),
+        parse_cpu_arg(Some("invalid=1".into()), &HashMap::new()),
         Err(Error::ParseArg { .. })
     );
 }
