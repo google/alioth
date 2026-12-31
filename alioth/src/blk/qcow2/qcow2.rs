@@ -38,6 +38,10 @@ use crate::blk::{self, LockedFile, Result, SECTOR_SIZE, error};
 use crate::utils::endian::Bu64;
 
 const L2_CACHE_CAPACITY: usize = 64;
+/// Upper bound of the memory used to keep decompressed clusters, unless a
+/// single cluster is larger.
+const CMPR_CACHE_BYTES: usize = 1 << 20;
+const CMPR_CACHE_MAX_CAPACITY: usize = 64;
 
 /// Maximum backing-file chain depth permitted when opening QCOW2 images.
 pub const QCOW2_MAX_BACKING_DEPTH: usize = 16;
@@ -82,6 +86,11 @@ struct Qcow2Inner {
     l2_entries: u64,
     l2_cache: TableCache<Box<[Bu64]>>,
     backing: Option<Backing>,
+    /// Decompressed clusters, keyed by their compressed cluster descriptors.
+    ///
+    /// Guests read a cluster in many small requests, each of which would
+    /// otherwise decompress the whole cluster again.
+    cmpr_cache: TableCache<Box<[u8]>>,
     decompressor: Option<Box<DecompressorOxide>>,
     cluster_buf: Vec<u8>,
     compressed_buf: Vec<u8>,
@@ -335,6 +344,9 @@ impl Qcow2 {
                 l2_entries,
                 l2_cache: TableCache::new(L2_CACHE_CAPACITY),
                 backing,
+                cmpr_cache: TableCache::new(
+                    (CMPR_CACHE_BYTES >> cluster_bits).clamp(1, CMPR_CACHE_MAX_CAPACITY),
+                ),
                 decompressor: None,
                 cluster_buf: Vec::new(),
                 compressed_buf: Vec::new(),
@@ -487,8 +499,8 @@ impl Qcow2Inner {
             } else {
                 let l2_entry = Qcow2L2(self.read_l2_entry(l2_offset, l2_idx)?);
                 if l2_entry.compressed() {
-                    self.decompress_cluster(Qcow2CmprDesc(l2_entry.desc()))?;
-                    chunk.copy_from_slice(&self.cluster_buf[in_cluster..in_cluster + chunk_len]);
+                    let cluster = self.read_compressed(Qcow2CmprDesc(l2_entry.desc()))?;
+                    chunk.copy_from_slice(&cluster[in_cluster..in_cluster + chunk_len]);
                 } else {
                     let (cluster_offset, zero) =
                         validate_std_l2_entry(l2_entry, self.cluster_mask)?;
@@ -696,7 +708,13 @@ impl Qcow2Inner {
         if !is_full_cluster {
             self.ensure_cluster_buf();
             if old_l2.compressed() {
-                self.decompress_cluster(Qcow2CmprDesc(old_l2.desc()))?;
+                // Avoid aliasing `self.cluster_buf`.
+                let mut tmp = mem::take(&mut self.cluster_buf);
+                let res = self
+                    .read_compressed(Qcow2CmprDesc(old_l2.desc()))
+                    .map(|cluster| tmp.copy_from_slice(cluster));
+                self.cluster_buf = tmp;
+                res?;
             } else {
                 let std_desc = Qcow2StdDesc(old_l2.desc());
                 if std_desc.zero() {
@@ -736,6 +754,7 @@ impl Qcow2Inner {
             )?;
             let first_c = coffset >> self.cluster_bits;
             let last_c = (coffset + csize - 1) >> self.cluster_bits;
+            self.cmpr_cache.remove(old_l2.desc());
             for c in first_c..=last_c {
                 refcounts.update_refcount(&self.file, c, -1)?;
             }
@@ -755,46 +774,50 @@ impl Qcow2Inner {
         }
     }
 
-    fn decompress_cluster(&mut self, desc: Qcow2CmprDesc) -> io::Result<()> {
-        let (coffset, csize) = validate_cmpr_desc(desc, self.cluster_bits, self.cluster_size)?;
-        let csize = csize as usize;
-        if self.compressed_buf.len() < csize {
-            self.compressed_buf.resize(csize, 0);
-        }
-        let read_len = blk::read_at_count(&self.file, &mut self.compressed_buf[..csize], coffset)?;
-        if read_len == 0 {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "compressed cluster lies past EOF",
-            ));
-        }
-
-        self.ensure_cluster_buf();
-        let decompressor = self
-            .decompressor
-            .get_or_insert_with(|| Box::new(DecompressorOxide::new()));
-        decompressor.init();
-        let flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-        let (status, _, out_len) = core::decompress(
-            decompressor,
-            &self.compressed_buf[..read_len],
-            &mut self.cluster_buf,
-            0,
-            flags,
-        );
+    /// Returns the decompressed data of the whole cluster `desc` refers to.
+    fn read_compressed(&mut self, desc: Qcow2CmprDesc) -> io::Result<&[u8]> {
         let cluster_size = self.cluster_size as usize;
-        if status != TINFLStatus::Done
-            && !(status == TINFLStatus::HasMoreOutput && out_len == cluster_size)
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("qcow2 deflate decompression failed: {status:?}"),
-            ));
-        }
-        if out_len < cluster_size {
-            self.cluster_buf[out_len..].fill(0);
-        }
-        Ok(())
+        let cluster = self.cmpr_cache.get_or_load(desc.0, || {
+            let (coffset, csize) = validate_cmpr_desc(desc, self.cluster_bits, self.cluster_size)?;
+            let csize = csize as usize;
+            if self.compressed_buf.len() < csize {
+                self.compressed_buf.resize(csize, 0);
+            }
+            let read_len =
+                blk::read_at_count(&self.file, &mut self.compressed_buf[..csize], coffset)?;
+            if read_len == 0 {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "compressed cluster lies past EOF",
+                ));
+            }
+
+            // Bytes the compressed stream does not cover read as zeroes.
+            let mut cluster = vec![0u8; cluster_size].into_boxed_slice();
+            let decompressor = self
+                .decompressor
+                .get_or_insert_with(|| Box::new(DecompressorOxide::new()));
+            decompressor.init();
+            let flags = TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+            let (status, _, out_len) = core::decompress(
+                decompressor,
+                &self.compressed_buf[..read_len],
+                &mut cluster,
+                0,
+                flags,
+            );
+            if status != TINFLStatus::Done
+                && !(status == TINFLStatus::HasMoreOutput && out_len == cluster_size)
+            {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("qcow2 deflate decompression failed: {status:?}"),
+                ));
+            }
+            cluster[out_len..].fill(0);
+            Ok(cluster)
+        })?;
+        Ok(cluster)
     }
 }
 

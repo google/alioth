@@ -64,6 +64,10 @@ impl<V> TableCache<V> {
             .1
     }
 
+    pub(super) fn remove(&mut self, key: u64) {
+        self.entries.remove(&key);
+    }
+
     pub(super) fn get_or_load<E>(
         &mut self,
         key: u64,

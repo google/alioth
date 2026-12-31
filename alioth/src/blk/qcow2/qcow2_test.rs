@@ -30,8 +30,8 @@ use crate::blk::qcow2::cache::TableCache;
 use crate::blk::qcow2::{
     QCOW2_MAGIC, QCOW2_MAX_BACKING_DEPTH, QCOW2_OFLAG_COMPRESSED, QCOW2_OFLAG_COPIED,
     QCOW2_V2_HDR_SIZE, QCOW2_V3_MIN_HDR_SIZE, Qcow2, Qcow2CmprDesc, Qcow2Compression, Qcow2ExtHdr,
-    Qcow2ExtType, Qcow2Hdr, Qcow2IncompatibleFeatures, Qcow2L1, Qcow2Options, Qcow2StdDesc,
-    refcount,
+    Qcow2ExtType, Qcow2Hdr, Qcow2IncompatibleFeatures, Qcow2L1, Qcow2L2, Qcow2Options,
+    Qcow2StdDesc, refcount,
 };
 use crate::utils::endian::Bu64;
 
@@ -245,6 +245,12 @@ fn test_table_cache_lru_eviction() {
     assert_eq!(cache.get_mut(20), None);
     assert_eq!(cache.get_mut(10), Some(&mut "a"));
     assert_eq!(cache.get_mut(30), Some(&mut "c"));
+
+    cache.remove(10);
+    assert_eq!(cache.get_mut(10), None);
+    assert_eq!(cache.get_mut(30), Some(&mut "c"));
+    // Removing a missing key does nothing.
+    cache.remove(10);
 }
 
 #[rstest]
@@ -779,11 +785,25 @@ fn test_compressed_cluster_read_and_cow_overwrite() {
     img.read_at(&mut read_buf, cluster_size).unwrap();
     assert_eq!(read_buf, original_cluster);
 
+    // The decompressed cluster is kept, and serves the following reads.
+    let desc = Qcow2L2(l2_val).desc();
+    assert_eq!(
+        img.inner.cmpr_cache.get_mut(desc).map(|c| c.to_vec()),
+        Some(original_cluster.clone())
+    );
+    for (sector, expected) in original_cluster.chunks(512).enumerate() {
+        let mut buf = [0u8; 512];
+        img.read_at(&mut buf, cluster_size + sector as u64 * 512)
+            .unwrap();
+        assert_eq!(buf, expected);
+    }
+
     // Partial write triggers COW decompression + allocation + freeing old compressed cluster.
     let patch = [0x99u8; 512];
     img.write_at(&patch, cluster_size + 512).unwrap();
     let mut expected = original_cluster;
     expected[512..1024].copy_from_slice(&patch);
+    assert!(img.inner.cmpr_cache.get_mut(desc).is_none());
 
     img.read_at(&mut read_buf, cluster_size).unwrap();
     assert_eq!(read_buf, expected);
