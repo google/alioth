@@ -49,7 +49,35 @@ fn test_pci_segment_reserve(
     if let Some(bdf) = expected {
         let test_dev = Arc::new(PvPanic::new());
         assert_matches!(segment.add(bdf, test_dev.clone()), None);
+        assert_matches!(segment.add(bdf, test_dev), Some(_));
     }
+}
+
+#[test]
+fn test_pci_segment_reserved_slot() {
+    let segment = PciSegment::new();
+    let bdf = Bdf::new(2, 1, 0);
+    let base = u64::from(bdf.0) << 12;
+
+    assert_eq!(segment.reserve(Some(bdf)), Some(bdf));
+    assert_eq!(segment.reserve(Some(bdf)), None);
+    assert_eq!(segment.max_bus(), None);
+    assert_matches!(segment.read(base, 4), Ok(u64::MAX));
+    assert_matches!(segment.write(base, 4, 0), Ok(Action::None));
+    assert_matches!(
+        segment.assign_resources(|_| Ok::<_, ()>([(0, 0); 5])),
+        Ok(_)
+    );
+    assert_matches!(segment.reset(), Ok(()));
+
+    assert_matches!(segment.add(bdf, Arc::new(PvPanic::new())), None);
+    assert_eq!(segment.max_bus(), Some(2));
+    assert_eq!(
+        segment
+            .read(base + CommonHeader::OFFSET_VENDOR as u64, 2)
+            .unwrap(),
+        PVPANIC_VENDOR_ID as u64
+    );
 }
 
 #[test]
@@ -95,6 +123,15 @@ fn test_pci_segment_next_bdf_wrapping() {
     *segment.next_bdf.lock() = Bdf::new(255, 31, 0);
 
     assert_eq!(segment.reserve(None), Some(Bdf::new(0, 1, 0)));
+}
+
+#[test]
+fn test_pci_segment_reserve_full() {
+    let segment = PciSegment::new();
+    for dev in 0..(256 * 32) {
+        segment.devices.write().insert(Bdf((dev as u16) << 3), None);
+    }
+    assert!(segment.reserve(None).is_none());
 }
 
 #[derive(Debug)]
