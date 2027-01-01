@@ -120,6 +120,10 @@ pub enum Error {
     VfioGroupContainerMismatch { path: Box<Path> },
     #[snafu(display("Unexpected state: {state:?}, want {want:?}"))]
     UnexpectedState { state: State, want: State },
+    #[snafu(display("PCI slot {bdf} is already in use"))]
+    PciSlotInUse { bdf: Bdf },
+    #[snafu(display("No free PCI slot available"))]
+    NoFreePciSlot,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -254,15 +258,24 @@ where
         mmio_devs.push((PL031_START, Arc::new(pl031_dev)));
     }
 
+    fn reserve_pci_slot(&self) -> Result<Bdf> {
+        match self.ctx.board.pci_bus.reserve(None) {
+            Some(bdf) => Ok(bdf),
+            None => error::NoFreePciSlot.fail(),
+        }
+    }
+
     pub fn add_pci_dev(&self, bdf: Option<Bdf>, dev: Arc<dyn Pci>) -> Result<(), Error> {
         let bdf = if let Some(bdf) = bdf {
             bdf
         } else {
-            self.ctx.board.pci_bus.reserve(None).unwrap()
+            self.reserve_pci_slot()?
         };
         dev.config().get_header().set_bdf(bdf);
+        if self.ctx.board.pci_bus.add(bdf, dev.clone()).is_some() {
+            return error::PciSlotInUse { bdf }.fail();
+        }
         log::info!("{bdf}: device: {}", dev.name());
-        self.ctx.board.pci_bus.add(bdf, dev);
         Ok(())
     }
 
@@ -316,7 +329,7 @@ where
             return error::MemNotSharedFd.fail();
         }
         let name = name.into();
-        let bdf = self.ctx.board.pci_bus.reserve(None).unwrap();
+        let bdf = self.reserve_pci_slot()?;
         let dev = spec.build(name.clone())?;
         if let Some(callback) = dev.mem_update_callback() {
             self.ctx.board.memory.register_update_callback(callback)?;
@@ -401,7 +414,7 @@ where
         let mut cdev = Cdev::new(&spec.path)?;
         cdev.attach_iommu_ioas(ioas.clone())?;
 
-        let bdf = self.ctx.board.pci_bus.reserve(None).unwrap();
+        let bdf = self.reserve_pci_slot()?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
             u32::from(bdf.0),
@@ -424,7 +437,7 @@ where
 
         let dev = VfioUserDevice::new(session.clone())?;
 
-        let bdf = self.ctx.board.pci_bus.reserve(None).unwrap();
+        let bdf = self.reserve_pci_slot()?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
             u32::from(bdf.0),
@@ -521,7 +534,7 @@ where
     }
 
     fn add_vfio_devfd(&self, name: Arc<str>, devfd: DevFd, opts: VfioPciDevOptions) -> Result<()> {
-        let bdf = self.ctx.board.pci_bus.reserve(None).unwrap();
+        let bdf = self.reserve_pci_slot()?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
             u32::from(bdf.0),
@@ -592,3 +605,7 @@ where
         ret
     }
 }
+
+#[cfg(test)]
+#[path = "vm_test.rs"]
+mod tests;
