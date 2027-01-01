@@ -13,43 +13,16 @@
 // limitations under the License.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::iter::zip;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::device::{self, Pause};
 use crate::mem::emulated::{Action, Mmio};
-use crate::pci::config::{BAR_IO, BAR_MEM64, BAR_PREFETCHABLE, PciConfig};
+use crate::pci::config::{BAR_IO, BAR_MEM64, BAR_PREFETCHABLE};
 use crate::pci::{Bdf, Pci, Result};
 use crate::{align_up, mem};
-
-#[derive(Debug)]
-struct EmptyDevice;
-
-impl Pause for EmptyDevice {
-    fn pause(&self) -> device::Result<()> {
-        Ok(())
-    }
-
-    fn resume(&self) -> device::Result<()> {
-        Ok(())
-    }
-}
-
-impl Pci for EmptyDevice {
-    fn name(&self) -> &str {
-        "empty_device"
-    }
-
-    fn config(&self) -> &dyn PciConfig {
-        unreachable!()
-    }
-
-    fn reset(&self) -> Result<()> {
-        unreachable!()
-    }
-}
 
 struct BarAlloc<'a> {
     bdf: Bdf,
@@ -59,9 +32,12 @@ struct BarAlloc<'a> {
     size: u64,
 }
 
-fn collect_bars(devices: &HashMap<Bdf, Arc<dyn Pci>>) -> [Vec<BarAlloc<'_>>; 5] {
+fn collect_bars(devices: &HashMap<Bdf, Option<Arc<dyn Pci>>>) -> [Vec<BarAlloc<'_>>; 5] {
     let mut bar_lists = [const { vec![] }; 5];
     for (bdf, dev) in devices.iter() {
+        let Some(dev) = dev else {
+            continue;
+        };
         let config = dev.config();
         let header = config.get_header().data.read();
         let mut index = 0;
@@ -168,9 +144,8 @@ fn place_bars(bar_list: &[BarAlloc<'_>], start: u64, end: u64) {
 
 #[derive(Debug)]
 pub struct PciSegment {
-    devices: RwLock<HashMap<Bdf, Arc<dyn Pci>>>,
+    devices: RwLock<HashMap<Bdf, Option<Arc<dyn Pci>>>>,
     next_bdf: Mutex<Bdf>,
-    placeholder: Arc<dyn Pci>,
 }
 
 impl PciSegment {
@@ -178,45 +153,50 @@ impl PciSegment {
         Self {
             devices: RwLock::new(HashMap::new()),
             next_bdf: Mutex::new(Bdf::new(0, 0, 0)),
-            placeholder: Arc::new(EmptyDevice),
         }
     }
 
     pub fn max_bus(&self) -> Option<u8> {
         let devices = self.devices.read();
-        devices.keys().map(|bdf| bdf.bus()).max()
+        devices
+            .iter()
+            .filter_map(|(bdf, dev)| dev.is_some().then_some(bdf.bus()))
+            .max()
     }
 
     pub fn add(&self, bdf: Bdf, dev: Arc<dyn Pci>) -> Option<Arc<dyn Pci>> {
-        let mut configs = self.devices.write();
-        if let Some(exist_dev) = configs.insert(bdf, dev)
-            && !Arc::ptr_eq(&exist_dev, &self.placeholder)
-        {
-            configs.insert(bdf, exist_dev)
-        } else {
-            None
+        match self.devices.write().entry(bdf) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(dev));
+                None
+            }
+            Entry::Occupied(mut entry) if entry.get().is_none() => {
+                entry.insert(Some(dev));
+                None
+            }
+            Entry::Occupied(_) => Some(dev),
         }
     }
 
     pub fn reserve(&self, bdf: Option<Bdf>) -> Option<Bdf> {
-        let mut empty_dev = self.placeholder.clone();
         match bdf {
-            Some(bdf) => {
-                if self.add(bdf, empty_dev).is_none() {
+            Some(bdf) => match self.devices.write().entry(bdf) {
+                Entry::Vacant(entry) => {
+                    entry.insert(None);
                     Some(bdf)
-                } else {
-                    None
                 }
-            }
+                Entry::Occupied(_) => None,
+            },
             None => {
                 let mut next_bdf = self.next_bdf.lock();
+                let mut devices = self.devices.write();
                 let init = *next_bdf;
                 loop {
                     let bdf = *next_bdf;
                     *next_bdf = Bdf(next_bdf.0.wrapping_add(8));
-                    match self.add(bdf, empty_dev) {
-                        None => break Some(bdf),
-                        Some(d) => empty_dev = d,
+                    if let Entry::Vacant(entry) = devices.entry(bdf) {
+                        entry.insert(None);
+                        break Some(bdf);
                     }
                     if *next_bdf == init {
                         break None;
@@ -258,7 +238,7 @@ impl PciSegment {
 
     pub fn reset(&self) -> Result<()> {
         let devices = self.devices.read();
-        for dev in devices.values() {
+        for dev in devices.values().flatten() {
             dev.reset()?;
             dev.config().reset()?;
         }
@@ -281,7 +261,7 @@ impl Mmio for PciSegment {
     fn read(&self, offset: u64, size: u8) -> Result<u64, mem::Error> {
         let bdf = Bdf((offset >> 12) as u16);
         let devices = self.devices.read();
-        if let Some(dev) = devices.get(&bdf) {
+        if let Some(Some(dev)) = devices.get(&bdf) {
             dev.config().read(offset & 0xfff, size)
         } else {
             Ok(u64::MAX)
@@ -291,7 +271,7 @@ impl Mmio for PciSegment {
     fn write(&self, offset: u64, size: u8, val: u64) -> mem::Result<Action> {
         let bdf = Bdf((offset >> 12) as u16);
         let devices = self.devices.read();
-        if let Some(dev) = devices.get(&bdf) {
+        if let Some(Some(dev)) = devices.get(&bdf) {
             dev.config().write(offset & 0xfff, size, val)
         } else {
             Ok(Action::None)
