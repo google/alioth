@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 alioth-macros.workspace = true
-bitfield = "0.20.0"
+bitfield = "0.21.0"
 bitflags = "2.11.1"
 flume.workspace = true
 jiff = { version = "1", default-features = false }
