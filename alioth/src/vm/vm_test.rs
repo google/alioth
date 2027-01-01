@@ -14,6 +14,7 @@
 
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
+use std::iter;
 use std::sync::Arc;
 
 use assert_matches::assert_matches;
@@ -69,13 +70,20 @@ fn test_add_pci_dev_slot_errors() {
     let vm = test_machine();
     let bdf = Bdf::new(0, 1, 0);
 
+    let slot = vm.ctx.board.pci_bus.reserve(Some(bdf)).unwrap();
+    assert_matches!(
+        vm.add_pci_dev(Some(bdf), Arc::new(PvPanic::new())),
+        Err(Error::PciSlotInUse { bdf: got, .. }) if got == bdf
+    );
+
+    drop(slot);
     assert_matches!(vm.add_pci_dev(Some(bdf), Arc::new(PvPanic::new())), Ok(()));
     assert_matches!(
         vm.add_pci_dev(Some(bdf), Arc::new(PvPanic::new())),
         Err(Error::PciSlotInUse { bdf: got, .. }) if got == bdf
     );
 
-    while vm.ctx.board.pci_bus.reserve(None).is_some() {}
+    let _slots: Vec<_> = iter::from_fn(|| vm.ctx.board.pci_bus.reserve(None)).collect();
     assert_matches!(
         vm.add_pci_dev(None, Arc::new(PvPanic::new())),
         Err(Error::NoFreePciSlot { .. })

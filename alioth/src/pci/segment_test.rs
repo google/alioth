@@ -25,7 +25,7 @@ use crate::pci::config::{
     EmulatedConfig, PciConfig, offset_bar, tests as config_tests,
 };
 use crate::pci::pvpanic::{PVPANIC_DEVICE_ID, PVPANIC_VENDOR_ID, PvPanic};
-use crate::pci::segment::PciSegment;
+use crate::pci::segment::{PciSegment, ReservedSlot};
 use crate::pci::{Bdf, Pci, PciBar, Result};
 
 #[rstest]
@@ -44,23 +44,28 @@ fn test_pci_segment_reserve(
         assert_matches!(segment.add(bdf, test_dev.clone()), None);
     }
 
-    assert_eq!(segment.reserve(reserve_bdf), expected);
+    let slot = segment.reserve(reserve_bdf);
+    assert_eq!(slot.as_ref().map(ReservedSlot::bdf), expected);
 
-    if let Some(bdf) = expected {
+    if let Some(slot) = slot {
+        let bdf = slot.bdf();
         let test_dev = Arc::new(PvPanic::new());
-        assert_matches!(segment.add(bdf, test_dev.clone()), None);
+        assert!(segment.reserve(Some(bdf)).is_none());
+        assert_matches!(segment.add(bdf, test_dev.clone()), Some(_));
+        slot.insert(test_dev.clone());
         assert_matches!(segment.add(bdf, test_dev), Some(_));
     }
 }
 
 #[test]
-fn test_pci_segment_reserved_slot() {
+fn test_pci_segment_reserve_guard() {
     let segment = PciSegment::new();
     let bdf = Bdf::new(2, 1, 0);
     let base = u64::from(bdf.0) << 12;
 
-    assert_eq!(segment.reserve(Some(bdf)), Some(bdf));
-    assert_eq!(segment.reserve(Some(bdf)), None);
+    let slot = segment.reserve(Some(bdf)).unwrap();
+    assert!(segment.reserve(Some(bdf)).is_none());
+    assert_matches!(segment.add(bdf, Arc::new(PvPanic::new())), Some(_));
     assert_eq!(segment.max_bus(), None);
     assert_matches!(segment.read(base, 4), Ok(u64::MAX));
     assert_matches!(segment.write(base, 4, 0), Ok(Action::None));
@@ -70,7 +75,9 @@ fn test_pci_segment_reserved_slot() {
     );
     assert_matches!(segment.reset(), Ok(()));
 
-    assert_matches!(segment.add(bdf, Arc::new(PvPanic::new())), None);
+    drop(slot);
+    let slot = segment.reserve(Some(bdf)).unwrap();
+    slot.insert(Arc::new(PvPanic::new()));
     assert_eq!(segment.max_bus(), Some(2));
     assert_eq!(
         segment
@@ -122,7 +129,10 @@ fn test_pci_segment_next_bdf_wrapping() {
 
     *segment.next_bdf.lock() = Bdf::new(255, 31, 0);
 
-    assert_eq!(segment.reserve(None), Some(Bdf::new(0, 1, 0)));
+    assert_eq!(
+        segment.reserve(None).map(|slot| slot.bdf()),
+        Some(Bdf::new(0, 1, 0))
+    );
 }
 
 #[test]

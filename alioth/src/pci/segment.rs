@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::iter::zip;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
@@ -143,6 +144,32 @@ fn place_bars(bar_list: &[BarAlloc<'_>], start: u64, end: u64) {
 }
 
 #[derive(Debug)]
+#[must_use = "dropping a ReservedSlot releases the reserved BDF"]
+pub struct ReservedSlot<'a> {
+    segment: &'a PciSegment,
+    bdf: Bdf,
+}
+
+impl ReservedSlot<'_> {
+    pub fn bdf(&self) -> Bdf {
+        self.bdf
+    }
+
+    pub fn insert(self, dev: Arc<dyn Pci>) {
+        let this = ManuallyDrop::new(self);
+        let prev = this.segment.devices.write().insert(this.bdf, Some(dev));
+        debug_assert!(matches!(prev, Some(None)));
+    }
+}
+
+impl Drop for ReservedSlot<'_> {
+    fn drop(&mut self) {
+        let prev = self.segment.devices.write().remove(&self.bdf);
+        debug_assert!(matches!(prev, Some(None)));
+    }
+}
+
+#[derive(Debug)]
 pub struct PciSegment {
     devices: RwLock<HashMap<Bdf, Option<Arc<dyn Pci>>>>,
     next_bdf: Mutex<Bdf>,
@@ -170,20 +197,16 @@ impl PciSegment {
                 entry.insert(Some(dev));
                 None
             }
-            Entry::Occupied(mut entry) if entry.get().is_none() => {
-                entry.insert(Some(dev));
-                None
-            }
             Entry::Occupied(_) => Some(dev),
         }
     }
 
-    pub fn reserve(&self, bdf: Option<Bdf>) -> Option<Bdf> {
+    pub fn reserve(&self, bdf: Option<Bdf>) -> Option<ReservedSlot<'_>> {
         match bdf {
             Some(bdf) => match self.devices.write().entry(bdf) {
                 Entry::Vacant(entry) => {
                     entry.insert(None);
-                    Some(bdf)
+                    Some(ReservedSlot { segment: self, bdf })
                 }
                 Entry::Occupied(_) => None,
             },
@@ -196,7 +219,7 @@ impl PciSegment {
                     *next_bdf = Bdf(next_bdf.0.wrapping_add(8));
                     if let Entry::Vacant(entry) = devices.entry(bdf) {
                         entry.insert(None);
-                        break Some(bdf);
+                        break Some(ReservedSlot { segment: self, bdf });
                     }
                     if *next_bdf == init {
                         break None;

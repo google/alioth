@@ -28,12 +28,10 @@ use crate::pci::segment::PciSegment;
 fn test_pci_bus() {
     let pci_bus = PciBus::default();
 
-    assert_eq!(
-        pci_bus.reserve(Some(Bdf::new(0, 1, 0))),
-        Some(Bdf::new(0, 1, 0))
-    );
+    let slot = pci_bus.reserve(Some(Bdf::new(0, 1, 0))).unwrap();
+    assert_eq!(slot.bdf(), Bdf::new(0, 1, 0));
     let test_dev = Arc::new(PvPanic::new());
-    assert_matches!(pci_bus.add(Bdf::new(0, 1, 0), test_dev), None);
+    slot.insert(test_dev);
 }
 
 #[test]

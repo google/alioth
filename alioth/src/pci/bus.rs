@@ -21,7 +21,7 @@ use crate::mem;
 use crate::mem::emulated::{Action, Mmio};
 #[cfg(target_arch = "x86_64")]
 use crate::pci::host_bridge::HostBridge;
-use crate::pci::segment::PciSegment;
+use crate::pci::segment::{PciSegment, ReservedSlot};
 use crate::pci::{Bdf, Pci, Result};
 
 bitfield! {
@@ -120,7 +120,7 @@ impl PciBus {
         }
     }
 
-    pub fn reserve(&self, bdf: Option<Bdf>) -> Option<Bdf> {
+    pub fn reserve(&self, bdf: Option<Bdf>) -> Option<ReservedSlot<'_>> {
         self.segment.reserve(bdf)
     }
 

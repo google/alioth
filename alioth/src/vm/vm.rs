@@ -51,6 +51,7 @@ use crate::errors::{DebugTrace, trace_error};
 use crate::hv::{self, Hypervisor, Vm};
 use crate::loader::PayloadSpec;
 use crate::pci::pvpanic::PvPanic;
+use crate::pci::segment::ReservedSlot;
 use crate::pci::{Bdf, Pci};
 #[cfg(target_os = "linux")]
 use crate::sys::vfio::VfioIommu;
@@ -144,6 +145,13 @@ where
     pub vfio_containers: Mutex<HashMap<Box<str>, Arc<Container>>>,
     #[cfg(target_os = "linux")]
     vfio_groups: Mutex<HashMap<u64, Arc<Group>>>,
+}
+
+fn insert_pci_dev(slot: ReservedSlot<'_>, dev: Arc<dyn Pci>) {
+    let bdf = slot.bdf();
+    dev.config().get_header().set_bdf(bdf);
+    log::info!("{bdf}: device: {}", dev.name());
+    slot.insert(dev);
 }
 
 pub type VirtioPciDev<H> = VirtioPciDevice<<<H as Hypervisor>::Vm as Vm>::MsiSender>;
@@ -258,24 +266,18 @@ where
         mmio_devs.push((PL031_START, Arc::new(pl031_dev)));
     }
 
-    fn reserve_pci_slot(&self) -> Result<Bdf> {
-        match self.ctx.board.pci_bus.reserve(None) {
-            Some(bdf) => Ok(bdf),
-            None => error::NoFreePciSlot.fail(),
+    fn reserve_pci_slot(&self, bdf: Option<Bdf>) -> Result<ReservedSlot<'_>> {
+        let slot = self.ctx.board.pci_bus.reserve(bdf);
+        match (slot, bdf) {
+            (Some(slot), _) => Ok(slot),
+            (None, Some(bdf)) => error::PciSlotInUse { bdf }.fail(),
+            (None, None) => error::NoFreePciSlot.fail(),
         }
     }
 
     pub fn add_pci_dev(&self, bdf: Option<Bdf>, dev: Arc<dyn Pci>) -> Result<(), Error> {
-        let bdf = if let Some(bdf) = bdf {
-            bdf
-        } else {
-            self.reserve_pci_slot()?
-        };
-        dev.config().get_header().set_bdf(bdf);
-        if self.ctx.board.pci_bus.add(bdf, dev.clone()).is_some() {
-            return error::PciSlotInUse { bdf }.fail();
-        }
-        log::info!("{bdf}: device: {}", dev.name());
+        let slot = self.reserve_pci_slot(bdf)?;
+        insert_pci_dev(slot, dev);
         Ok(())
     }
 
@@ -329,7 +331,7 @@ where
             return error::MemNotSharedFd.fail();
         }
         let name = name.into();
-        let bdf = self.reserve_pci_slot()?;
+        let slot = self.reserve_pci_slot(None)?;
         let dev = spec.build(name.clone())?;
         if let Some(callback) = dev.mem_update_callback() {
             self.ctx.board.memory.register_update_callback(callback)?;
@@ -348,11 +350,11 @@ where
         self.ctx.board.memory.register_update_callback(kick)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(bdf.0),
+            u32::from(slot.bdf().0),
         )?;
         let dev = VirtioPciDevice::new(virtio_dev, msi_sender, registry)?;
         let dev = Arc::new(dev);
-        self.add_pci_dev(Some(bdf), dev.clone())?;
+        insert_pci_dev(slot, dev.clone());
         Ok(dev)
     }
 
@@ -414,15 +416,15 @@ where
         let mut cdev = Cdev::new(&spec.path)?;
         cdev.attach_iommu_ioas(ioas.clone())?;
 
-        let bdf = self.reserve_pci_slot()?;
+        let slot = self.reserve_pci_slot(None)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(bdf.0),
+            u32::from(slot.bdf().0),
         )?;
         let none = None::<<H::Vm as Vm>::NotifierRegistry>;
         let opts = VfioPciDevOptions { pci: spec.pci };
         let dev = VfioPciDev::new(name.clone(), cdev, msi_sender, none, opts)?;
-        self.add_pci_dev(Some(bdf), Arc::new(dev))?;
+        insert_pci_dev(slot, Arc::new(dev));
         Ok(())
     }
 
@@ -437,10 +439,10 @@ where
 
         let dev = VfioUserDevice::new(session.clone())?;
 
-        let bdf = self.reserve_pci_slot()?;
+        let slot = self.reserve_pci_slot(None)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(bdf.0),
+            u32::from(slot.bdf().0),
         )?;
         let registry = self.create_notifier_registry(&name)?;
         let dev = VfioPciDev::new(
@@ -450,7 +452,7 @@ where
             registry,
             VfioPciDevOptions::default(),
         )?;
-        self.add_pci_dev(Some(bdf), Arc::new(dev))?;
+        insert_pci_dev(slot, Arc::new(dev));
 
         let update = Box::new(UpdateVfioUserMapping::new(session.clone()));
         self.ctx.board.memory.register_change_callback(update)?;
@@ -534,14 +536,15 @@ where
     }
 
     fn add_vfio_devfd(&self, name: Arc<str>, devfd: DevFd, opts: VfioPciDevOptions) -> Result<()> {
-        let bdf = self.reserve_pci_slot()?;
+        let slot = self.reserve_pci_slot(None)?;
         let msi_sender = self.ctx.board.vm.create_msi_sender(
             #[cfg(target_arch = "aarch64")]
-            u32::from(bdf.0),
+            u32::from(slot.bdf().0),
         )?;
         let none = None::<<H::Vm as Vm>::NotifierRegistry>;
         let dev = VfioPciDev::new(name.clone(), devfd, msi_sender, none, opts)?;
-        self.add_pci_dev(Some(bdf), Arc::new(dev))
+        insert_pci_dev(slot, Arc::new(dev));
+        Ok(())
     }
 }
 
