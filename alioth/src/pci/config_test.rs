@@ -23,9 +23,8 @@ use crate::mem::emulated::{Action, Mmio};
 use crate::mem::{IoRegion, MemRegion, MemRegionEntry, MemRegionType, Memory};
 use crate::pci::cap::{MsixCap, MsixCapMmio, NullCap, PciCap, PciCapHdr, PciCapId, PciCapList};
 use crate::pci::config::{
-    BAR_IO, BAR_MEM32, BAR_MEM64, BarCallback, Command, CommonHeader, ConfigHeader, DeviceHeader,
-    EmulatedConfig, EmulatedHeader, MoveBarCallback, PciConfig, Status, UpdateCommandCallback,
-    offset_bar,
+    BAR_IO, BAR_MEM32, BAR_MEM64, BarCallback, Command, CommonHeader, DeviceHeader, EmulatedConfig,
+    EmulatedDeviceHeader, MoveBarCallback, PciConfig, Status, UpdateCommandCallback, offset_bar,
 };
 use crate::pci::{Bdf, PciBar};
 
@@ -40,8 +39,8 @@ pub(in crate::pci) fn io_bar(size: u64) -> PciBar {
     PciBar::Io(Arc::new(IoRegion::new(Arc::new(DummyMmio::new(size)))))
 }
 
-fn fixture_emulated_header() -> EmulatedHeader {
-    let header = ConfigHeader::Device(DeviceHeader {
+fn fixture_emulated_header() -> EmulatedDeviceHeader {
+    let header = DeviceHeader {
         bars: [
             0xe000_0000 | BAR_MEM32,
             0,
@@ -51,7 +50,7 @@ fn fixture_emulated_header() -> EmulatedHeader {
             0xe000 | BAR_IO,
         ],
         ..Default::default()
-    });
+    };
     let bars = [
         mem_bar(1 << 10),
         PciBar::Empty,
@@ -61,7 +60,7 @@ fn fixture_emulated_header() -> EmulatedHeader {
         io_bar(2),
     ];
 
-    EmulatedHeader::new(header, bars)
+    EmulatedDeviceHeader::new(header, bars)
 }
 
 #[test]
@@ -85,7 +84,7 @@ fn test_emulated_header_bar_callbacks() {
         };
         let callback = callbacks.last().unwrap();
         assert_matches!(
-            <dyn Any>::downcast_ref::<BarCallback>(&**callback),
+            <dyn Any>::downcast_ref::<BarCallback<DeviceHeader, 6>>(&**callback),
             Some(BarCallback { index, .. }) if *index == i as u8
         );
     }
@@ -114,7 +113,7 @@ fn test_emulated_header_change_command(
         .unwrap();
 
     if let Action::ChangeLayout { callback } = got {
-        let callback = <dyn Any>::downcast_ref::<UpdateCommandCallback>(&*callback).unwrap();
+        let callback = <dyn Any>::downcast_ref::<UpdateCommandCallback<6>>(&*callback).unwrap();
         assert_eq!(callback.changed, changed);
     } else {
         assert_matches!(got, Action::None);
@@ -185,9 +184,7 @@ fn test_emulated_header_write_status(
     let header = fixture_emulated_header();
     {
         let mut hdr = header.data.write();
-        match &mut hdr.header {
-            ConfigHeader::Device(header) => header.common.status = old,
-        }
+        hdr.header.common.status = old;
     }
 
     header

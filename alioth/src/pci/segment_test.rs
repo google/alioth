@@ -97,6 +97,29 @@ fn test_pci_segment_next_bdf_wrapping() {
     assert_eq!(segment.reserve(None), Some(Bdf::new(0, 1, 0)));
 }
 
+#[test]
+fn test_pci_segment_reserved_address() {
+    let segment = PciSegment::new();
+    let bdf = Bdf::new(0, 1, 0);
+    assert_eq!(segment.reserve(Some(bdf)), Some(bdf));
+
+    // Until a device is added, the address is as empty as any other.
+    let base = u64::from(bdf.0) << 12;
+    let vendor = base + CommonHeader::OFFSET_VENDOR as u64;
+    assert_matches!(segment.read(vendor, 2), Ok(u64::MAX));
+    let command = base + CommonHeader::OFFSET_COMMAND as u64;
+    assert_matches!(segment.write(command, 2, 0x7), Ok(Action::None));
+    assert_matches!(
+        segment.assign_resources(|_| Ok::<_, ()>([(0, 0); 5])),
+        Ok(_)
+    );
+    assert_matches!(segment.reset(), Ok(()));
+
+    let test_dev = Arc::new(PvPanic::new());
+    assert_matches!(segment.add(bdf, test_dev), None);
+    assert_matches!(segment.read(vendor, 2), Ok(v) if v == PVPANIC_VENDOR_ID as u64);
+}
+
 #[derive(Debug)]
 struct TestPciDev {
     config: EmulatedConfig,
