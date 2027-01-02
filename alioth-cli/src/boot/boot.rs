@@ -191,7 +191,6 @@ pub struct BootArgs {
     #[arg(long, help(help_text::<VfioUserSpec>("Assign a vfio-user device to the guest.")))]
     vfio_user: Vec<String>,
 
-    #[arg(long)]
     #[arg(long, help(help_text::<BalloonSpec>("Add a VirtIO balloon device.")))]
     balloon: Option<String>,
 
